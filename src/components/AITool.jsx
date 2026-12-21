@@ -3,15 +3,19 @@ import { createPortal } from 'react-dom'
 import {
   Bot, Sparkles, Send, Square, Settings2, Plus, Trash2, MessageSquare, KeyRound,
   Eye, EyeOff, RotateCcw, ChevronLeft, PanelLeft, Database, Check, Loader2, Wand2, Cpu, Link2,
-  Copy, Brain, Zap, Server, RefreshCw
+  Copy, Brain, Zap, Server, RefreshCw, ArrowDown, Pencil, Undo2
 } from 'lucide-react'
 import AIMarkdown from './AIMarkdown'
 import Menu from './Menu'
 import { AI_PROVIDERS, getProvider, DEFAULT_SYSTEM_PROMPT, defaultAiSettings, migrateAiSettings, newConversationId, retiredModelNames } from '../utils/aiProviders'
-import { DB_TOOL, buildApiMessages } from '../utils/aiMessages'
+import { AI_DB_TOOLS, QUICK_DB_TOOLS, buildApiMessages } from '../utils/aiMessages'
+import { DB_GUIDE_BRIEF, DEEP_MODE_GUIDE, QUICK_MODE_GUIDE, buildDatabaseGuideMarkdown, buildQuestionRoutingHint, getDatabaseGuide, getTableNote, searchDatabaseTables } from '../utils/aiDatabaseGuide'
+import { replaceMessageAndTruncate, withdrawFromMessage } from '../utils/aiConversation.mjs'
+import { LORE_DOSSIERS, LORE_PROMPT_BLOCK, buildLoreTurnHint, getLoreDossier, readLoreDossier, searchLore } from '../utils/loreData.mjs'
 
-const MAX_TOOL_ROUNDS = 8
 const MAX_HISTORY = 30
+const TOOL_ROUND_LIMIT = { deep: 24, quick: 4 }
+const DATABASE_GUIDE_MARKDOWN = buildDatabaseGuideMarkdown()
 
 
 // ── 工具函数 ──
@@ -39,18 +43,34 @@ function makeMessage(role, content, extra) {
 }
 
 // ── 主组件 ──
-export default function AITool() {
+export default function AITool({ initialData }) {
   const [settings, setSettings] = useState(() => defaultAiSettings())
   const [showSettings, setShowSettings] = useState(false)
   const [conversations, setConversations] = useState([])
   const [activeId, setActiveId] = useState(null)
   const [input, setInput] = useState('')
   const [schema, setSchema] = useState('')
+  const [schemaTables, setSchemaTables] = useState([])
+  const [showGuide, setShowGuide] = useState(false)
   const [busy, setBusy] = useState(false)
   const [pending, setPending] = useState(null)
   const [sidebarOpen, setSidebarOpen] = useState(true)
   const [notice, setNotice] = useState(null)
   const messagesRef = useRef(null)
+  const stickBottomRef = useRef(true)
+  const lastScrollTopRef = useRef(0)
+  const [atBottom, setAtBottom] = useState(true)
+  const appliedPrefillRef = useRef('')
+
+  // 阅读页「问 AI」等入口通过 app.data.prefill 预填问题；只落进输入框，不自动发送
+  useEffect(() => {
+    const prefill = typeof initialData?.prefill === 'string' ? initialData.prefill.trim() : ''
+    if (!prefill || prefill === appliedPrefillRef.current) return
+    appliedPrefillRef.current = prefill
+    setInput(prefill)
+    setTimeout(() => textareaRef.current?.focus(), 60)
+  }, [initialData])
+  const [editing, setEditing] = useState(null) // { id, role, text }
   const textareaRef = useRef(null)
   const busyRef = useRef(false)
   const abortRef = useRef(null)
@@ -66,6 +86,7 @@ export default function AITool() {
   const provider = getProvider(settings.provider)
   // 当前供应商的独立配置（API Key / 地址 / 模型）
   const providerCfg = settings.providers?.[settings.provider] || { apiKey: '', baseUrl: '', model: '' }
+  const mode = settings.mode === 'deep' ? 'deep' : 'quick'
 
   // ── 初始化：设置 + 会话 + 表结构 ──
   useEffect(() => {
@@ -84,7 +105,10 @@ export default function AITool() {
       if (Array.isArray(list)) setConversations(list)
     }).catch(() => {})
     window.electronAPI?.aiGetSchema().then(res => {
-      if (res?.success) setSchema(res.schema)
+      if (res?.success) {
+        setSchema(res.schema)
+        setSchemaTables(Array.isArray(res.tables) ? res.tables : [])
+      }
     }).catch(() => {})
   }, [])
 
@@ -96,6 +120,8 @@ export default function AITool() {
       window.electronAPI?.aiSaveConversation({ id: conv.id, title: conv.title, messages: conv.messages }).catch(() => {})
     }
   }, [])
+
+  useEffect(() => { setEditing(null) }, [activeId])
 
   // ── 自动保存（对话内容或标题变化时）──
   useEffect(() => {
@@ -139,11 +165,35 @@ export default function AITool() {
     return off
   }, [scheduleFlush])
 
-  // ── 自动滚动到底部 ──
+  // ── 自动滚动：只有用户原本就在底部时才跟随；向上翻阅时完全不打扰 ──
+  const handleMessagesScroll = useCallback(() => {
+    const el = messagesRef.current
+    if (!el) return
+    const top = el.scrollTop
+    const previous = lastScrollTopRef.current
+    lastScrollTopRef.current = top
+    const nearBottom = el.scrollHeight - top - el.clientHeight < 80
+    // 只要用户主动向上滚，就立刻停止跟随，哪怕只滚了几像素；
+    // 向下滚回底部附近时再恢复自动跟随。
+    if (top < previous - 1) stickBottomRef.current = false
+    else if (nearBottom) stickBottomRef.current = true
+    setAtBottom(stickBottomRef.current)
+  }, [])
+
+  const scrollToBottom = useCallback((smooth = false) => {
+    const el = messagesRef.current
+    if (!el) return
+    stickBottomRef.current = true
+    setAtBottom(true)
+    if (smooth) el.scrollTo({ top: el.scrollHeight, behavior: 'smooth' })
+    else el.scrollTop = el.scrollHeight
+  }, [])
+
   useEffect(() => {
+    if (!stickBottomRef.current) return
     const el = messagesRef.current
     if (el) el.scrollTop = el.scrollHeight
-  }, [pending?.text, pending?.toolRuns?.length, activeId, activeConv?.messages?.length])
+  }, [pending?.text, pending?.reasoning, pending?.toolRuns?.length, activeId, activeConv?.messages?.length])
 
   // ── 设置持久化（user.json）：apiKey/baseUrl/model 归属当前供应商分桶，temperature/systemPrompt 为全局 ──
   const BUCKET_KEYS = ['apiKey', 'baseUrl', 'model']
@@ -163,6 +213,97 @@ export default function AITool() {
     })
   }
 
+  const commitConversation = useCallback((next) => {
+    if (!next) return
+    convRef.current = next
+    setConversations(prev => prev.map(c => c.id === next.id ? next : c))
+    persistRef.current?.(next)
+  }, [])
+
+  const startEdit = useCallback((msg) => {
+    if (busy || !msg?.content || !activeConv) return
+    const index = activeConv.messages.findIndex(m => m.id === msg.id)
+    if (index < 0) return
+    const after = activeConv.messages.length - index - 1
+    const isQuestion = msg.role === 'user'
+    const message = [
+      isQuestion
+        ? '编辑并保存这条提问后会重置它及其之后的记录，并重新发送。'
+        : '编辑并保存这条回答后会重置它及其之后的记录。',
+      after > 0 ? `将同时删除之后 ${after} 条记录。` : '',
+      '是否继续？',
+    ].filter(Boolean).join('\n')
+    if (!window.confirm(message)) return
+    setEditing({ id: msg.id, role: msg.role, text: msg.content })
+  }, [activeConv, busy])
+
+  const cancelEdit = useCallback(() => setEditing(null), [])
+
+  const updateEditingText = useCallback((text) => {
+    setEditing(prev => prev ? { ...prev, text } : prev)
+  }, [])
+
+  const saveEdit = useCallback(async (msg, text) => {
+    if (!activeConv || busy) return
+    const edited = replaceMessageAndTruncate(activeConv.messages, msg.id, text)
+    if (!edited) return
+    const updatedAt = new Date().toISOString()
+    if (msg.role === 'user') {
+      const next = {
+        ...activeConv,
+        title: edited.index === 0 ? edited.message.content.slice(0, 24) : activeConv.title,
+        messages: edited.messages,
+        updatedAt,
+      }
+      setEditing(null)
+      commitConversation(next)
+      setInput('')
+      stickBottomRef.current = true
+      setAtBottom(true)
+      await runChat(next)
+      return
+    }
+    const next = {
+      ...activeConv,
+      messages: edited.messages,
+      updatedAt,
+    }
+    setEditing(null)
+    commitConversation(next)
+    setNotice({ type: 'ok', text: '已编辑该气泡，之后的记录已重置。' })
+  }, [activeConv, busy, commitConversation, runChat])
+
+  const withdrawFrom = useCallback((msg) => {
+    if (!activeConv || busy) return
+    const withdrawn = withdrawFromMessage(activeConv.messages, msg.id)
+    if (!withdrawn) return
+    const after = activeConv.messages.length - withdrawn.index - 1
+    const isQuestion = msg.role === 'user'
+    const message = [
+      isQuestion
+        ? '撤回这条提问及其之后的全部记录；原文会放回输入框。'
+        : '撤回这条回答及其之后的全部记录。',
+      after > 0 ? `将同时删除之后 ${after} 条记录。` : '',
+      '是否继续？',
+    ].filter(Boolean).join('\n')
+    if (!window.confirm(message)) return
+    const next = {
+      ...activeConv,
+      title: withdrawn.messages.length ? activeConv.title : '新对话',
+      messages: withdrawn.messages,
+      updatedAt: new Date().toISOString(),
+    }
+    setEditing(null)
+    commitConversation(next)
+    if (msg.role === 'user') {
+      setInput(msg.content || '')
+      setTimeout(() => textareaRef.current?.focus(), 50)
+      setNotice({ type: 'ok', text: '已撤回该提问，之后的记录已重置。' })
+    } else {
+      setNotice({ type: 'ok', text: '已撤回该回答，之后的记录已重置。' })
+    }
+  }, [activeConv, busy, commitConversation])
+
   // ── 会话操作 ──
   function newChat() {
     if (busy) return
@@ -170,6 +311,9 @@ export default function AITool() {
     setConversations(prev => [conv, ...prev])
     setActiveId(conv.id)
     convRef.current = conv
+    setEditing(null)
+    stickBottomRef.current = true
+    setAtBottom(true)
     setShowSettings(false)
     setTimeout(() => textareaRef.current?.focus(), 50)
   }
@@ -178,6 +322,9 @@ export default function AITool() {
     if (busy) return
     if (convRef.current) persistRef.current?.(convRef.current)
     setActiveId(id)
+    setEditing(null)
+    stickBottomRef.current = true
+    setAtBottom(true)
     setShowSettings(false)
     const conv = conversations.find(c => c.id === id)
     convRef.current = conv || null
@@ -199,7 +346,7 @@ export default function AITool() {
   // ── 发送消息：准备会话后进入对话循环 ──
   async function sendMessage(textOverride) {
     const text = (textOverride ?? input).trim()
-    if (!text || busy) return
+    if (!text || busy || editing) return
 
     let conv = activeConv
     if (!conv) {
@@ -208,11 +355,14 @@ export default function AITool() {
       setActiveId(conv.id)
     }
     convRef.current = conv
+    setEditing(null)
     const firstMsg = conv.messages.length === 0
     const userMsg = makeMessage('user', text)
     conv.messages = [...conv.messages, userMsg]
     if (firstMsg) conv.title = text.slice(0, 24)
     setConversations(prev => prev.map(c => c.id === conv.id ? conv : c))
+    stickBottomRef.current = true
+    setAtBottom(true)
     setInput('')
     setNotice(null)
     persistRef.current?.(conv)
@@ -225,28 +375,60 @@ export default function AITool() {
     busyRef.current = true
 
     let toolRuns = []
-    // 当前供应商的请求配置（provider + 分桶 API Key/地址/模型 + 全局温度）
-    const requestSettings = { provider: settings.provider, ...providerCfg, temperature: settings.temperature }
-    let reasoningAccum = '' // 所有轮次的思考过程累积（提交时保存，供折叠查看）
+    const runMode = settings.mode === 'deep' ? 'deep' : 'quick'
+    const maxRounds = runMode === 'deep' ? TOOL_ROUND_LIMIT.deep : TOOL_ROUND_LIMIT.quick
+    const toolsForMode = runMode === 'deep' ? AI_DB_TOOLS : QUICK_DB_TOOLS
+    const modeGuide = runMode === 'deep' ? DEEP_MODE_GUIDE : QUICK_MODE_GUIDE
+    // 当前供应商的请求配置（provider + 分桶 API Key/地址/模型 + 全局温度 + 模式预算）
+    const requestSettings = {
+      provider: settings.provider,
+      ...providerCfg,
+      temperature: settings.temperature,
+      mode: runMode,
+      maxTokens: runMode === 'deep' ? 8192 : 3072,
+      idleTimeoutMs: runMode === 'deep' ? 120000 : 30000,
+      totalTimeoutMs: runMode === 'deep' ? 180000 : 50000,
+    }
     // contextMsgs 累积所有轮次（含工具调用链），确保第 N 轮能看到前面所有查询结果
+    reasoningRef.current = '' // 一次提问内跨工具轮次累积，思考块不因轮次切换而卸载
     let contextMsgs = [...conv.messages]
-    let apiMessages = buildApiMessages(contextMsgs.slice(0, -1), contextMsgs[contextMsgs.length - 1]?.content || '', settings.systemPrompt, schema, DEFAULT_SYSTEM_PROMPT)
+    const lastUserText = contextMsgs[contextMsgs.length - 1]?.content || ''
+    const questionHint = buildQuestionRoutingHint(lastUserText, schemaTables, runMode === 'deep' ? 6 : 2)
+    const loreHint = buildLoreTurnHint(lastUserText)
+    const guideForTurn = DB_GUIDE_BRIEF + '\n\n' + modeGuide + questionHint
+      + '\n\n' + LORE_PROMPT_BLOCK + loreHint
+    let apiMessages = buildApiMessages(contextMsgs.slice(0, -1), lastUserText, settings.systemPrompt, schema, DEFAULT_SYSTEM_PROMPT, guideForTurn)
     let finalContent = ''
     let finalToolCalls = null
     let finalToolResults = null
     let wasAborted = false
 
     try {
-      for (let round = 0; round < MAX_TOOL_ROUNDS; round++) {
+      for (let round = 0; round < maxRounds; round++) {
         const requestId = genRequestId()
         abortRef.current = requestId
         streamTextRef.current = ''
-        reasoningRef.current = ''
-        setPendingState({ requestId, text: '', toolRuns: [...toolRuns], reasoning: '' })
+        setPendingState({ requestId, text: '', toolRuns: [...toolRuns], reasoning: reasoningRef.current })
 
-        const res = await window.electronAPI?.aiChat({ requestId, messages: apiMessages, settings: requestSettings, tools: [DB_TOOL] })
-        // 该轮推理内容（reasoningRef 在流式期间累积，invoke 结束后已完整）
-        if (reasoningRef.current) reasoningAccum += (reasoningAccum ? '\n\n' : '') + reasoningRef.current
+        let guardTimer = null
+        let res
+        try {
+          const call = window.electronAPI?.aiChat({ requestId, messages: apiMessages, settings: requestSettings, tools: toolsForMode })
+          const timeoutMs = runMode === 'deep' ? 185000 : 55000
+          res = await Promise.race([
+            call,
+            new Promise((_, reject) => {
+              guardTimer = setTimeout(() => {
+                window.electronAPI?.aiChatAbort(requestId).catch(() => {})
+                reject(new Error(runMode === 'deep'
+                  ? `AI 请求超时（${Math.round(timeoutMs / 1000)} 秒）。请重试，或切换到快速模式。`
+                  : `AI 请求超时（${Math.round(timeoutMs / 1000)} 秒）。请缩小问题范围后重试。`))
+              }, timeoutMs)
+            }),
+          ])
+        } finally {
+          if (guardTimer) clearTimeout(guardTimer)
+        }
         if (!res || res.error) {
           const err = res?.error || '请求失败'
           setNotice({ type: 'error', text: err })
@@ -264,7 +446,7 @@ export default function AITool() {
         finalToolCalls = toolCalls.length ? toolCalls : null
         if (toolCalls.length === 0) break
 
-        // 执行工具调用（数据库只读查询）——单个工具 try/catch，任何异常也产出结果消息，保证与 tool_calls 配对完整
+        // 执行工具调用（SQL / schema 导航）——单个工具 try/catch，任何异常也产出结果消息，保证与 tool_calls 配对完整
         finalToolResults = []
         for (const tc of toolCalls) {
           let content
@@ -274,12 +456,76 @@ export default function AITool() {
           try {
             let parsed = {}
             try { parsed = JSON.parse(tc.arguments || '{}') } catch (_) {}
+            const name = String(tc.name || '')
             const sql = String(parsed.sql || '').trim()
-            const explain = String(parsed.explain || '查询数据库').slice(0, 120)
+            const explain = String(
+              parsed.explain
+              || (name === 'search_database_schema' ? `搜索表结构：${parsed.query || ''}` : '')
+              || (name === 'describe_database_table' ? `查看表：${parsed.table || ''}` : '')
+              || (name === 'get_database_guide' ? `读取数据库导览${parsed.section ? '：' + parsed.section : ''}` : '')
+              || (name === 'query_quest_database' ? '查询旅记正文库' : '')
+              || (name === 'search_lore_index' ? `检索认知层：${parsed.query || ''}` : '')
+              || (name === 'read_lore_dossier' ? `读取认知层条目：${parsed.id || ''}` : '')
+              || '查询数据库',
+            ).slice(0, 120)
             const maxCellChars = Number(parsed.max_cell_chars) > 0 ? Number(parsed.max_cell_chars) : undefined
-            toolRuns = [...toolRuns, { id: tc.id, name: tc.name, sql, explain, status: 'running', maxCellChars }]
-            setPendingState({ requestId: abortRef.current, text: finalContent, toolRuns: [...toolRuns], reasoning: '' })
-            if (!sql) {
+            toolRuns = [...toolRuns, { id: tc.id, name, sql, explain, status: 'running', maxCellChars }]
+            setPendingState({ requestId: abortRef.current, text: finalContent, toolRuns: [...toolRuns], reasoning: reasoningRef.current })
+
+            if (name === 'search_database_schema') {
+              const query = String(parsed.query || '').trim()
+              const limit = Math.max(1, Math.min(20, Number(parsed.limit) || 8))
+              const results = searchDatabaseTables(schemaTables, query, limit)
+              content = JSON.stringify({ query, results })
+              ok = true
+              rowCount = results.length
+            } else if (name === 'describe_database_table') {
+              const table = String(parsed.table || '').trim()
+              const desc = await window.electronAPI?.aiDescribeTable(table) || {}
+              const note = getTableNote(table)
+              content = JSON.stringify({
+                ...desc,
+                guide: note ? { purpose: note.purpose, relations: note.relations, keywords: note.keywords, example: note.example } : null,
+              })
+              ok = !!desc.success
+              rowCount = Array.isArray(desc.sample) ? desc.sample.length : 0
+            } else if (name === 'query_quest_database') {
+              if (!sql) {
+                content = JSON.stringify({ error: 'SQL 为空' })
+              } else {
+                const q = await window.electronAPI?.questQuery(sql, maxCellChars ? { maxCellChars } : undefined) || {}
+                if (!q.ok || q.error) {
+                  content = JSON.stringify({ error: q.error || '旅记数据库查询失败' })
+                } else {
+                  ok = true
+                  rowCount = (q.rows || []).length
+                  content = JSON.stringify({ rows: q.rows, rowCount: q.rowCount, truncated: q.truncated })
+                }
+              }
+            } else if (name === 'search_lore_index') {
+              const query = String(parsed.query || '').trim()
+              const category = String(parsed.category || '').trim() || undefined
+              const results = searchLore(query, { limit: parsed.limit, category })
+              content = JSON.stringify({ query, results, note: '这是目录级结果；需要引文与置信度时调用 read_lore_dossier。' })
+              ok = true
+              rowCount = results.length
+            } else if (name === 'read_lore_dossier') {
+              const id = String(parsed.id || '').trim()
+              const text = readLoreDossier(id)
+              if (!text) {
+                content = JSON.stringify({ error: '认知层没有这个条目', id, available: LORE_DOSSIERS.map(item => item.id) })
+              } else {
+                content = text
+                ok = true
+                rowCount = getLoreDossier(id)?.claims?.length || 0
+              }
+            } else if (name === 'get_database_guide') {
+              const section = String(parsed.section || '').trim()
+              const guide = getDatabaseGuide(section)
+              content = JSON.stringify({ section, guide })
+              ok = true
+              rowCount = 0
+            } else if (!sql) {
               content = JSON.stringify({ error: 'SQL 为空' })
             } else {
               const q = await window.electronAPI?.aiQueryDb(sql, [], maxCellChars ? { maxCellChars } : undefined) || {}
@@ -298,14 +544,20 @@ export default function AITool() {
             content = JSON.stringify({ error: '工具执行异常: ' + (err?.message || '未知错误') })
             toolRuns = toolRuns.map(t => t.id === tc.id ? { ...t, status: 'error', error: err?.message } : t)
           }
-          setPendingState({ requestId: abortRef.current, text: finalContent, toolRuns: [...toolRuns], reasoning: '' })
+          setPendingState({ requestId: abortRef.current, text: finalContent, toolRuns: [...toolRuns], reasoning: reasoningRef.current })
           finalToolResults.push({ tool_call_id: tc.id, content })
         }
 
         // 携带工具结果继续下一轮（assistant 消息累积进 contextMsgs，保证后续轮上下文完整）
         const assistantMsg = makeMessage('assistant', finalContent, { toolCalls, toolResults: finalToolResults })
         contextMsgs = [...contextMsgs, assistantMsg]
-        apiMessages = buildApiMessages(contextMsgs, '', settings.systemPrompt, schema, DEFAULT_SYSTEM_PROMPT)
+        apiMessages = buildApiMessages(contextMsgs, '', settings.systemPrompt, schema, DEFAULT_SYSTEM_PROMPT, guideForTurn)
+      }
+      // 轮次用尽：如果最后停在工具调用，给出可操作提示，而不是空白气泡
+      if (!finalContent.trim() && finalToolCalls) {
+        finalContent = runMode === 'deep'
+          ? `已达到本轮工具调用上限（${TOOL_ROUND_LIMIT.deep} 轮）。请缩小问题范围，或把问题拆成几个小问题继续查。`
+          : '快速模式检索轮次有限；结果不够时请切换到深度模式继续。'
       }
     } catch (e) {
       setNotice({ type: 'error', text: '请求出错: ' + (e.message || '未知错误') })
@@ -336,7 +588,7 @@ export default function AITool() {
     const assistantMsg = makeMessage('assistant', commitContent, {
       toolCalls: toolCallsFinal,
       toolResults: toolResultsFinal,
-      reasoning: reasoningAccum ? reasoningAccum.slice(0, 50000) : undefined,
+      reasoning: reasoningRef.current ? reasoningRef.current.slice(0, 50000) : undefined,
       aborted: wasAborted,
     })
     conv.messages = [...conv.messages, assistantMsg]
@@ -365,6 +617,7 @@ export default function AITool() {
     const userMsg = [...activeConv.messages].reverse().find(m => m.role === 'user')
     if (!userMsg) return
     const conv = { ...activeConv, messages: activeConv.messages.slice(0, -1) }
+    setEditing(null)
     setConversations(prev => prev.map(c => c.id === conv.id ? conv : c))
     convRef.current = conv
     await runChat(conv)
@@ -417,6 +670,9 @@ export default function AITool() {
     }
   }
   // ═══════════════ 渲染 ═══════════════
+  if (showGuide) {
+    return <DatabaseGuideView tableCount={schemaTables.length} onBack={() => setShowGuide(false)} />
+  }
   if (showSettings) {
     return <SettingsView settings={settings} updateSettings={updateSettings} onBack={() => setShowSettings(false)}
       testing={testing} testResult={testResult} testConnection={testConnection}
@@ -493,10 +749,34 @@ export default function AITool() {
             </div>
             <div className="min-w-0">
               <p className="text-xs font-semibold text-white truncate">{activeConv?.title || '银月 AI · 数据库助手'}</p>
-              <p className="text-[10px] text-surface-500 truncate">本地数据库智能体 · 只读查询</p>
+              <p className="text-[10px] text-surface-500 truncate">本地数据库智能体 · schema 导航 + 只读查询</p>
             </div>
           </div>
           <div className="flex-1" />
+          <div className="flex items-center rounded-lg border border-surface-700/60 bg-surface-800/70 p-0.5" role="group" aria-label="回答模式">
+            <button
+              type="button"
+              onClick={() => updateSettings({ mode: 'quick' })}
+              disabled={busy}
+              aria-pressed={mode === 'quick'}
+              aria-label="快速模式"
+              title="快速模式：1–3 轮工具调用，快速浏览数据并给出简短回答"
+              className={`flex items-center gap-1 rounded-md px-2 py-1 text-[10px] transition-colors ${mode === 'quick' ? 'bg-sky-500/20 text-sky-200' : 'text-surface-400 hover:text-white hover:bg-white/5'} disabled:opacity-50`}
+            >
+              <Zap className="w-3 h-3" /> <span className="hidden lg:inline">快速</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => updateSettings({ mode: 'deep' })}
+              disabled={busy}
+              aria-pressed={mode === 'deep'}
+              aria-label="深度思考模式"
+              title={`深度模式：最多 ${TOOL_ROUND_LIMIT.deep} 轮检索，交叉验证表 / 子表 / 用户存档，回答更全面`}
+              className={`flex items-center gap-1 rounded-md px-2 py-1 text-[10px] transition-colors ${mode === 'deep' ? 'bg-violet-500/20 text-violet-200' : 'text-surface-400 hover:text-white hover:bg-white/5'} disabled:opacity-50`}
+            >
+              <Brain className="w-3 h-3" /> <span className="hidden lg:inline">深度</span>
+            </button>
+          </div>
           <span className={`hidden md:flex items-center gap-1.5 px-2 py-1 rounded-lg text-[10px] border ${provider.chip}`}>
             <Cpu className="w-3 h-3" /> {providerCfg.model || '未选模型'}
           </span>
@@ -505,6 +785,11 @@ export default function AITool() {
               {notice.text}
             </span>
           )}
+          <button onClick={() => setShowGuide(true)}
+            className="flex items-center gap-1.5 px-2 sm:px-2.5 py-1.5 rounded-lg text-xs text-surface-300 hover:text-white hover:bg-white/10 transition-colors"
+            title="查看 AI 使用的数据库导览" aria-label="查看数据库导览">
+            <Database className="w-3.5 h-3.5" /> <span className="hidden sm:inline">库导览</span>
+          </button>
           <button onClick={() => setShowSettings(true)}
             className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs text-surface-300 hover:text-white hover:bg-white/10 transition-colors">
             <Settings2 className="w-3.5 h-3.5" /> 设置
@@ -512,18 +797,39 @@ export default function AITool() {
         </div>
 
         {/* 消息区 */}
-        <div ref={messagesRef} className="flex-1 overflow-y-auto px-4 py-4">
-          {!activeConv || activeConv.messages.length === 0 ? (
+        <div className="relative flex-1 min-h-0">
+          <div ref={messagesRef} onScroll={handleMessagesScroll} data-ai-messages="" className="h-full overflow-y-auto px-4 py-4">
+            {!activeConv || activeConv.messages.length === 0 ? (
             <EmptyState onAsk={sendMessage} settingsConfigured={!!providerCfg.apiKey && !!providerCfg.model}
               onOpenSettings={() => setShowSettings(true)} onNewChat={newChat} />
           ) : (
             <div className="max-w-3xl mx-auto space-y-5">
               {activeConv.messages.map(m => (
                 <MessageBubble key={m.id} msg={m} onCopy={copyText} onRegenerate={regenerate}
-                  busy={busy} isLast={m === activeConv.messages[activeConv.messages.length - 1]} />
+                  busy={busy} isLast={m === activeConv.messages[activeConv.messages.length - 1]}
+                  editing={editing?.id === m.id}
+                  editingText={editing?.id === m.id ? editing.text : ''}
+                  onEditingTextChange={updateEditingText}
+                  onSaveEdit={saveEdit}
+                  onCancelEdit={cancelEdit}
+                  onEdit={startEdit}
+                  onWithdraw={withdrawFrom} />
               ))}
-              {pending && <StreamingBubble pending={pending} />}
-            </div>
+                {pending && <StreamingBubble pending={pending} />}
+              </div>
+            )}
+          </div>
+          {!atBottom && (
+            <button
+              type="button"
+              onClick={() => scrollToBottom()}
+              data-ai-jump-bottom=""
+              className="absolute bottom-3 right-4 z-10 flex items-center gap-1 rounded-full border border-surface-600/60 bg-surface-800/95 px-2.5 py-1.5 text-[10px] text-surface-200 shadow-lg backdrop-blur-sm hover:bg-surface-700"
+              title="回到最新内容"
+              aria-label="回到最新内容"
+            >
+              <ArrowDown className="w-3 h-3" /> 回到底部
+            </button>
           )}
         </div>
 
@@ -545,8 +851,8 @@ export default function AITool() {
                 onChange={handleInput}
                 onKeyDown={handleKeyDown}
                 rows={1}
-                placeholder={busy ? '正在生成回答…' : '问问数据库里的任何信息…'}
-                disabled={busy}
+                placeholder={busy ? '正在生成回答…' : editing ? '先保存或取消当前编辑…' : '问问数据库里的任何信息…'}
+                disabled={busy || !!editing}
                 className="flex-1 resize-none bg-transparent text-sm text-surface-100 placeholder-surface-500 outline-none px-2 py-1.5 max-h-40"
               />
               {busy ? (
@@ -555,7 +861,7 @@ export default function AITool() {
                   <Square className="w-3.5 h-3.5 fill-current" /> 停止
                 </button>
               ) : (
-                <button onClick={() => sendMessage()} disabled={!input.trim()}
+                <button onClick={() => sendMessage()} disabled={!input.trim() || !!editing}
                   className="flex items-center justify-center w-9 h-9 rounded-xl bg-gradient-to-br from-primary-500 to-primary-600 text-white shadow-lg shadow-primary-900/40
                   disabled:opacity-40 disabled:shadow-none hover:brightness-110 active:scale-95 transition-all flex-shrink-0"
                   title="发送 (Enter)">
@@ -564,7 +870,7 @@ export default function AITool() {
               )}
             </div>
             <p className="text-[10px] text-surface-600 mt-1.5 text-center">
-              Enter 发送 · Shift+Enter 换行 · AI 只能只读查询本地数据库
+              Enter 发送 · Shift+Enter 换行 · AI 先定位表，再只读查询本地数据库
             </p>
           </div>
         </div>
@@ -574,7 +880,10 @@ export default function AITool() {
 }
 
 // ═══════════════ 消息气泡（memo：流式输出期间历史气泡不重渲染）═══
-const MessageBubble = memo(function MessageBubble({ msg, onCopy, onRegenerate, busy, isLast }) {
+const MessageBubble = memo(function MessageBubble({
+  msg, onCopy, onRegenerate, busy, isLast,
+  editing = false, editingText = '', onEditingTextChange, onSaveEdit, onCancelEdit, onEdit, onWithdraw,
+}) {
   const isUser = msg.role === 'user'
   const [copied, setCopied] = useState(false)
   const [ctxMenu, setCtxMenu] = useState(null)
@@ -595,7 +904,8 @@ const MessageBubble = memo(function MessageBubble({ msg, onCopy, onRegenerate, b
   }
 
   return (
-    <div className={`flex gap-2.5 ${isUser ? 'flex-row-reverse' : ''}`} onContextMenu={handleContextMenu}>
+    <div data-message-role={isUser ? 'user' : 'assistant'} data-message-id={msg.id}
+      className={`flex gap-2.5 ${isUser ? 'flex-row-reverse' : ''}`} onContextMenu={handleContextMenu}>
       {/* 头像 */}
       <div className={`w-7 h-7 rounded-xl flex items-center justify-center flex-shrink-0 shadow-md ${
         isUser
@@ -609,8 +919,37 @@ const MessageBubble = memo(function MessageBubble({ msg, onCopy, onRegenerate, b
             ? 'bg-gradient-to-br from-primary-600/90 to-primary-500/80 text-white rounded-tr-sm shadow-lg shadow-primary-900/20'
             : 'bg-surface-800/90 border border-surface-700/60 text-surface-200 rounded-tl-sm shadow-md'
         }`}>
-          {msg.reasoning && <ThinkingBlock text={msg.reasoning} />}
-          {isUser ? (
+          {msg.reasoning && <ThinkingBlock text={msg.reasoning} defaultOpen={isLast} />}
+          {editing ? (
+            <div className="space-y-2">
+              <textarea
+                value={editingText}
+                onChange={(e) => onEditingTextChange?.(e.target.value)}
+                autoFocus
+                rows={Math.min(8, Math.max(2, String(editingText || '').split('\n').length))}
+                aria-label={isUser ? '编辑提问' : '编辑回答'}
+                className="w-full resize-y min-h-[72px] rounded-lg border border-primary-500/40 bg-surface-950/70 px-2.5 py-2 text-[13px] leading-relaxed text-surface-100 outline-none focus:border-primary-400/70"
+                onKeyDown={(e) => {
+                  if (e.key === 'Escape') { e.preventDefault(); onCancelEdit?.() }
+                  else if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') {
+                    e.preventDefault()
+                    if (String(editingText || '').trim()) onSaveEdit?.(msg, editingText)
+                  }
+                }}
+              />
+              <div className="flex items-center justify-end gap-1.5">
+                <button type="button" onClick={() => onCancelEdit?.()}
+                  className="rounded-md px-2 py-1 text-[10px] text-surface-400 hover:text-white hover:bg-white/10 transition-colors">
+                  取消
+                </button>
+                <button type="button" onClick={() => onSaveEdit?.(msg, editingText)}
+                  disabled={!String(editingText || '').trim()}
+                  className="rounded-md bg-primary-500/80 px-2 py-1 text-[10px] text-white hover:bg-primary-500 disabled:opacity-40 transition-colors">
+                  {isUser ? '保存并重发' : '保存'}
+                </button>
+              </div>
+            </div>
+          ) : isUser ? (
             <p className="whitespace-pre-wrap">{msg.content}</p>
           ) : (
             <AIMarkdown text={msg.content} />
@@ -618,19 +957,32 @@ const MessageBubble = memo(function MessageBubble({ msg, onCopy, onRegenerate, b
           {hasTool && <ToolCallPanel toolCalls={msg.toolCalls} toolResults={msg.toolResults} />}
           {msg.error && <p className="mt-1.5 text-[11px] text-red-400">{msg.error}</p>}
         </div>
-        {/* 操作行 */}
-        <div className={`flex items-center gap-1 mt-1 opacity-0 group-hover:opacity-100 transition-opacity ${isUser ? 'flex-row-reverse' : ''}`}>
-          {!isUser && msg.content && (
-            <button onClick={handleCopy} className="flex items-center gap-1 px-1.5 py-0.5 rounded text-[10px] text-surface-500 hover:text-surface-200 hover:bg-white/5 transition-colors">
-              {copied ? <Check className="w-2.5 h-2.5 text-emerald-400" /> : <Copy className="w-2.5 h-2.5" />} 复制
+        {/* 操作行：复制 / 编辑 / 撤回；编辑时由气泡内的保存 / 取消接管 */}
+        {!editing && (
+          <div data-message-actions="" className={`flex items-center gap-1 mt-1 opacity-70 group-hover:opacity-100 focus-within:opacity-100 transition-opacity ${isUser ? 'flex-row-reverse' : ''}`}>
+            {msg.content && (
+              <button onClick={handleCopy} title="复制这条消息"
+                className="flex items-center gap-1 px-1.5 py-0.5 rounded text-[10px] text-surface-500 hover:text-surface-200 hover:bg-white/5 transition-colors">
+                {copied ? <Check className="w-2.5 h-2.5 text-emerald-400" /> : <Copy className="w-2.5 h-2.5" />} 复制
+              </button>
+            )}
+            {msg.content && (
+              <button onClick={() => onEdit?.(msg)} disabled={busy} title="编辑并重置之后的记录"
+                className="flex items-center gap-1 px-1.5 py-0.5 rounded text-[10px] text-surface-500 hover:text-surface-200 hover:bg-white/5 disabled:opacity-40 transition-colors">
+                <Pencil className="w-2.5 h-2.5" /> 编辑
+              </button>
+            )}
+            <button onClick={() => onWithdraw?.(msg)} disabled={busy} title="撤回这条及之后的记录"
+              className="flex items-center gap-1 px-1.5 py-0.5 rounded text-[10px] text-surface-500 hover:text-red-300 hover:bg-red-500/10 disabled:opacity-40 transition-colors">
+              <Undo2 className="w-2.5 h-2.5" /> 撤回
             </button>
-          )}
-          {!isUser && isLast && !busy && msg.content && !msg.aborted && !hasTool && (
-            <button onClick={onRegenerate} className="flex items-center gap-1 px-1.5 py-0.5 rounded text-[10px] text-surface-500 hover:text-surface-200 hover:bg-white/5 transition-colors">
-              <RefreshCw className="w-2.5 h-2.5" /> 重新生成
-            </button>
-          )}
-        </div>
+            {!isUser && isLast && !busy && msg.content && (!hasTool || msg.error || msg.aborted) && (
+              <button onClick={onRegenerate} className="flex items-center gap-1 px-1.5 py-0.5 rounded text-[10px] text-surface-500 hover:text-surface-200 hover:bg-white/5 transition-colors">
+                <RefreshCw className="w-2.5 h-2.5" /> 重新生成
+              </button>
+            )}
+          </div>
+        )}
       </div>
 
       {/* 右键菜单：统一 Menu 组件（方向键/Esc/焦点还原） */}
@@ -639,8 +991,17 @@ const MessageBubble = memo(function MessageBubble({ msg, onCopy, onRegenerate, b
           open={!!ctxMenu}
           anchor={ctxMenu}
           onClose={() => setCtxMenu(null)}
-          items={[{ id: 'copy', label: '拷贝文本', icon: Copy }]}
-          onSelect={async (id) => { if (id === 'copy') await handleCopy() }}
+          items={[
+            ...(msg.content ? [{ id: 'copy', label: '拷贝文本', icon: Copy }] : []),
+            ...(msg.content && !busy ? [{ id: 'edit', label: '编辑', icon: Pencil }] : []),
+            ...(!busy ? [{ id: 'withdraw', label: '撤回', icon: Undo2 }] : []),
+          ]}
+          onSelect={async (id) => {
+            if (id === 'copy') await handleCopy()
+            else if (id === 'edit') onEdit?.(msg)
+            else if (id === 'withdraw') onWithdraw?.(msg)
+            setCtxMenu(null)
+          }}
         />
       )}
     </div>
@@ -655,26 +1016,42 @@ function ToolCallPanel({ toolCalls, toolResults }) {
       <button onClick={() => setOpen(v => !v)}
         className="flex items-center gap-1.5 text-[11px] text-primary-300 hover:text-primary-200 transition-colors">
         <Database className="w-3 h-3" />
-        查询了 {toolCalls.length} 次数据库
+        调用了 {toolCalls.length} 次检索工具
         <span className="text-surface-500">{open ? '▲' : '▼'}</span>
       </button>
       {open && toolCalls.map((tc, i) => {
         const tr = toolResults?.[i]
         let summary = ''
         let isErr = false
+        let args = {}
+        try { args = JSON.parse(tc.arguments || '{}') } catch (_) {}
         try {
           const parsed = JSON.parse(tr?.content || '{}')
           if (parsed.error) { isErr = true; summary = parsed.error }
+          else if (tc.name === 'search_database_schema') summary = `命中 ${parsed.results?.length || 0} 张表`
+          else if (tc.name === 'search_lore_index') summary = `命中 ${parsed.results?.length || 0} 个条目`
+          else if (tc.name === 'describe_database_table') summary = `表 ${parsed.table || args.table || ''} · ${parsed.sample?.length || 0} 行样例`
+          else if (tc.name === 'get_database_guide') summary = `导览 ${parsed.section || '全文'} · ${String(parsed.guide || '').length} 字`
           else summary = '返回 ' + (parsed.rows?.length || 0) + ' 行' + (parsed.truncated || parsed.cellTruncated || parsed.sizeTruncated ? '（有截断）' : '')
-        } catch (_) { summary = '—' }
-        let sql = ''
-        try { sql = JSON.parse(tc.arguments || '{}').sql || '' } catch (_) {}
+        } catch (_) {
+          if (tc.name === 'read_lore_dossier') summary = `条目 ${args.id || ''} · ${String(tr?.content || '').length} 字`
+          else summary = '—'
+        }
+        const detail = String(
+          (tc.name === 'query_database' ? args.sql : '')
+          || (tc.name === 'search_database_schema' ? args.query : '')
+          || (tc.name === 'describe_database_table' ? args.table : '')
+          || (tc.name === 'get_database_guide' ? (args.section || '全文') : '')
+          || (tc.name === 'search_lore_index' ? args.query : '')
+          || (tc.name === 'read_lore_dossier' ? args.id : '')
+          || '',
+        )
         return (
           <div key={i} className="mt-1.5 rounded-lg bg-surface-950/60 border border-surface-700/60 overflow-hidden">
             <div className="flex items-center gap-1.5 px-2.5 py-1.5">
               {isErr ? <span className="text-[10px] text-red-400">⚠ {summary}</span> : <span className="text-[10px] text-emerald-400">✓ {summary}</span>}
             </div>
-            <pre className="px-2.5 pb-2 text-[10px] font-mono text-surface-400 overflow-x-auto whitespace-pre-wrap">{sql}</pre>
+            {detail && <pre className="px-2.5 pb-2 text-[10px] font-mono text-surface-400 overflow-x-auto whitespace-pre-wrap">{detail}</pre>}
           </div>
         )
       })}
@@ -683,19 +1060,35 @@ function ToolCallPanel({ toolCalls, toolResults }) {
 }
 
 // ═══════════════ 思考过程折叠块（思维链默认收起，可展开查看）═══
-function ThinkingBlock({ text, live }) {
-  const [open, setOpen] = useState(false)
+function ThinkingBlock({ text, live, defaultOpen = false }) {
+  // 直播中的思考块默认展开；用户主动收起后保持收起，不因 token 更新重新弹开
+  const [open, setOpen] = useState(live || defaultOpen)
   const bodyRef = useRef(null)
+  const bodyStickRef = useRef(true)
 
-  // live 模式下展开时自动滚动到底部，跟随思考进度
+  const handleBodyScroll = () => {
+    const el = bodyRef.current
+    if (!el) return
+    bodyStickRef.current = el.scrollHeight - el.scrollTop - el.clientHeight < 40
+  }
+
+  // 展开时回到最新思考；用户往上翻阅后不再强制拉回
   useEffect(() => {
-    if (open && live && bodyRef.current) {
-      bodyRef.current.scrollTop = bodyRef.current.scrollHeight
-    }
+    if (!open) return
+    const el = bodyRef.current
+    if (!el) return
+    bodyStickRef.current = true
+    el.scrollTop = el.scrollHeight
+  }, [open])
+
+  useEffect(() => {
+    if (!open || !live || !bodyStickRef.current) return
+    const el = bodyRef.current
+    if (el) el.scrollTop = el.scrollHeight
   }, [text, open, live])
 
   return (
-    <div className="mb-2">
+    <div className="mb-2" data-thinking-block="" data-thinking-open={open ? '1' : '0'}>
       <button onClick={() => setOpen(v => !v)}
         className="flex items-center gap-1.5 text-[10px] text-surface-500 hover:text-surface-300 transition-colors group">
         <Brain className={`w-3 h-3 ${live ? 'text-violet-400 animate-pulse' : 'text-violet-400/70'}`} />
@@ -710,7 +1103,7 @@ function ThinkingBlock({ text, live }) {
         <span className="text-surface-600 group-hover:text-surface-400 transition-colors">{open ? '▾' : '▸'}</span>
       </button>
       {open && (
-        <div ref={bodyRef}
+        <div ref={bodyRef} onScroll={handleBodyScroll} data-thinking-body=""
           className="mt-1.5 max-h-64 overflow-y-auto rounded-lg bg-surface-950/50 border border-surface-700/60 p-2.5 text-[11px] leading-relaxed text-surface-400">
           <AIMarkdown text={text} />
         </div>
@@ -735,7 +1128,7 @@ function StreamingBubble({ pending }) {
             <div className="mb-2 flex items-center gap-2 px-2.5 py-1.5 rounded-lg bg-primary-500/10 border border-primary-500/25">
               <Loader2 className="w-3 h-3 text-primary-300 animate-spin flex-shrink-0" />
               <div className="min-w-0">
-                <p className="text-[11px] text-primary-300">{runningTool.explain || '查询数据库…'}</p>
+                <p className="text-[11px] text-primary-300">{runningTool.explain || '调用数据工具…'}</p>
                 <p className="text-[10px] font-mono text-surface-500 truncate">{runningTool.sql}</p>
               </div>
             </div>
@@ -749,6 +1142,9 @@ function StreamingBubble({ pending }) {
                 </div>
               ))}
             </div>
+          )}
+          {!pending.text && !runningTool && !pending.reasoning && finishedTools.length > 0 && (
+            <p className="mb-1 text-[10px] text-surface-400">工具已返回，模型正在生成回答…</p>
           )}
           {pending.text ? (
             <div className="flex items-start">
@@ -817,11 +1213,42 @@ function EmptyState({ onAsk, settingsConfigured, onOpenSettings, onNewChat }) {
 }
 
 // ═══════════════ 设置视图 ═══════════════
+function DatabaseGuideView({ tableCount, onBack }) {
+  return (
+    <div className="h-full flex flex-col bg-surface-950">
+      <div className="flex items-center gap-3 px-4 py-3 border-b border-white/5 bg-surface-900/70">
+        <button onClick={onBack} className="p-1.5 rounded-lg text-surface-400 hover:text-white hover:bg-white/10 transition-colors" title="返回对话" aria-label="返回对话">
+          <ChevronLeft className="w-4 h-4" />
+        </button>
+        <div className="w-7 h-7 rounded-lg bg-gradient-to-br from-primary-500 to-violet-500 flex items-center justify-center">
+          <Database className="w-4 h-4 text-white" />
+        </div>
+        <div className="min-w-0">
+          <p className="text-xs font-semibold text-white">AI 数据库导览</p>
+          <p className="text-[10px] text-surface-500">
+            {tableCount > 0 ? `覆盖 ${tableCount} 张表` : '正在读取数据库结构'} · 领域路由 / 表目录 / 查询配方
+          </p>
+        </div>
+        <div className="flex-1" />
+        <span className="hidden sm:inline rounded-lg border border-emerald-500/25 bg-emerald-500/10 px-2 py-1 text-[10px] text-emerald-300">
+          每次对话自动注入导航简报
+        </span>
+      </div>
+      <div className="flex-1 overflow-y-auto px-4 py-4">
+        <div className="max-w-4xl mx-auto rounded-2xl border border-surface-700/60 bg-surface-900/50 p-4">
+          <AIMarkdown text={DATABASE_GUIDE_MARKDOWN} />
+        </div>
+      </div>
+    </div>
+  )
+}
+
 function SettingsView({ settings, updateSettings, onBack, testing, testResult, testConnection, onReset }) {
   const [showKey, setShowKey] = useState(false)
   const provider = getProvider(settings.provider)
   const isCustom = settings.provider === 'custom'
   const providerCfg = settings.providers?.[settings.provider] || { apiKey: '', baseUrl: '', model: '' }
+  const mode = settings.mode === 'deep' ? 'deep' : 'quick'
   // 文档里出现过、但已下线的旧模型名（服务端仍做别名）：展示出来，但不混进可选预设
   const retiredNames = retiredModelNames(settings.provider)
 
@@ -837,7 +1264,7 @@ function SettingsView({ settings, updateSettings, onBack, testing, testResult, t
     <div className="h-full flex flex-col">
       {/* 头部 */}
       <div className="flex items-center gap-2 px-3 py-2 border-b border-white/5 bg-surface-900/70">
-        <button onClick={onBack} className="p-1.5 rounded-lg text-surface-400 hover:text-white hover:bg-white/10 transition-colors" title="返回对话">
+        <button onClick={onBack} className="p-1.5 rounded-lg text-surface-400 hover:text-white hover:bg-white/10 transition-colors" title="返回对话" aria-label="返回对话">
           <ChevronLeft className="w-4 h-4" />
         </button>
         <Settings2 className="w-4 h-4 text-primary-400" />
@@ -874,6 +1301,27 @@ function SettingsView({ settings, updateSettings, onBack, testing, testResult, t
               ))}
             </div>
             <p className="text-[11px] text-surface-500 mt-2 leading-relaxed">{provider.desc}</p>
+          </section>
+
+          {/* 回答模式 */}
+          <section>
+            <h3 className="text-xs font-semibold text-surface-300 mb-2.5 flex items-center gap-1.5">
+              <Zap className="w-3.5 h-3.5 text-primary-400" /> 回答模式
+            </h3>
+            <div className="grid grid-cols-2 gap-2.5">
+              <button type="button" onClick={() => updateSettings({ mode: 'quick' })}
+                aria-pressed={mode === 'quick'}
+                className={`rounded-2xl border p-3 text-left transition-all ${mode === 'quick' ? 'border-sky-500/60 bg-sky-500/10 ring-1 ring-sky-500/30' : 'border-surface-700 bg-surface-800/50 hover:border-surface-500'}`}>
+                <div className="flex items-center gap-1.5 text-xs font-semibold text-sky-200"><Zap className="w-3.5 h-3.5" /> 快速模式</div>
+                <p className="mt-1 text-[10px] leading-relaxed text-surface-400">1–3 轮工具调用，优先浏览数据后直接回答；不保证全量检索，适合“查一下 / 有哪些”。</p>
+              </button>
+              <button type="button" onClick={() => updateSettings({ mode: 'deep' })}
+                aria-pressed={mode === 'deep'}
+                className={`rounded-2xl border p-3 text-left transition-all ${mode === 'deep' ? 'border-violet-500/60 bg-violet-500/10 ring-1 ring-violet-500/30' : 'border-surface-700 bg-surface-800/50 hover:border-surface-500'}`}>
+                <div className="flex items-center gap-1.5 text-xs font-semibold text-violet-200"><Brain className="w-3.5 h-3.5" /> 深度思考</div>
+                <p className="mt-1 text-[10px] leading-relaxed text-surface-400">最多 {TOOL_ROUND_LIMIT.deep} 轮检索，交叉验证主表 / 子表 / 存档字段；回答带来源、口径与未覆盖项。</p>
+              </button>
+            </div>
           </section>
 
           {/* API Key */}

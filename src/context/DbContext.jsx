@@ -1,5 +1,8 @@
 import { createContext, useContext, useState, useEffect, useCallback } from 'react'
 import { createImageQueue } from '../utils/imageQueue'
+import {
+  SIZES_SETTING_KEY, normalizeSizes, sizesDelta,
+} from '../utils/gallerySize.mjs'
 
 const DbContext = createContext(null)
 
@@ -17,6 +20,12 @@ export function DbProvider({ children }) {
   const [devMode, setDevMode] = useState(false)
   const [dualDbMode, setDualDbMode] = useState(true)
   const [defaultViewMode, setDefaultViewMode] = useState(null) // 全局默认视图模式
+  // 画廊卡片大小的默认值（每板块一个最小格宽，px）——存在基准库 settings 里，
+  // 由开发者工具栏调整；读取失败/老基准库没有该键时 normalizeSizes 回落到内置默认。
+  const [gallerySizeDefaults, setGallerySizeDefaults] = useState(() => normalizeSizes(null))
+  // 基准库里到底有没有这一行：没有时开发者工具栏也允许「保存」（把内置默认固化进基准库，
+  // 这样 export-seed 才能把它带给别人），有且值相同时按钮才显示「已是最新」
+  const [gallerySizeStored, setGallerySizeStored] = useState(false)
 
   const query = useCallback(async (sql, params = []) => {
     if (!window.electronAPI) {
@@ -29,6 +38,11 @@ export function DbProvider({ children }) {
       throw new Error(result.error)
     }
     return result
+  }, [])
+
+  const dataTrackingCheck = useCallback(async (sourceId) => {
+    if (!window.electronAPI) return { success: false, error: 'electronAPI not available' }
+    return await window.electronAPI.dataTrackingCheck(sourceId)
   }, [])
 
   const selectLocation = useCallback(async () => {
@@ -95,6 +109,36 @@ const _imageQueue = createImageQueue({
     return await window.electronAPI.getDbPath()
   }, [])
 
+  // ── 画廊卡片大小：默认值存在基准库 settings（key: gallery_card_size）──
+  // 重新读取（切换基准库 / 开发者工具栏保存后调用）
+  const reloadGallerySizeDefaults = useCallback(async () => {
+    try {
+      const res = await window.electronAPI?.settingsGetBaseline?.(SIZES_SETTING_KEY)
+      const next = normalizeSizes(res?.value ?? null)
+      setGallerySizeDefaults(next)
+      setGallerySizeStored(typeof res?.value === 'string' && res.value.length > 0)
+      return next
+    } catch (_) {
+      return null
+    }
+  }, [])
+
+  // 写回基准库（只有开发者工具栏会调用）；成功后就地更新内存值，画廊立刻跟着变
+  const saveGallerySizeDefaults = useCallback(async (sizes) => {
+    const next = normalizeSizes(sizes)
+    try {
+      const res = await window.electronAPI?.settingsSetBaseline?.(SIZES_SETTING_KEY, JSON.stringify(next))
+      if (res?.success) {
+        setGallerySizeDefaults(next)
+        setGallerySizeStored(true)
+        return { success: true, changed: sizesDelta(next) }
+      }
+      return { success: false, error: res?.error || '写入基准库失败' }
+    } catch (e) {
+      return { success: false, error: e.message }
+    }
+  }, [])
+
   const updateDatabase = useCallback(async () => {
     if (!window.electronAPI) return { success: false }
     const result = await window.electronAPI.updateDatabase()
@@ -157,6 +201,11 @@ const _imageQueue = createImageQueue({
     return await window.electronAPI.crawlWeapon(weaponName, options)
   }, [])
 
+  const checkMissingCharacters = useCallback(async () => {
+    if (!window.electronAPI) return { success: false, error: 'electronAPI not available' }
+    return await window.electronAPI.checkMissingCharacters()
+  }, [])
+
   const checkMissingWeapons = useCallback(async () => {
     if (!window.electronAPI) return { success: false, error: 'electronAPI not available' }
     return await window.electronAPI.checkMissingWeapons()
@@ -177,14 +226,14 @@ const _imageQueue = createImageQueue({
     return await window.electronAPI.crawlWishImages(periods)
   }, [])
 
-  const challengeCatalog = useCallback(async (type) => {
+  const challengeCatalog = useCallback(async (type, options = {}) => {
     if (!window.electronAPI) return { success: false, error: 'electronAPI not available' }
-    return await window.electronAPI.challengeCatalog(type)
+    return await window.electronAPI.challengeCatalog(type, options)
   }, [])
 
-  const challengeDetail = useCallback(async (type, id) => {
+  const challengeDetail = useCallback(async (type, id, options = {}) => {
     if (!window.electronAPI) return { success: false, error: 'electronAPI not available' }
-    return await window.electronAPI.challengeDetail(type, id)
+    return await window.electronAPI.challengeDetail(type, id, options)
   }, [])
 
   const downloadBannerImage = useCallback(async (url, filename) => {
@@ -195,6 +244,12 @@ const _imageQueue = createImageQueue({
   const checkMissingArtifacts = useCallback(async () => {
     if (!window.electronAPI) return { success: false, error: 'electronAPI not available' }
     return await window.electronAPI.checkMissingArtifacts()
+  }, [])
+
+  // ── 材料爬虫（背包单条目）──
+  const crawlMaterial = useCallback(async (materialId, name, options = {}) => {
+    if (!window.electronAPI) return { success: false, error: 'electronAPI not available' }
+    return await window.electronAPI.crawlMaterial(materialId, name, options)
   }, [])
 
   // ── 食物爬虫 ──
@@ -346,7 +401,7 @@ const _imageQueue = createImageQueue({
             if (window.electronAPI.setDualDbMode) {
               await window.electronAPI.setDualDbMode(ddMode)
             }
-            const DEFAULT_VIEWS = { characters: 'gallery', weapons: 'gallery', artifacts: 'gallery', materials: 'gallery', foods: 'gallery', books: 'gallery', wishes: 'images' }
+            const DEFAULT_VIEWS = { characters: 'gallery', weapons: 'gallery', artifacts: 'gallery', materials: 'gallery', foods: 'gallery', books: 'gallery', wishes: 'images', perilous: 'card' }
             if (res.config.defaultViewMode) {
               const merged = { ...DEFAULT_VIEWS, ...res.config.defaultViewMode }
               setDefaultViewMode(merged)
@@ -364,15 +419,22 @@ const _imageQueue = createImageQueue({
     loadUserConfig()
   }, [dbReady])
 
+  // 画廊卡片大小的默认值：与基准库同步（dbReady 之后再读，避免与初始化抢文件）
+  useEffect(() => {
+    if (!dbReady) return
+    reloadGallerySizeDefaults()
+  }, [dbReady, reloadGallerySizeDefaults])
+
   return (
     <DbContext.Provider value={{
       dbReady, dbPath, imagesDir, needsSetup, devMode, dualDbMode, defaultViewMode,
-      query, selectLocation, initSchema,
+      gallerySizeDefaults, gallerySizeStored, reloadGallerySizeDefaults, saveGallerySizeDefaults,
+      query, dataTrackingCheck, selectLocation, initSchema,
       readImage, importImage, deleteImage,
       getDbPath, updateDatabase, backupDatabase, importDatabase, exportSeed,
       listBackups, createBackup, restoreBackup, deleteBackup,
-      crawlCharacter, crawlWeapon, checkMissingWeapons, crawlArtifact, checkMissingArtifacts, crawlWishes, crawlWishImages, challengeCatalog, challengeDetail, downloadBannerImage, cleanupScrapeWindow, downloadMaterialImage, cleanUnusedImages,
-      crawlFood, crawlFoods, checkMissingFoods, downloadFoodImages,
+      crawlCharacter, checkMissingCharacters, crawlWeapon, checkMissingWeapons, crawlArtifact, checkMissingArtifacts, crawlWishes, crawlWishImages, challengeCatalog, challengeDetail, downloadBannerImage, cleanupScrapeWindow, downloadMaterialImage, cleanUnusedImages,
+      crawlMaterial, crawlFood, crawlFoods, checkMissingFoods, downloadFoodImages,
       crawlBook, crawlBooks, checkMissingBooks, downloadBookImages,
       checkDbIntegrity, repairWebsites,
       toggleDevMode, toggleDualDbMode,

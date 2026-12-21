@@ -4,29 +4,244 @@
 // 模拟进行中的资源获取入口，对应原版游戏内「商城」：
 //   原石兑换   160 原石 → 1 纠缠之缘 / 1 相遇之缘（数量用进度条调）
 //   星辉兑换   5 无主的星辉 → 1 纠缠之缘 / 1 相遇之缘
-//   凝取结晶   六个档位充值创世结晶；顶部「首充双倍」开关决定该档给
-//              双倍总数（base×2）还是非双倍总数（base+赠送）
+//   凝取结晶   六个档位充值创世结晶；顶部「首充双倍」开关决定该档实际到账
+//              双倍总数（base×2）还是非双倍总数（base+赠送）；卡面只写 base，
+//              多出来的部分由左上角标单独表示，避免和卡面数字重复计数
 //
 // 档位数额（价格 / 基础 / 非双倍赠送）取自游戏内商城：
 //   ￥6→60+0   ￥30→300+30   ￥98→980+110
 //   ￥198→1980+260   ￥328→3280+600   ￥648→6480+1600
 // ═════════════════════════════════════════════════════════════════
-import { useMemo, useState } from 'react'
-import { X, Minus, Plus, ShoppingBag, Gem, Sparkles, Check, Lock, Receipt } from 'lucide-react'
+import { useMemo, useRef, useState } from 'react'
+import { X, Minus, Plus, Check, Lock, Receipt } from 'lucide-react'
 import useOverlay from '../hooks/useOverlay'
 import {
   GENESIS_TIERS, PRIMOGEM_PER_FATE, GLITTER_PER_FATE, FATE_LABEL,
-  genesisTierTotal, exchangePrimogemForFate, exchangeStarglitterForFate,
+  exchangePrimogemForFate, exchangeStarglitterForFate,
   purchaseGenesis, rechargeSummary,
 } from '../utils/wishSimulator.js'
 import { SimButton, SimCurrencyIcon, CURRENCY_LABEL } from './SimulankaShared'
+import { UiIcon } from './UiIcon'
 
+// 页签图标：三个兑换/充值页签改用官方 UI 图标，账单保持 lucide 的 Receipt
+// （ui = UiIcon 的键；Lucide = 直接渲染的组件）
 const TABS = [
-  { id: 'primogem', label: '原石兑换', icon: Gem },
-  { id: 'glitter', label: '星辉兑换', icon: Sparkles },
-  { id: 'genesis', label: '凝取结晶', icon: ShoppingBag },
-  { id: 'bill', label: '账单', icon: Receipt },
+  { id: 'primogem', label: '原石兑换', ui: 'exchangePrimogem' },
+  { id: 'glitter', label: '星辉兑换', ui: 'exchangeStarglitter' },
+  { id: 'genesis', label: '凝取结晶', ui: 'genesis' },
+  { id: 'bill', label: '账单', Lucide: Receipt },
 ]
+
+// 六档充值卡面（public/Img）：档位越高水晶簇越大。
+//
+// 画布是 376×376，但实心内容只占其中一条横带（下表 y0..y1 为逐行「alpha>100 像素
+// 占比 ≥30%」的首/末行），下方一大段是全透明的 —— 直接 object-cover 会在框里留下
+// 大片空底，看起来就是「图没撑满边框」。所以记下每条内容带，渲染时把这条带子
+// 铺满内框（左右各裁掉一点边缘辉光，水晶本体完整）。
+const ART_CANVAS = 376
+const TIER_ART = {
+  g60: { src: './Img/UI_Mall_Purchase_Primogem1ststall.png', y0: 60, y1: 259 },
+  g300: { src: './Img/UI_Mall_Purchase_Primogem2ndstall.png', y0: 60, y1: 259 },
+  g980: { src: './Img/UI_Mall_Purchase_Primogem3rdstall.png', y0: 60, y1: 285 },
+  g1980: { src: './Img/UI_Mall_Purchase_Primogem4thstall.png', y0: 60, y1: 285 },
+  g3280: { src: './Img/UI_Mall_Purchase_Primogem5thstall.png', y0: 60, y1: 285 },
+  g6480: { src: './Img/UI_Mall_Purchase_Primogem6thstall.png', y0: 60, y1: 285 },
+}
+
+// 卡面框几何（比例对齐游戏内 UI，见下面 GenesisTab 的卡片结构）：
+//   道具槽 UI_MallSlotA_Bg0 是 400×300；卡面在槽内「上/左/右各留一点空隙」，
+//   下方留给「N枚创世结晶」；人民币底 UI_MallSlotA_RealMoney_S 与槽同宽、紧贴其下。
+const SLOT_AR = 4 / 3           // 槽宽 / 槽高
+const MONEY_RATIO = 0.18        // 人民币底高 / 槽宽
+const ART_GAP = 0.03            // 卡面左/右空隙（占槽宽）
+const ART_TOP = 0.04            // 卡面上空隙（占槽高）
+const ART_HEIGHT = 0.74         // 卡面高（占槽高）
+const ART_AR = (1 - 2 * ART_GAP) / (ART_HEIGHT / SLOT_AR)   // 卡面框宽高比
+
+// ── 档位卡片用的官方贴图（public/Img）──
+const SLOT_BG = './Img/UI_MallSlotA_Bg0.png'                 // 道具槽底（400×300）
+const MONEY_BAR = './Img/UI_MallSlotA_RealMoney_S.png'       // 人民币价格底（160×48）
+const DOUBLED_BADGE = './Img/UI_First_Recharge_Doubled.png'  // 首充双倍角标（143×138）
+const EXTRA_BADGE = './Img/UI_Extra_Genesis_Crystal.png'     // 额外增角标底（81×56）
+
+// 数量 / 价格的文字：字号用 cqw（跟着卡片宽度缩放），比例取自游戏内 UI 实测
+// （两处文字的墨高都约占卡宽 8%，字号取 8.6%）。
+const COUNT_STYLE = { fontSize: '8.6cqw', color: '#3a3a3c' }
+const PRICE_STYLE = { fontSize: '8.6cqw', color: '#454734' }
+// 卡面底部渐隐：游戏里卡面下缘是淡出到槽底的米色，不是一条硬边
+const ART_FADE = 'linear-gradient(to bottom, #000 72%, rgba(0,0,0,0) 100%)'
+
+// 左上角标：尺寸与位置同样跟着卡片宽度走（cqw）。
+//
+// 首充双倍：沿用已确认好看的原位置（按角标画布贴卡角，蓝色结晶会略高于卡框）。
+// 额外增：它的画布透明边很小，原位置会让粉色标签整个浮在卡框外；改为按可见
+// 内容 bbox 定位，让标签压在卡角上。可见边比卡框再向外 1cqw —— 完全贴边会显得
+// 太"缩进去"，压出一点点才像游戏里别在卡角上的标签。
+const BADGE_W = 35              // 首充双倍角标宽（占卡宽 %，对齐游戏内实测的 36）
+const DOUBLED_AR = 143 / 138    // UI_First_Recharge_Doubled 画布宽高比
+const EXTRA_H = 13.6            // 额外增角标高（占卡宽 %）
+
+const DOUBLED_L = -6.35         // 首充双倍：角标画布左边缘相对卡框（原位置）
+const DOUBLED_T = -5.92         // 首充双倍：角标画布上边缘相对卡框（原位置）
+
+// 额外增：三段式贴图按高度缩放，1 个素材像素 = EXTRA_H / 56 cqw；
+// 可见内容从 x=1、y=3 开始。EXTRA_EDGE 为正 = 可见边在卡框内，负 = 向外压出。
+const EXTRA_EDGE = -1.0         // 可见边相对卡框（占卡宽 %）
+const EXTRA_L = EXTRA_EDGE - (1 / 56) * EXTRA_H
+const EXTRA_T = EXTRA_EDGE - (3 / 56) * EXTRA_H
+const BADGE_RED_W = 0.78        // 星芒红色实心区可用宽 / 角标宽
+const BADGE_CHAR_W = 0.70       // 数字字符宽 / 字号（按最宽的 6/4/8/0 标定）
+const BADGE_NUM_MAX = 10        // 数字字号上限（占卡宽 %）
+
+/**
+ * 首充双倍角标里的「+xxx」字号：按字符数自动缩，保证不冲出星芒的红色实心区。
+ * 数字不带千位分隔符——「+6,480」是 6 个字符，字号只能给到 7.5cqw，
+ * 比短数字小一大截；去掉分隔符后 5 个字符，各档字号才能拉平。
+ */
+function doubledNumSize(text) {
+  const fit = (BADGE_W * BADGE_RED_W) / (text.length * BADGE_CHAR_W)
+  return `${Math.min(BADGE_NUM_MAX, fit).toFixed(2)}cqw`
+}
+
+/**
+ * 档位卡面：把源图的内容带（y0..y1）等比铺满卡面框（ART_AR）。
+ *
+ * 在内容带里取一块宽高比等于卡面框的最大矩形（等价 object-fit: cover 但只在带内取）：
+ *   带子比框宽 → 按高度铺满、左右各裁一点；带子比框窄 → 按宽度铺满、上下各裁一点。
+ * 尺寸与位移都用百分比（位移相对图片自身尺寸），因此框随卡片宽度变化时裁切窗口
+ * 自动跟着走，不需要读 DOM、也不需要预裁图片。
+ *
+ * 注意：本组件必须挂在「卡面框」那一层——绝对定位元素的百分比尺寸是以最近定位
+ * 祖先的 padding box 为基准的，挂到别的层上基准就变了。
+ */
+function TierArt({ tier }) {
+  const { src, y0, y1 } = tier
+  const bandH = y1 - y0 + 1
+  let cropW, cropH, x0, cropY0
+  if (ART_CANVAS / bandH >= ART_AR) {
+    cropH = bandH; cropW = cropH * ART_AR
+    x0 = (ART_CANVAS - cropW) / 2; cropY0 = y0
+  } else {
+    cropW = ART_CANVAS; cropH = cropW / ART_AR
+    x0 = 0; cropY0 = y0 + (bandH - cropH) / 2
+  }
+  return (
+    <img
+      src={src}
+      alt=""
+      draggable={false}
+      className="absolute left-0 top-0 max-w-none"
+      style={{
+        width: `${(ART_CANVAS / cropW) * 100}%`,
+        transform: `translate(${(-x0 / ART_CANVAS) * 100}%, ${(-cropY0 / ART_CANVAS) * 100}%)`,
+      }}
+    />
+  )
+}
+
+/**
+ * 官方 UI 的「三段式」贴图：左右两端是固定花纹、中间是一段平直可拉伸区。
+ *
+ * 用 border-image 实现最贴切——左右切片按同一个缩放比 k 落进左右边框区
+ * （横竖同一个 k，所以花纹只等比缩小、不会拉变形），中间切片被横向拉长
+ * 填满内容区（所以整块能随文字长度变宽）。`fill` 关键字必须带上：
+ * 否则 border-image 默认丢弃中段，卡片中间会空掉。
+ *
+ * @param {string} src 图片路径
+ * @param {number} imgW 图片原始宽（px）
+ * @param {number} imgH 图片原始高（px）
+ * @param {number} capL 左侧固定花纹宽（图片像素）
+ * @param {number} capR 右侧固定花纹宽（图片像素）
+ * @param {string} height 渲染高度，任意长度（px / cqw / calc 都行）
+ */
+function threeSlice(src, { imgW, imgH, capL, capR, height }) {
+  // 切片落在边框区，宽度按同一比例 k = height / imgH 换算，因此写 calc
+  const len = n => `calc(${n} * ${height} / ${imgH})`
+  return {
+    height,
+    borderStyle: 'solid',
+    borderWidth: `0 ${len(capR)} 0 ${len(capL)}`,
+    borderImageSource: `url(${src})`,
+    borderImageSlice: `0 ${capR} 0 ${capL} fill`,
+    borderImageWidth: `0 ${len(capR)} 0 ${len(capL)}`,
+    borderImageRepeat: 'stretch',
+    borderImageOutset: 0,
+  }
+}
+
+/**
+ * 首充双倍角标：官方星芒底图，两行文字都压在红色实心区里
+ * （正上方被结晶占住，所以整体下移；行位取自游戏内 UI 实测）。
+ */
+function DoubledBadge({ value }) {
+  const num = `+${value}`
+  return (
+    <span
+      className="relative block"
+      style={{
+        width: `${BADGE_W}cqw`, aspectRatio: `${DOUBLED_AR}`,
+        backgroundImage: `url(${DOUBLED_BADGE})`, backgroundSize: '100% 100%', backgroundRepeat: 'no-repeat',
+      }}
+      title="首充双倍"
+    >
+      <span
+        className="absolute inset-x-0 text-center font-semibold text-white"
+        style={{ top: '34%', transform: 'translateY(-50%)', fontSize: '8.2cqw', lineHeight: 1, textShadow: '0 1px 2px rgba(120,20,30,0.5)' }}
+      >
+        双倍！
+      </span>
+      <span
+        className="absolute inset-x-0 text-center font-semibold text-white tabular-nums"
+        style={{ top: '66%', transform: 'translateY(-50%)', fontSize: doubledNumSize(num), lineHeight: 1, textShadow: '0 1px 2px rgba(120,20,30,0.5)' }}
+      >
+        {num}
+      </span>
+    </span>
+  )
+}
+
+/** 额外增角标：官方晶体标签底图，随「额外增 + 结晶图标 + 数量」的长度三段式拉长 */
+function ExtraBadge({ value }) {
+  return (
+    <span
+      className="inline-flex items-center gap-1 pl-1 pr-1.5 font-medium leading-none text-white"
+      style={{
+        ...threeSlice(EXTRA_BADGE, { imgW: 81, imgH: 56, capL: 30, capR: 42, height: `${EXTRA_H}cqw` }),
+        fontSize: '6.6cqw',
+        textShadow: '0 1px 1px rgba(120,20,30,0.4)',
+      }}
+    >
+      额外增
+      {/* 创世结晶图标：素材是 256×256、图形只占中间 ~71%，所以盒子要给得比字大
+          （9.4cqw 盒 ≈ 6.7cqw 的可见图形），否则视觉上会比旁边的文字小一圈 */}
+      <span className="inline-flex" style={{ width: '9.4cqw', height: '9.4cqw' }}>
+        <SimCurrencyIcon kind="genesis" size={11} className="w-full h-full" />
+      </span>
+      <span className="tabular-nums">{value.toLocaleString()}</span>
+    </span>
+  )
+}
+
+// ═════════════════════════════════════════════════════════════════
+// 点空白关闭
+// ═════════════════════════════════════════════════════════════════
+
+/**
+ * 遮罩层「点空白关闭」：只有按下与抬起都落在遮罩本身时才关。
+ *
+ * 只看 click.target 不够——在面板里按下（比如拖数量进度条）、拖到遮罩上松手时，
+ * click 的目标会算成两者的共同祖先（也就是遮罩），于是一拖就把商城关了。
+ */
+function useBackdropClose(onClose) {
+  const armedRef = useRef(false)
+  return {
+    onMouseDown: e => { armedRef.current = e.target === e.currentTarget },
+    onClick: e => {
+      if (armedRef.current && e.target === e.currentTarget) onClose()
+      armedRef.current = false
+    },
+  }
+}
 
 // ═════════════════════════════════════════════════════════════════
 // 描边语义（全商城统一）
@@ -190,7 +405,7 @@ function GenesisTab({ runtime, onApply }) {
   }
 
   return (
-    <div className="space-y-3">
+    <div className="space-y-4">
       <div className="flex items-center gap-3 px-3 py-2.5 rounded-lg bg-white/5 border border-white/10">
         <label className="flex items-center gap-2 text-xs text-white/80 cursor-pointer">
           <input
@@ -207,39 +422,59 @@ function GenesisTab({ runtime, onApply }) {
         </span>
       </div>
 
-      <div className="grid grid-cols-3 gap-3">
-        {GENESIS_TIERS.map((t, i) => {
-          const total = genesisTierTotal(t, doubleFirst)
+      <div className="grid grid-cols-3 gap-x-4 gap-y-5">
+        {GENESIS_TIERS.map(t => {
           const extra = doubleFirst ? t.base : t.bonus
-          // 档位越高水晶簇画得越大，呼应原版（60 一小颗 → 6480 一整簇）
-          const artSize = 40 + i * 4
           return (
             <button
               key={t.id} type="button" onClick={() => buy(t)}
-              className={`group relative flex flex-col items-center gap-1.5 pt-5 pb-3 px-2 rounded-lg border transition-colors ${
-                'border-white/10 bg-black/20 hover:border-primary-400/60 hover:bg-white/5'}`}
+              className="group relative flex flex-col transition-[filter] duration-150 hover:brightness-[1.06] active:brightness-95"
+              style={{ containerType: 'inline-size' }}
             >
-              {/* 左上角标：双倍 / 额外赠送 */}
+              {/* 左上角标：首充双倍沿用原位置；额外增按可见边定位，略压出卡角。 */}
               <span
-                className={`absolute -top-2 left-1.5 px-1.5 py-0.5 rounded text-[10px] leading-tight border ${
-                  doubleFirst
-                    ? 'bg-rose-500/85 border-rose-300/60 text-white'
-                    : 'bg-sky-500/85 border-sky-300/60 text-white'}`}
+                className="absolute z-10"
+                style={doubleFirst
+                  ? { left: `${DOUBLED_L}cqw`, top: `${DOUBLED_T}cqw` }
+                  : { left: `${EXTRA_L}cqw`, top: `${EXTRA_T}cqw` }}
               >
-                {doubleFirst ? (
-                  <><span className="font-medium">双倍！</span><br />+{extra.toLocaleString()}</>
-                ) : (
-                  <><span className="font-medium">额外赠</span><br />{extra.toLocaleString()}</>
-                )}
+                {doubleFirst ? <DoubledBadge value={extra} /> : <ExtraBadge value={extra} />}
               </span>
 
-              <div className="w-16 h-16 flex items-center justify-center">
-                <SimCurrencyIcon kind="genesis" size={artSize} />
+              {/* 道具槽：官方底图决定整张卡的大小与比例 */}
+              <div
+                className="relative w-full"
+                style={{ aspectRatio: `${SLOT_AR}`, backgroundImage: `url(${SLOT_BG})`, backgroundSize: '100% 100%' }}
+              >
+                {/* 卡面：上/左/右各留一点空隙，下缘渐隐进槽底 */}
+                <div
+                  className="absolute overflow-hidden"
+                  style={{
+                    left: `${ART_GAP * 100}%`, right: `${ART_GAP * 100}%`,
+                    top: `${ART_TOP * 100}%`, height: `${ART_HEIGHT * 100}%`,
+                    WebkitMaskImage: ART_FADE, maskImage: ART_FADE,
+                  }}
+                >
+                  {TIER_ART[t.id]
+                    ? <TierArt tier={TIER_ART[t.id]} />
+                    : <div className="w-full h-full flex items-center justify-center"><SimCurrencyIcon kind="genesis" size={96} /></div>}
+                </div>
+
+                {/* 卡面只写基础数量；双倍 / 额外增由左上角标表达，避免重复计数 */}
+                <div className="absolute inset-x-0 text-center font-semibold" style={{ bottom: '1.2%', lineHeight: 1.15, ...COUNT_STYLE }}>
+                  {t.base.toLocaleString()}枚创世结晶
+                </div>
               </div>
-              <div className="text-[11px] text-white/85 text-center leading-tight">
-                {total.toLocaleString()}枚创世结晶
-              </div>
-              <div className="mt-0.5 w-full text-center text-xs font-medium text-amber-200 bg-amber-400/10 border-t border-amber-300/25 py-1 rounded-b">
+
+              {/* 人民币价格：与道具槽同宽、紧贴其下，与槽一起构成一个档位 */}
+              <div
+                className="w-full flex items-center justify-center font-semibold"
+                style={{
+                  aspectRatio: `${1 / MONEY_RATIO}`,
+                  backgroundImage: `url(${MONEY_BAR})`, backgroundSize: '100% 100%',
+                  ...PRICE_STYLE,
+                }}
+              >
                 ￥{t.price.toFixed(2)}
               </div>
             </button>
@@ -248,7 +483,7 @@ function GenesisTab({ runtime, onApply }) {
       </div>
 
       <p className="text-[10px] text-white/35 leading-relaxed">
-        标准价格为人民币 1:10。首充双倍到账 = 基础数量 × 2；非首充到账 = 基础数量 + 额外赠送。
+        标准价格为人民币 1:10。卡面数字为基础数量；首充双倍到账 = 基础数量 × 2，非首充到账 = 基础数量 + 额外赠送（多出来的部分看左上角标）。
         原版每次周年庆版本重置首充双倍，用上方开关表示你当前是否还有首充机会。
       </p>
     </div>
@@ -340,6 +575,7 @@ function BillTab({ runtime }) {
  */
 export default function SimulankaShop({ runtime, onClose, onApply, onOpenConvert }) {
   const ov = useOverlay({ open: true, onClose, label: '商城', initialFocus: 'auto' })
+  const backdrop = useBackdropClose(onClose)
   const [tab, setTab] = useState('primogem')
   const res = runtime.resources
 
@@ -352,12 +588,12 @@ export default function SimulankaShop({ runtime, onClose, onApply, onOpenConvert
   ]), [res])
 
   return (
-    <div ref={ov.overlayRef} {...ov.overlayProps}
+    <div ref={ov.overlayRef} {...ov.overlayProps} {...backdrop}
       className="absolute inset-0 z-50 flex items-center justify-center bg-black/60 backdrop-blur-sm p-4">
       <div className="w-full max-w-[820px] h-[86%] flex flex-col rounded-xl bg-surface-900 border border-white/10 shadow-2xl overflow-hidden">
         {/* 顶栏：标题 + 货币 + 关闭 */}
         <div className="flex items-center gap-3 px-4 py-2.5 border-b border-white/10 shrink-0">
-          <ShoppingBag className="w-4 h-4 text-primary-300" aria-hidden="true" />
+          <UiIcon name="shop" size={16} className="text-primary-300" />
           <h3 className="text-sm font-medium text-white">商城</h3>
           <span className="text-[10px] text-white/35">请适度娱乐，理性消费</span>
           <div className="ml-auto flex items-center gap-2.5">
@@ -387,7 +623,6 @@ export default function SimulankaShop({ runtime, onClose, onApply, onOpenConvert
           {/* 左侧栏 */}
           <nav className="w-[132px] shrink-0 border-r border-white/10 bg-black/20 p-2 space-y-1">
             {TABS.map(t => {
-              const Icon = t.icon
               const on = tab === t.id
               return (
                 <button
@@ -396,7 +631,9 @@ export default function SimulankaShop({ runtime, onClose, onApply, onOpenConvert
                     on ? 'bg-primary-500/20 border-primary-400/45 text-primary-100'
                        : 'bg-transparent border-transparent text-white/55 hover:bg-white/10'}`}
                 >
-                  <Icon className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                  {t.ui
+                    ? <UiIcon name={t.ui} size={14} />
+                    : <t.Lucide className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />}
                   <span className="truncate">{t.label}</span>
                 </button>
               )
@@ -426,12 +663,13 @@ export default function SimulankaShop({ runtime, onClose, onApply, onOpenConvert
  */
 export function GenesisConvertPanel({ resources, onClose, onApply }) {
   const ov = useOverlay({ open: true, onClose, label: '创世结晶转换为原石', initialFocus: 'auto' })
+  const backdrop = useBackdropClose(onClose)
   const max = Math.max(0, Math.floor(resources.genesis))
   const [n, setN] = useState(Math.min(160, max))
   const v = Math.min(n, max)
 
   return (
-    <div ref={ov.overlayRef} {...ov.overlayProps}
+    <div ref={ov.overlayRef} {...ov.overlayProps} {...backdrop}
       className="absolute inset-0 z-[60] flex items-center justify-center bg-black/60 backdrop-blur-sm p-4">
       <div className="w-full max-w-[380px] rounded-xl bg-surface-900 border border-white/10 shadow-2xl overflow-hidden">
         <div className="flex items-center justify-between px-4 py-2.5 border-b border-white/10">

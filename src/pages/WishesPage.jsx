@@ -1,5 +1,5 @@
 import { useState, useEffect, useLayoutEffect, useRef } from 'react'
-import { useNavigate } from 'react-router-dom'
+import { useNavigate, useSearchParams } from 'react-router-dom'
 import { useDb } from '../context/DbContext'
 import { useNav } from '../context/NavContext'
 import { useLazyImage, bumpLazyRevision } from '../hooks/useLazyImage'
@@ -9,6 +9,8 @@ import SearchBar from '../components/SearchBar'
 import EditModal, { FormInput, ImagePicker } from '../components/EditModal'
 import Lightbox from '../components/Lightbox'
 import ItemThumb from '../components/ItemThumb'
+import { ShareIconButton, useShareCard } from '../components/ShareCard'
+import { buildWishShareSpec } from '../utils/shareCardSpecs.mjs'
 
 const BANNER_TYPES = {
   'character-event': '角色活动祈愿',
@@ -28,6 +30,7 @@ function parseBannerImages(raw) {
 
 export default function WishesPage() {
   const { query, readImage } = useDb()
+  const share = useShareCard()
   const { restorePage, savePage, consumeBackToList } = useNav()
   const restoringScroll = useRef(false)
 
@@ -59,6 +62,13 @@ export default function WishesPage() {
   const [saving, setSaving] = useState(false)
   const [lightbox, setLightbox] = useState(null)
 
+  // 全局搜索深链：/wishes?focus=<id> 定位到某一期卡池
+  const [searchParams] = useSearchParams()
+  const focusWishId = Number(searchParams.get('focus')) || null
+  const [focusWish, setFocusWish] = useState(null)
+  const wishRefs = useRef(new Map())
+  const wishFocusScrolled = useRef(false)
+
   const initialLoadDone = useRef(false)
 
   // Load all data
@@ -74,6 +84,14 @@ export default function WishesPage() {
 
   // ── 状态持久化 ──
   useEffect(() => {
+    // 全局搜索带 focus 进来：先按默认卡池加载，等 focusWish 查到 banner_type 再切过去
+    if (focusWishId) {
+      const main = document.querySelector('main')
+      if (main) main.scrollTo(0, 0)
+      initialLoadDone.current = true
+      loadWishes()
+      return
+    }
     const isBack = consumeBackToList()
     if (isBack) {
       restorePage('wishes').then(saved => {
@@ -95,6 +113,36 @@ export default function WishesPage() {
       loadWishes()
     }
   }, [])
+
+  // 查到目标卡池后切到它所在的祈愿类型（bannerType 变化会触发重新加载）
+  useEffect(() => {
+    if (!focusWishId) { setFocusWish(null); wishFocusScrolled.current = false; return undefined }
+    let cancelled = false
+    wishFocusScrolled.current = false
+    // 页面内搜索可能把目标期过滤掉；深链进来先清空它
+    setSearch('')
+    query('SELECT id, banner_type, version, phase FROM wishes WHERE id = ?', [focusWishId])
+      .then(res => {
+        const row = res?.data?.[0]
+        if (!row || cancelled) return
+        setFocusWish(row)
+        if (row.banner_type && row.banner_type !== bannerType) setBannerType(row.banner_type)
+      })
+      .catch(() => {})
+    return () => { cancelled = true }
+  }, [focusWishId])
+
+  // 数据就位后把目标期滚到视野中间；轻微高亮，避免用户以为只是打开了列表
+  useEffect(() => {
+    if (!focusWish || wishFocusScrolled.current) return undefined
+    const el = wishRefs.current.get(focusWish.id)
+    if (!el) return undefined
+    const timer = setTimeout(() => {
+      el.scrollIntoView({ block: 'center', behavior: 'smooth' })
+      wishFocusScrolled.current = true
+    }, 90)
+    return () => clearTimeout(timer)
+  }, [focusWish, wishes])
   // 数据加载完成后恢复滚轮位置
   useEffect(() => {
     if (wishes.length === 0 && banners.length === 0) return
@@ -428,6 +476,22 @@ export default function WishesPage() {
     return bannerItems.filter(i => i.banner_id === bannerId)
   }
 
+  function openShareWish(wish) {
+    const wishBanners = getBannersForWish(wish.id)
+    const bannerIds = new Set(wishBanners.map(b => b.id))
+    share.open({
+      title: '分享祈愿',
+      subtitle: `${wish.version} 第${wish.phase}期`,
+      buildSpec: () => buildWishShareSpec({
+        wish,
+        banners: wishBanners,
+        bannerItems: bannerItems.filter(i => bannerIds.has(i.banner_id)),
+        charMap,
+        weaponMap,
+      }),
+    })
+  }
+
   return (
     <div className="p-6">
       {/* Header row */}
@@ -529,7 +593,13 @@ export default function WishesPage() {
           const isActive = started && notEnded
           return (
             <div key={wish.id + '|s' + search + sortAsc}
+              ref={el => {
+                if (el) wishRefs.current.set(wish.id, el)
+                else wishRefs.current.delete(wish.id)
+              }}
+              data-help-target="wish-card"
               className={`rounded-xl overflow-hidden
+                ${focusWish?.id === wish.id ? 'ring-2 ring-primary-400/60' : ''}
                 ${isActive
                   ? 'border-2 animate-rainbow-border'
                   : 'border border-surface-800'
@@ -550,6 +620,10 @@ export default function WishesPage() {
                   {wish.start_date || '?'} 至 {wish.end_date || '?'}
                 </div>
                 <span className="text-xs text-surface-600">{wishBanners.length} 个卡池</span>
+                <ShareIconButton
+                  onClick={(e) => { e.stopPropagation(); openShareWish(wish) }}
+                  className="flex-shrink-0"
+                />
               </div>
 
               {/* Card pools */}

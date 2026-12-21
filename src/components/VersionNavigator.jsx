@@ -1,77 +1,70 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
+import { colorOf, isSeriesStart, labelOf, majorOf, minorOf, toneOf } from '../utils/versionSeries'
 
 /**
- * 版本导航条 —— 把更新日志的长滚动条升级成可定位版本的导航轨。
+ * 版本导航条 —— 更新日志长页面的「版本目录胶囊」。
  *
- * 布局（从左到右，贴在滚动容器右缘）：
+ * 视觉结构（贴在滚动容器右缘的一条玻璃胶囊）：
  *
- *   内容 │← 刻度带 →│ 空隙 │ 轨道+滑块 │
+ *   ┌──────┐
+ *   │ 当前  │  ← 顶部实时读数：当前版本 / 悬停预览
+ *   │ 7.1  │
+ *   │ 冰 · 8项
+ *   ├──────┤
+ *   │ ● 7.x │  ← 系列节点：x.0 用系列色标出，悬停展开该系列版本
+ *   │ ·    │
+ *   │ ·    │
+ *   │ ● 6.x │
+ *   │ ...  │
+ *   │  ▐   │  ← 右侧细轨道 + 滑块，等价原生滚动条
+ *   └──────┘
  *
- * · 刻度带：版本刻度的**交互区**。它整体位于轨道左侧、向左加宽伸向内容，
- *   因此永远不会盖住右侧的滑块，滑块可以正常拖拽。
- * · 轨道 + 滑块：等价于原生滚动条，按下即定位、按住可拖拽。
- *
- * 刻度显示规则：
- * · 默认只显示每个系列的**首个版本**（x.0），并按系列上色、加长加粗；
- * · 指针进入某个系列的范围时，才展开该系列的全部刻度（避免 50+ 条挤在一起）。
+ * 双列画册里同一行可能有两张卡，因此刻度按「行」去重：一个刻度对应一行卡片，
+ * 点击滚到该行第一张卡。系列节点仍然独立显示，保证 x.0 的定位不被行合并掉。
  *
  * 位置全部由滚动容器实时几何算出，侧栏折叠 / 开发者工具栏 / 窗口缩放都会自动跟随。
  */
 
-/** 导航条距窗口右缘 */
-const EDGE_W = 2
-/** 轨道宽度（与原生滚动条等宽） */
-const TRACK_W = 6
-/** 刻度带与轨道之间的空隙，保证两者交互区不重叠 */
-const GAP_W = 6
-/** 刻度带宽度 —— 交互区，向左加宽伸向内容 */
-const BAND_W = 30
-/** 导航条本体宽度 */
-const RAIL_W = TRACK_W + GAP_W + BAND_W
-/** 导航条与浮动按钮之间留的缝 */
+/** 胶囊距窗口右缘 */
+const EDGE_W = 10
+/** 胶囊宽度 */
+const RAIL_W = 68
+/** 胶囊与右侧浮动按钮之间留的缝 */
 const GAP_TO_BUTTONS_W = 8
 /**
- * 浮动按钮的右侧偏移：紧贴导航条左侧、只留一条小缝。
+ * 浮动按钮的右侧偏移：紧贴胶囊左侧、只留一条小缝。
  * 通过 --page-rail-reserve-w 广播给全局；没有导航条的页面由 CSS 回退到 0.5rem。
  */
 const BUTTON_OFFSET_W = EDGE_W + RAIL_W + GAP_TO_BUTTONS_W
 /**
  * 正文让出的右边距。
  *
- * 导航条是贴右缘的全高滚动条，浮动按钮又必须在它左边，两者叠加约 90px。
- * 默认窗口(1400)下 main 里正文的右缘距窗口右缘只有约 36px，塞不下这条车道，
- * 所以必须由正文让出空间——否则按钮只能压在卡片上。
- * 用 --page-rail-gutter-w 广播，由 index.css 施加到滚动容器。
+ * 胶囊(68) + 右缘(10) + 按钮(38) + 两道缝 ≈ 136px。默认窗口(1400)下正文
+ * 右缘距窗口右缘只有约 36px，塞不下这条车道，所以必须由正文让出空间——
+ * 否则胶囊只能压在卡片上。页面根节点自身还有 px-5/6 内边距，因此 main
+ * 的右 padding 取 112，实际正文右缘距窗口约 132–136，刚好在按钮左侧留 12px。
  */
-const CONTENT_GUTTER_W = 72
+const CONTENT_GUTTER_W = 112
 
-/**
- * 系列配色：直接沿用项目既有的元素配色（见 components/WorldTree.jsx 的 EC 表）。
- * 1.x 是风+岩的混合（渐变），2.x 雷、3.x 草、4.x 水、5.x 火、6.x/7.x 冰。
- */
-const SERIES_TONE = {
-  1: 'bg-gradient-to-r from-cyan-400 to-yellow-400', // 风 + 岩
-  2: 'bg-purple-400', // 雷
-  3: 'bg-green-400',  // 草
-  4: 'bg-blue-400',   // 水
-  5: 'bg-red-400',    // 火
-  6: 'bg-sky-300',    // 冰
-  7: 'bg-sky-300',    // 冰
-}
-const toneOf = major => SERIES_TONE[major] || 'bg-surface-400'
+/** 轨道距胶囊右缘 / 轨道宽度 */
+const TRACK_RIGHT = 7
+const TRACK_W = 4
+/** 刻度带宽度：整体在轨道左侧，不会遮挡滑块 */
+const BAND_W = 50
+/** 顶部读数区高度 */
+const HEADER_H = 44
 
-const majorOf = v => Number(String(v).split('.')[0]) || 0
-const minorOf = v => Number(String(v).split('.')[1] ?? 0) || 0
-const isSeriesStart = v => minorOf(v) === 0
+const clampPct = pct => Math.min(99, Math.max(1, pct))
 
-export default function VersionNavigator({ versions, bottomInset = 0 }) {
+export default function VersionNavigator({ versions, meta = {}, bottomInset = 0 }) {
   const railRef = useRef(null)
+  const bodyRef = useRef(null)
   const [marks, setMarks] = useState([])          // [{ version, offset }]
   const [view, setView] = useState({ scrollTop: 0, scrollHeight: 1, clientHeight: 1 })
   const [box, setBox] = useState(null)            // 滚动容器可视区 { top, bottom }
   const [vp, setVp] = useState(() => window.innerHeight)
   const [hoverMajor, setHoverMajor] = useState(null)   // 指针所在系列
-  const [hover, setHover] = useState(null)             // 指针所在刻度
+  const [hoverMark, setHoverMark] = useState(null)     // 指针所在刻度 { version, offset, major, total }
 
   const getScroller = () => document.querySelector('main')
 
@@ -143,11 +136,16 @@ export default function VersionNavigator({ versions, bottomInset = 0 }) {
 
   useEffect(() => { measureMarks() }, [versions, measureMarks])
 
-  const railH = box ? Math.max(0, vp - box.top - (vp - box.bottom) - 16 - bottomInset) : 0
+  // 滚动容器的 border box 可能比视口更高（例如 dev 工具栏的 pb-10），
+  // 胶囊底边必须以视口为上限，否则会压到最底部的工具栏上。
+  const railH = box
+    ? Math.max(0, Math.min(box.bottom, vp) - box.top - 16 - bottomInset)
+    : 0
+  const bodyH = Math.max(0, railH - HEADER_H)
 
-  // 系列区间：按文档偏移把版本归到各个 x 系列，区间向下取到下一个系列的开头，
-  // 这样指针落在刻度带任意位置都能唯一命中一个系列。
-  const seriesRanges = useMemo(() => {
+  // 系列区间：按文档偏移归组，区间向下取到下一个系列开头，保证指针命中唯一系列。
+  // 系列节点优先落在 x.0（倒序时它位于该系列块的底部），缺少 x.0 时退回块内第一个版本。
+  const series = useMemo(() => {
     const sorted = [...marks].sort((a, b) => a.offset - b.offset)
     const groups = []
     for (const m of sorted) {
@@ -156,22 +154,69 @@ export default function VersionNavigator({ versions, bottomInset = 0 }) {
       if (!g || g.major !== maj) groups.push({ major: maj, start: m.offset, marks: [m] })
       else g.marks.push(m)
     }
-    return groups.map((g, i) => ({ ...g, end: i + 1 < groups.length ? groups[i + 1].start : Infinity }))
+    return groups.map(g => {
+      const anchor = g.marks.find(m => minorOf(m.version) === 0) || g.marks[0]
+      return { ...g, anchorOffset: anchor.offset, anchorVersion: anchor.version }
+    })
   }, [marks])
 
-  const activeVersion = useMemo(() => {
-    const t = view.scrollTop + 48
-    const sorted = [...marks].sort((a, b) => a.offset - b.offset)
-    let cur = sorted[0]?.version ?? null
-    for (const m of sorted) { if (m.offset <= t) cur = m.version; else break }
-    return cur
-  }, [marks, view.scrollTop])
-  const activeMajor = activeVersion ? majorOf(activeVersion) : null
+  const seriesRanges = useMemo(
+    () => series.map((s, i) => ({ ...s, end: i + 1 < series.length ? series[i + 1].start : Infinity })),
+    [series],
+  )
+  const seriesAnchorKeys = useMemo(() => new Set(series.map(s => Math.round(s.anchorOffset))), [series])
 
-  // 默认只显示 x.0；指针所在系列展开全部刻度
-  const visibleMarks = useMemo(
-    () => marks.filter(m => isSeriesStart(m.version) || majorOf(m.version) === hoverMajor),
-    [marks, hoverMajor],
+  // 刻度按「行」去重：双列里同一行两张卡拥有同一个 offset
+  const rows = useMemo(() => {
+    const map = new Map()
+    for (const m of marks) {
+      const key = Math.round(m.offset)
+      if (!map.has(key)) map.set(key, { offset: m.offset, versions: [] })
+      map.get(key).versions.push(m.version)
+    }
+    return [...map.values()]
+      .sort((a, b) => a.offset - b.offset)
+      .map(row => ({
+        ...row,
+        key: Math.round(row.offset),
+        major: majorOf(row.versions[0]),
+        labelVersion: row.versions[0],
+        isSeriesStart: row.versions.some(isSeriesStart),
+      }))
+  }, [marks])
+
+  const activeRow = useMemo(() => {
+    if (rows.length === 0) return null
+    const t = view.scrollTop + 48
+    let cur = rows[0]
+    for (const row of rows) { if (row.offset <= t) cur = row; else break }
+    return cur
+  }, [rows, view.scrollTop])
+
+  const activeVersion = activeRow?.versions[0] || null
+  const activeMajor = activeRow?.major ?? null
+  const activeExtra = activeRow ? activeRow.versions.length - 1 : 0
+
+  // 非系列首行的刻度只在悬停该系列时展开；当前行始终保留一个定位点，
+  // 默认态只显示系列，避免 50 行刻度把胶囊挤满。
+  const visibleRows = useMemo(() => {
+    const list = rows.filter(row => !row.isSeriesStart && row.major === hoverMajor)
+    if (
+      activeRow
+      && !activeRow.isSeriesStart
+      && !seriesAnchorKeys.has(activeRow.key)
+      && !list.some(row => row.key === activeRow.key)
+    ) {
+      list.push(activeRow)
+    }
+    return list.sort((a, b) => a.offset - b.offset)
+  }, [rows, hoverMajor, activeRow, seriesAnchorKeys])
+  const visibleRowKeys = useMemo(() => new Set(visibleRows.map(row => row.key)), [visibleRows])
+
+  // 其余行只留一颗极淡的装饰点，保留时间轴的密度感
+  const dimRows = useMemo(
+    () => rows.filter(row => !row.isSeriesStart && !visibleRowKeys.has(row.key)),
+    [rows, visibleRowKeys],
   )
 
   const jumpTo = useCallback((offset) => {
@@ -180,13 +225,13 @@ export default function VersionNavigator({ versions, bottomInset = 0 }) {
     c.scrollTo({ top: Math.max(0, offset - 8), behavior: 'smooth' })
   }, [])
 
-  const pctOf = (offset) => (offset / view.scrollHeight) * 100
+  const pctOf = offset => (offset / view.scrollHeight) * 100
 
-  // 刻度带：只做"命中系列"判断，不参与滚动，所以不会和滑块抢事件
+  // 刻度带：命中所属系列，只负责展开，不参与滚动，因此不会和滑块抢事件
   const onBandMove = useCallback((e) => {
-    const rail = railRef.current
-    if (!rail) return
-    const r = rail.getBoundingClientRect()
+    const band = e.currentTarget
+    if (!band) return
+    const r = band.getBoundingClientRect()
     const ratio = Math.min(1, Math.max(0, (e.clientY - r.top) / r.height))
     const offset = ratio * view.scrollHeight
     const hit = seriesRanges.find(s => offset >= s.start && offset < s.end)
@@ -196,14 +241,14 @@ export default function VersionNavigator({ versions, bottomInset = 0 }) {
   // 轨道：按下即定位并进入拖拽（与原生滚动条一致）
   const onTrackMouseDown = useCallback((e) => {
     const c = getScroller()
-    const rail = railRef.current
-    if (!c || !rail) return
+    const body = bodyRef.current
+    if (!c || !body) return
     e.preventDefault()
     e.stopPropagation()
-    const railRect = rail.getBoundingClientRect()
+    const r = body.getBoundingClientRect()
     const maxScroll = Math.max(0, c.scrollHeight - c.clientHeight)
     const apply = (clientY) => {
-      const ratio = Math.min(1, Math.max(0, (clientY - railRect.top) / railRect.height))
+      const ratio = Math.min(1, Math.max(0, (clientY - r.top) / r.height))
       const target = ratio * c.scrollHeight - c.clientHeight / 2
       c.scrollTop = Math.max(0, Math.min(maxScroll, target))
     }
@@ -221,83 +266,148 @@ export default function VersionNavigator({ versions, bottomInset = 0 }) {
 
   const thumbTop = pctOf(view.scrollTop)
   const thumbH = Math.max(1.5, (view.clientHeight / view.scrollHeight) * 100)
+  const displayVersion = hoverMark?.version || activeVersion
+  const displayMajor = displayVersion ? majorOf(displayVersion) : activeMajor
+  const displayColor = colorOf(displayMajor)
+  const displayLabel = labelOf(displayMajor)
+  const displayTotal = displayVersion ? meta?.[displayVersion]?.total : null
+  const displayExtra = hoverMark ? 0 : activeExtra
+
+  const clearHover = () => { setHoverMark(null); setHoverMajor(null) }
 
   return (
     <div
       ref={railRef}
       data-version-rail=""
-      onMouseLeave={() => { setHover(null); setHoverMajor(null) }}
+      data-help-target="changelog-nav"
+      role="navigation"
+      aria-label="版本导航"
+      onMouseLeave={clearHover}
       className="fixed z-[45] select-none"
       style={{ right: EDGE_W, top: box.top + 8, width: RAIL_W, height: railH }}
     >
-      {/* ── 刻度带：交互区整体在轨道左侧，不会遮挡滑块 ── */}
       <div
-        data-rail-band=""
-        className="absolute top-0 bottom-0 cursor-pointer"
-        style={{ right: TRACK_W + GAP_W, width: BAND_W }}
-        onMouseMove={onBandMove}
+        className="flex h-full flex-col overflow-hidden rounded-2xl border border-white/10 bg-surface-900/75 shadow-[0_18px_44px_-14px_rgba(0,0,0,0.85)]"
+        style={{ backgroundImage: `linear-gradient(180deg, ${displayColor}18 0%, rgba(15,18,26,0) 180px)` }}
       >
-        {visibleMarks.map(m => {
-          const start = isSeriesStart(m.version)
-          const active = m.version === activeVersion
-          const inActiveSeries = majorOf(m.version) === activeMajor
-          const revealed = !start && majorOf(m.version) === hoverMajor
-          return (
-            <button
-              key={m.version}
-              type="button"
-              onMouseEnter={() => setHover(m)}
-              onClick={e => { e.stopPropagation(); jumpTo(m.offset) }}
-              className="absolute right-0 flex items-center justify-end h-4 -mt-2"
-              style={{ top: `${pctOf(m.offset)}%` }}
-              aria-label={`跳转到版本 ${m.version}`}
-              title={m.version}
-            >
-              {start ? (
-                // x.0：系列首个版本 —— 加长加粗，用系列元素色
-                <span
-                  className={`block h-[4px] rounded-full ${toneOf(majorOf(m.version))} transition-all duration-150
-                    ${active
-                      ? 'w-[28px] opacity-100 shadow-[0_0_6px] shadow-current'
-                      : inActiveSeries
-                        ? 'w-[24px] opacity-95'
-                        : 'w-[20px] opacity-45 hover:!opacity-100 hover:!w-[28px]'}`}
-                />
-              ) : (
-                // 系列内的其余版本：展开时才出现
-                <span
-                  className={`block h-[2px] rounded-full transition-all duration-150
-                    ${active ? 'w-[15px] bg-primary-300' : 'w-[9px] bg-surface-500 hover:!w-[16px] hover:!bg-primary-300'}
-                    ${revealed ? 'opacity-100' : 'opacity-0'}`}
-                />
-              )}
-            </button>
-          )
-        })}
-      </div>
-
-      {/* ── 轨道 + 滑块：等价于原生滚动条 ── */}
-      <div
-        data-rail-track=""
-        onMouseDown={onTrackMouseDown}
-        className="absolute right-0 top-0 bottom-0 w-[6px] rounded-full bg-surface-700/40 hover:bg-surface-700/70 transition-colors cursor-pointer"
-      />
-      <div
-        data-rail-thumb=""
-        className="absolute right-0 w-[6px] rounded-full bg-primary-500/75 pointer-events-none"
-        style={{ top: `${thumbTop}%`, height: `${thumbH}%` }}
-      />
-
-      {/* 悬浮版本号 */}
-      {hover && (
-        <div
-          className="absolute right-full mr-1.5 px-1.5 py-0.5 rounded-md whitespace-nowrap text-[11px] font-semibold
-                     bg-surface-800 text-white border border-surface-600 shadow-xl pointer-events-none"
-          style={{ top: `${pctOf(hover.offset)}%`, transform: 'translateY(-50%)' }}
+        {/* 顶部实时读数：当前版本 / 悬停预览 */}
+        <button
+          type="button"
+          data-rail-header=""
+          onClick={() => activeRow && jumpTo(activeRow.offset)}
+          className="group flex w-full flex-none flex-col items-center justify-center gap-0.5 border-b border-white/10 text-center transition-colors hover:bg-white/5"
+          style={{ height: HEADER_H }}
+          aria-label={`当前版本 ${activeVersion || ''}，点击定位`}
+          title={displayVersion ? `${displayVersion}${displayLabel ? ` · ${displayLabel}` : ''}${displayTotal ? ` · ${displayTotal} 项` : ''}` : ''}
         >
-          {hover.version}
+          <span className="text-[9px] font-medium uppercase leading-none tracking-[0.16em] text-surface-500">
+            {hoverMark ? '预览' : '版本'}
+          </span>
+          <span className="mt-1 flex items-baseline gap-0.5 text-[14px] font-bold leading-none tabular-nums text-white">
+            {displayVersion || '—'}
+            {displayExtra > 0 && <span className="text-[9px] font-medium text-surface-500">+{displayExtra}</span>}
+          </span>
+          <span className="mt-0.5 max-w-full truncate px-1 text-[9px] leading-none" style={{ color: displayColor }}>
+            {displayLabel || '版本'}{displayTotal ? ` · ${displayTotal}项` : ''}
+          </span>
+        </button>
+
+        {/* 刻度区：轨道在右，刻度带在左，两者交互区不重叠 */}
+        <div ref={bodyRef} className="relative flex-1">
+          <div
+            data-rail-band=""
+            className="absolute bottom-0 left-0 top-0 cursor-pointer"
+            style={{ width: BAND_W }}
+            onMouseMove={onBandMove}
+          >
+            {/* 未展开系列的淡刻度，只留密度，不参与交互 */}
+            {dimRows.map(row => (
+              <span
+                key={`dim-${row.key}`}
+                aria-hidden="true"
+                className="absolute left-[10px] h-[2px] w-[5px] -translate-y-1/2 rounded-full bg-surface-500/20"
+                style={{ top: `${clampPct(pctOf(row.offset))}%` }}
+              />
+            ))}
+
+            {/* 系列节点：x.0 用系列色标出 */}
+            {series.map(s => {
+              const active = s.major === activeMajor
+              return (
+                <button
+                  key={`series-${s.major}`}
+                  type="button"
+                  data-rail-mark=""
+                  data-series={s.major}
+                  style={{ top: `${clampPct(pctOf(s.anchorOffset))}%` }}
+                  onMouseEnter={() => {
+                    setHoverMajor(s.major)
+                    setHoverMark({ version: s.anchorVersion, offset: s.anchorOffset, major: s.major, total: meta?.[s.anchorVersion]?.total })
+                  }}
+                  onMouseLeave={() => setHoverMark(null)}
+                  onClick={e => { e.stopPropagation(); jumpTo(s.anchorOffset) }}
+                  className="absolute left-0 z-10 flex h-4 w-[50px] -translate-y-1/2 items-center gap-1 pl-2"
+                  aria-label={`跳转到版本 ${s.anchorVersion}`}
+                  title={`${s.major}.x${labelOf(s.major) ? ` · ${labelOf(s.major)}` : ''} · ${s.marks.length} 个版本`}
+                >
+                  <span className={`h-1.5 w-1.5 flex-none rounded-full ${toneOf(s.major)} ${active ? 'ring-2 ring-white/30' : 'opacity-70'}`} />
+                  <span className={`text-[9px] font-semibold leading-none tabular-nums ${active ? 'text-white' : 'text-surface-400'}`}>
+                    {s.major}.x
+                  </span>
+                </button>
+              )
+            })}
+
+            {/* 当前/悬停系列的具体版本刻度 */}
+            {visibleRows.map(row => {
+              const active = activeRow && row.offset === activeRow.offset
+              const showLabel = row.major === hoverMajor
+              return (
+                <button
+                  key={`row-${row.key}`}
+                  type="button"
+                  data-rail-mark=""
+                  data-rail-expanded=""
+                  style={{ top: `${clampPct(pctOf(row.offset))}%` }}
+                  onMouseEnter={() => {
+                    setHoverMajor(row.major)
+                    setHoverMark({ version: row.labelVersion, offset: row.offset, major: row.major, total: meta?.[row.labelVersion]?.total })
+                  }}
+                  onMouseLeave={() => setHoverMark(null)}
+                  onClick={e => { e.stopPropagation(); jumpTo(row.offset) }}
+                  className="absolute left-0 z-10 flex h-4 w-[50px] -translate-y-1/2 items-center gap-1 pl-[11px]"
+                  aria-label={`跳转到版本 ${row.labelVersion}`}
+                  title={`${row.labelVersion}${row.versions.length > 1 ? ` · 同行 ${row.versions.join(' / ')}` : ''}`}
+                >
+                  {active ? (
+                    <span className="h-1.5 w-1.5 flex-none rounded-full bg-primary-300 shadow-[0_0_0_2px_rgba(99,102,241,0.18)]" />
+                  ) : (
+                    <span className={`h-[2px] flex-none rounded-full transition-all ${showLabel ? 'w-2.5 bg-surface-500/70' : 'w-2 bg-surface-500/40'}`} />
+                  )}
+                  {showLabel && (
+                    <span className={`text-[9px] leading-none tabular-nums ${active ? 'font-semibold text-white' : 'text-surface-400'}`}>
+                      {row.labelVersion}
+                    </span>
+                  )}
+                </button>
+              )
+            })}
+          </div>
+
+          {/* 轨道 + 滑块：等价原生滚动条 */}
+          <div
+            data-rail-track=""
+            onMouseDown={onTrackMouseDown}
+            className="absolute bottom-0 top-0 cursor-pointer rounded-full bg-surface-700/30 transition-colors hover:bg-surface-700/70"
+            style={{ right: TRACK_RIGHT, width: TRACK_W }}
+          />
+          <div
+            data-rail-thumb=""
+            className="pointer-events-none absolute rounded-full bg-primary-400/80"
+            style={{ right: TRACK_RIGHT, width: TRACK_W, top: `${thumbTop}%`, height: `${thumbH}%`, minHeight: 8 }}
+          />
         </div>
-      )}
+      </div>
     </div>
   )
 }

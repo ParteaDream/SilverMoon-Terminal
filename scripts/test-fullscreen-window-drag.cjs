@@ -66,7 +66,7 @@ const SCENARIOS = [
         const t = b.textContent || ''
         return t.includes('角色活动祈愿') && !t.includes('角色活动祈愿-2')
       })
-      if (!typeBtn) return { ok: false, why: '301 type button not found | rendered: ' + (root.innerText || '').replace(/\s+/g, ' ').slice(0, 400) }
+      if (!typeBtn) return { ok: false, why: '301 type button not found | rendered: ' + (root.innerText || '').replace(/\\s+/g, ' ').slice(0, 400) }
       typeBtn.click()
       await sleep(2500)
       const backBtn = [...root.querySelectorAll('button')].find(b => b.textContent.includes('返回'))

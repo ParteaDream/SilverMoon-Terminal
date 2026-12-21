@@ -251,17 +251,18 @@ export function collectBookIcons(data) {
   return [...new Set(names)]
 }
 
-/** 下载参数：基名 → 主/备地址（封面 wiki 优先、观测枢兜底；插图只有 wiki 一个来源） */
+/** 下载参数：基名 → 主/备地址（封面 HoYoLAB 优先、wiki / 观测枢兜底；插图只有 wiki 一个来源） */
 export function collectBookImageRequests(data) {
   if (!data) return []
   const reqs = []
   const cover = imageBaseName(data.image)
   const coverUrls = [data.image_url, data.image_alt_url].filter(Boolean)
   if (cover && coverUrls.length > 0) {
-    reqs.push({ name: cover, url: coverUrls[0], altUrl: coverUrls[1] || '' })
+    // 封面来自 HoYoLAB 官方原图时强制覆盖旧图；统一落在图包的 Book/ 子目录
+    reqs.push({ name: cover, url: coverUrls[0], altUrl: coverUrls[1] || '', force: true, subdir: 'Book' })
   }
   for (const img of data.images || []) {
-    if (img && img.key && img.url) reqs.push({ name: img.key, url: img.url, altUrl: '' })
+    if (img && img.key && img.url) reqs.push({ name: img.key, url: img.url, altUrl: '', subdir: 'Book' })
   }
   return reqs
 }

@@ -39,6 +39,15 @@ app.setPath('userData', profileDir)
 // 注意：**不要**设置 isPackaged，走的就是开发模式（StrictMode + HMR 客户端）
 process.env.SILVERMOON_DISABLE_DEVTOOLS = '1'
 
+// main.js 必须在 app ready 之前 require（顶部注册 xigou-media / voice-media 协议，
+// ready 之后调用会抛 registerSchemesAsPrivileged 错误），但开发服务器要等 main.js
+// 起来之后才能拿到端口。用 whenReady 门闩把主进程的启动流程推迟到 URL 就绪。
+let releaseReadyGate
+const readyGate = new Promise(res => { releaseReadyGate = res })
+const realWhenReady = app.whenReady.bind(app)
+app.whenReady = () => realWhenReady().then(() => readyGate)
+require(path.join(PROJECT_ROOT, 'electron', 'main.js'))
+
 let viteProcess = null
 let finished = false
 function cleanup() {
@@ -162,15 +171,90 @@ async function scenario(win, { key, hash, label }) {
   return { name, openedId: opened, before, after, problems, pass: problems.length === 0 }
 }
 
+/** 挑战页：切到非默认页签 → 点角色/敌情 → 上一步，必须回到原页签且有记录。
+ *  StrictMode 会把挂载 effect 跑两遍，恢复流程若在第二遍读到被自己写脏的
+ *  默认页签（幽境危战），就会把页签拨回去并显示"暂无记录"。
+ */
+async function challengeTabScenario(win, { tab, cardId, kind, label }) {
+  const problems = []
+  const read = () => exec(win, `(() => {
+    const names = ['深境螺旋', '幻想真境剧诗', '幽境危战']
+    const tabs = [...document.querySelectorAll('button')].filter(b => names.includes((b.textContent || '').trim()))
+    return {
+      hash: location.hash,
+      activeTab: tabs.filter(b => b.className.includes('!bg-')).map(b => (b.textContent || '').trim()),
+      cards: document.querySelectorAll('[data-challenge-id]').length,
+      noRecord: /暂无[^。]{0,12}记录/.test(document.body.innerText || ''),
+    }
+  })()`)
+  await exec(win, `location.hash = '#/websites?dev=1'`)
+  await wait(600)
+  await exec(win, `location.hash = '#/challenges'`)
+  await waitFor(win, `[...document.querySelectorAll('button')].some(b => ['深境螺旋','幻想真境剧诗','幽境危战'].includes((b.textContent || '').trim()))`, '挑战页签', 90000)
+  await wait(800)
+  const clickedTab = await exec(win, `(() => {
+    const b = [...document.querySelectorAll('button')].find(x => (x.textContent || '').trim() === ${JSON.stringify(tab)})
+    if (!b) return false
+    b.click(); return true
+  })()`)
+  if (!clickedTab) throw new Error(`找不到页签：${tab}`)
+  await waitFor(win, `!!document.querySelector('[data-challenge-id="${cardId}"]')`, `${label} 卡片`, 90000)
+  await wait(600)
+  const opened = await exec(win, `(() => {
+    const root = document.querySelector('[data-challenge-id="${cardId}"]')
+    if (!root) return null
+    if (${JSON.stringify(kind)} === 'char') {
+      const b = [...root.querySelectorAll('button[title]')].find(x => (x.innerText || '').trim() === x.title)
+      if (!b) return null
+      b.click(); return b.title
+    }
+    const chip = [...root.querySelectorAll('[data-enemy-ref]')].find(c => c.getClientRects().length > 0)
+    if (!chip) return null
+    const id = chip.getAttribute('data-enemy-ref')
+    chip.click(); return id
+  })()`)
+  if (!opened) throw new Error(`${label}：卡片里点不到${kind === 'char' ? '角色' : '敌情'}`)
+  await waitFor(win, `location.hash.startsWith('${kind === 'char' ? '#/characters/' : '#/enemies'}')`, `${label} 跳转`)
+  await wait(1200)
+  const back = await exec(win, `(() => { const b = document.querySelector('button[title="上一步"]'); if (!b) return false; b.click(); return true })()`)
+  if (!back) throw new Error('找不到「上一步」')
+  await waitFor(win, `location.hash.startsWith('#/challenges')`, `${label} 返回挑战`)
+  await wait(2000)
+  const after = await read()
+  if (!after.activeTab.includes(tab)) problems.push(`返回后页签=${JSON.stringify(after.activeTab)}，期望 ${tab}`)
+  if (after.cards === 0) problems.push('返回后挑战记录数为 0')
+  if (after.noRecord) problems.push('返回后显示"暂无记录"')
+  // 存档里的页签也必须是我们看的这个：StrictMode 首帧若把默认页签写回去，
+  // 下一次从详情返回仍会复现同样的 bug，只看界面会漏掉。
+  const expectedType = tab === '深境螺旋' ? 'spiral_abyss' : 'imaginarium_theater'
+  const storedType = await exec(win, `(async () => {
+    try {
+      const res = await window.electronAPI.loadPageStates()
+      const list = (res && res.success) ? res.states : []
+      return (list || []).find(s => s.key === 'challenges')?.state?.activeType || null
+    } catch (_) { return null }
+  })()`)
+  if (storedType !== expectedType) problems.push(`存档 activeType=${JSON.stringify(storedType)}，期望 ${expectedType}`)
+  return { name: `${label} · 上一步回原页签`, openedId: opened, after, storedType, problems, pass: problems.length === 0 }
+}
+
 async function run(win) {
   const scenarios = [
     { key: 'weapons', hash: '#/weapons', label: '武器' },
     { key: 'characters', hash: '#/characters', label: '角色' },
     { key: 'materials', hash: '#/materials', label: '材料' },
   ]
+  const challengeScenarios = [
+    { tab: '幻想真境剧诗', cardId: '90', kind: 'char', label: '挑战·剧诗角色' },
+    { tab: '深境螺旋', cardId: '88', kind: 'enemy', label: '挑战·深渊敌情' },
+  ]
   const results = []
   for (const sc of scenarios) {
     try { results.push(await scenario(win, sc)) }
+    catch (e) { results.push({ name: sc.label, error: e.message, problems: [e.message], pass: false }) }
+  }
+  for (const sc of challengeScenarios) {
+    try { results.push(await challengeTabScenario(win, sc)) }
     catch (e) { results.push({ name: sc.label, error: e.message, problems: [e.message], pass: false }) }
   }
   try { results.push(await smokeAllRoutes(win)) }
@@ -227,7 +311,7 @@ setTimeout(() => finish({ ok: false, error: 'watchdog 300s' }, 1), 300000)
     viteProcess.stderr.on('data', d => { const s = String(d); if (/error|fail/i.test(s)) console.log('[vite]', s.trim()) })
     await waitForHttp(viteUrl)
     process.env.SILVERMOON_DEV_SERVER_URL = viteUrl
-    require(path.join(PROJECT_ROOT, 'electron', 'main.js'))
+    releaseReadyGate()
   } catch (e) {
     finish({ ok: false, error: `启动开发服务器失败: ${e.message}` }, 1)
   }

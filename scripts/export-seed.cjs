@@ -3,7 +3,7 @@
  * export-seed.cjs — 从银月终端数据库导出种子 SQL 文件
  *
  * 用法:
- *   node scripts/export-seed.cjs --db <path>
+ *   node scripts/export-seed.cjs --db <path> --version <7.x>
  *
  * 列顺序严格按数据库实际存储顺序（SELECT * 的输出顺序），
  * 确保 VALUES 与列名始终一一对应，不依赖 schema.sql 重映射。
@@ -13,12 +13,18 @@ const fs = require('fs');
 
 const args = process.argv.slice(2);
 let dbPath = null;
+let dataVersion = null;
 for (let i = 0; i < args.length; i++) {
   if (args[i] === '--db' && args[i + 1]) { dbPath = path.resolve(args[i + 1]); i++; }
+  if (args[i] === '--version' && args[i + 1]) { dataVersion = String(args[i + 1]).trim(); i++; }
 }
 
 if (!dbPath) {
-  console.error('用法: node scripts/export-seed.cjs --db <database-path>');
+  console.error('用法: node scripts/export-seed.cjs --db <database-path> --version <7.x>');
+  process.exit(1);
+}
+if (!dataVersion) {
+  console.error('错误: 必须用 --version 标注游戏数据版本（例如 7.2.Final）');
   process.exit(1);
 }
 if (!fs.existsSync(dbPath)) {
@@ -142,6 +148,7 @@ async function main() {
   const dateStr = new Date().toISOString().split('T')[0];
   let out = `-- ============================================================================\n`;
   out += `-- 银月终端数据库 - 种子数据（导出于 ${dateStr}）\n`;
+  out += `-- 数据版本: ${dataVersion}\n`;
   out += `-- 来源: ${dbPath}\n`;
   out += `-- 不含 image_cache 表数据\n`;
   out += `--\n`;

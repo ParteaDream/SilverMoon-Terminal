@@ -158,21 +158,44 @@ export async function revealItem(scroller, id, options = {}) {
     attempts = 15,
     intervalMs = 120,
     isCancelled,
+    abortOnUserInput = true,
   } = options
-  for (let i = 0; i < attempts; i++) {
-    if (typeof isCancelled === 'function' && isCancelled()) return false
-    const el = resolveAnchorElement(scroller, id, itemSelector, anchorAttribute)
-    if (el) {
-      const m = readScrollMetrics(scroller)
-      const r = el.getBoundingClientRect()
-      const topInContent = r.top - m.top + m.scrollTop
-      const target = topInContent - (m.clientHeight / 2) + (r.height / 2)
-      scroller.scrollTop = Math.max(0, Math.round(target))
-      return true
+  let abortedByUser = false
+  const stopWatching = abortOnUserInput ? watchUserInput(scroller, () => { abortedByUser = true }) : () => {}
+  const cancelled = () => abortedByUser || (typeof isCancelled === 'function' && !!isCancelled())
+  try {
+    // 不能"找到元素就成功"：大列表首帧的 scrollHeight 可能还没长起来，目标位置会被
+    // 浏览器夹到当时的最大值上（卡片仍在视口外）。之后列表列数/懒渲染稳定，高度才
+    // 会长到真实值。因此每一轮都重新测量、滚动，并确认它真的进了视口，连续两轮稳定
+    // 才收工。窗口被遮挡时定时器会被节流，所以 attempts 不设太小。
+    let visibleFor = 0
+    for (let i = 0; i < attempts; i++) {
+      if (cancelled()) return false
+      const el = resolveAnchorElement(scroller, id, itemSelector, anchorAttribute)
+      if (el) {
+        const m = readScrollMetrics(scroller)
+        const r = el.getBoundingClientRect()
+        const topInContent = r.top - m.top + m.scrollTop
+        const target = topInContent - (m.clientHeight / 2) + (r.height / 2)
+        scroller.scrollTop = Math.max(0, Math.round(target))
+        if (i < attempts - 1) await new Promise(r => setTimeout(r, intervalMs))
+        if (cancelled()) return false
+        const after = resolveAnchorElement(scroller, id, itemSelector, anchorAttribute)
+        if (after) {
+          const m2 = readScrollMetrics(scroller)
+          const r2 = after.getBoundingClientRect()
+          const visible = r2.bottom > m2.top && r2.top < m2.top + m2.clientHeight
+          visibleFor = visible ? visibleFor + 1 : 0
+          if (visibleFor >= 2) return true
+        }
+      } else if (i < attempts - 1) {
+        await new Promise(r => setTimeout(r, intervalMs))
+      }
     }
-    if (i < attempts - 1) await new Promise(r => setTimeout(r, intervalMs))
+    return false
+  } finally {
+    stopWatching()
   }
-  return false
 }
 
 function setScrollTop(scroller, value) {

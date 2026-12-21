@@ -101,6 +101,24 @@ const CASES = [
     expectSpecial: { char: '凝光', dish: '乾坤摩拉肉' },
     note: '基础菜：带回特殊料理关联字段',
   },
+  {
+    name: '「应急防御墙」', id: 132053,
+    expectVariants: ['normal'],
+    expectRarity: 2,
+    expectMaterials: { 黑麦粉: '2', 盐: '1', 糖: '1' },
+    // wiki 没有特殊料理页，观测枢索引里也没有：只能靠搜索命中它所属的基础菜页，
+    // 再从「获得方式」解析出角色与原型（见 fetchMihoyoFoodRecipe / searchMihoyoFoodPage）
+    expectSpecialDish: { char: '瓦列里', prototype: '格鲁波夫黑列巴' },
+    note: '特殊料理：观测枢搜索回带基础菜与角色',
+  },
+  {
+    name: '「能量补充餐」', id: 132052,
+    expectVariants: ['normal'],
+    expectRarity: 1,
+    expectMaterials: { 胡椒: '1', 香肠: '1' },
+    expectSpecialDish: { char: '米提亚', prototype: '老庭院熏肠' },
+    note: '特殊料理：原型是 108989 老庭院熏肠',
+  },
 ]
 
 let started = false
@@ -176,6 +194,16 @@ app.on('browser-window-created', (_e, win) => {
             }
             if (String(d.specialty || '') !== c.expectSpecial.dish) {
               problems.push(`specialty ${JSON.stringify(d.specialty)} ≠ ${JSON.stringify(c.expectSpecial.dish)}`)
+            }
+          }
+          if (c.expectSpecialDish) {
+            // 特殊料理自己：type 必须是 special、special_char 是角色、prototype_name 是基础菜
+            if (String(d.type) !== 'special') problems.push(`type ${JSON.stringify(d.type)} ≠ "special"`)
+            if (String(d.special_char || '') !== c.expectSpecialDish.char) {
+              problems.push(`special_char ${JSON.stringify(d.special_char)} ≠ ${JSON.stringify(c.expectSpecialDish.char)}`)
+            }
+            if (String(d.prototype_name || '') !== c.expectSpecialDish.prototype) {
+              problems.push(`prototype_name ${JSON.stringify(d.prototype_name)} ≠ ${JSON.stringify(c.expectSpecialDish.prototype)}`)
             }
           }
         }

@@ -1,9 +1,14 @@
 import { useState, useEffect, useRef, memo } from 'react'
+import { useParams } from 'react-router-dom'
 import { useDb } from '../context/DbContext'
-import { useNav } from '../context/NavContext'
 import { loadPageStateSync } from '../utils/pageStateStore'
 import { useScrollMemory } from '../hooks/useScrollMemory'
-import { getScroller } from '../utils/scrollMemory.mjs'
+import useSplitDetail from '../hooks/useSplitDetail'
+import { gridCols, useListColumns, LIST_COLS_VAR } from '../hooks/useElementWidth'
+import useGallerySize from '../hooks/useGallerySize'
+import GallerySizeControl from '../components/GallerySizeControl'
+import SplitDetail from '../components/SplitDetail'
+import { ArtifactDetailPanel } from './ArtifactDetailPage'
 import { useLazyImage, bumpLazyRevision } from '../hooks/useLazyImage'
 import DataTable, { useSortFilter, SortBar, FilterBar } from '../components/DataTable'
 import SearchBar from '../components/SearchBar'
@@ -37,7 +42,8 @@ const RARITY_COLOR = { 1: 'text-gray-300', 2: 'text-green-400', 3: 'text-blue-40
 
 export default function ArtifactsPage() {
   const { query } = useDb()
-  const { push } = useNav()
+  // /artifacts/:id 深链：详情栏直接定位到该条目
+  const routeId = useParams().id
   const [artifacts, setArtifacts] = useState([])
 
   // ── 同步初始化：仅 viewMode 从缓存恢复 ──
@@ -60,15 +66,18 @@ export default function ArtifactsPage() {
   // ── 滚动位置记忆 ──
   // 状态字段随滚动一起落盘；返回列表时按「内容锚点」精确还原（见 utils/scrollMemory.mjs）。
   // stateRef 的实际内容在 useSortFilter 之后填充。
+  // 两栏布局后列表自成一栏滚动容器，快照必须落在它身上（<main> 不再滚动）
+  const listScrollRef = useRef(null)
   const stateRef = useRef({})
   const { restoring, readSaved, restore, saveNow, shouldRestore } = useScrollMemory('artifacts', {
     getState: () => stateRef.current,
+    scrollerRef: listScrollRef,
   })
 
   // ── 挂载：返回则恢复（状态 + 滚动位置），从侧栏进入则置顶 ──
   useEffect(() => {
     if (!shouldRestore()) {
-      const main = getScroller()
+      const main = listScrollRef.current
       if (main) main.scrollTop = 0
       try {
         const defs = JSON.parse(localStorage.getItem('default_view_mode') || '{}')
@@ -107,9 +116,11 @@ export default function ArtifactsPage() {
     window.dispatchEvent(new CustomEvent('devtoolbar-artifact-selection', { detail: selectedData }))
   }, [selected, artifacts])
 
+  // 详情不再跳页：点卡片只把右侧详情栏切到这一条
+  const splitRef = useRef(null)
   function navigateToDetail(id) {
     saveNow()
-    push(`/artifacts/${id}`)
+    splitRef.current?.setActiveId(id)
   }
 
   function toggleSelect(id) {
@@ -188,18 +199,48 @@ export default function ArtifactsPage() {
   } = useSortFilter(filtered, columns)
   stateRef.current = { viewMode, search, sortKeys, filters }
 
+  // ── 两栏布局：左列表 + 右详情栏 ──
+  const split = useSplitDetail({
+    storageKey: 'artifacts',
+    items: processed,
+    initialId: routeId,
+    enabled: !restoring,
+    listRef: listScrollRef,
+  })
+
+  // 画廊卡片大小：默认最小格宽 150px（基准库 settings.gallery_card_size 可调）× 本机缩放；
+  // Ctrl+滚轮绑在左列滚动容器上 —— 指针在列表里就能缩放（见 hooks/useGallerySize.js）
+  const gallery = useGallerySize('artifacts', {
+    min: 150, gap: 8, max: 10, minCols: 2, wheelRef: split.listRef, imageBase: 256,
+  })
+
+  // 左列列数：写进左列滚动容器（--list-cols），画廊网格用 gridCols(cols, gallery.opts, LIST_COLS_VAR) 消费；
+  // 写入发生在 ResizeObserver 回调里（paint 之前），所以本页打开/详情栏开合时不会闪一帧
+  const cols = useListColumns({ ref: split.listRef, opts: gallery.opts })
+  splitRef.current = split
+  const activeArtifact = split.activeId != null ? artifacts.find(a => a.id === split.activeId) : null
+
   // 排序/筛选变化时通知懒加载图片重新检查视口
   useEffect(() => { bumpLazyRevision() }, [sortKeys, filters])
 
   return (
-    <div className={`p-6 ${restoring ? 'opacity-0' : 'opacity-100'} transition-opacity duration-100`}>
-      <div className="flex items-center justify-between mb-4">
+    <>
+    <SplitDetail
+      state={split}
+      storageKey="artifacts"
+      className="gap-3 p-6"
+      detailTitle={activeArtifact?.name_zh || '圣遗物详情'}
+      detail={<ArtifactDetailPanel id={split.activeId} />}
+      list={(listWidth) => (
+      <div className={restoring ? 'opacity-0' : 'opacity-100 transition-opacity duration-100'}>
+      <div className="flex flex-wrap items-center justify-between gap-y-2 mb-4">
         <div><h1 className="text-lg font-semibold tracking-tight">圣遗物</h1><p className="text-xs text-surface-500 mt-0.5">{processed.length} 条记录</p></div>
         <div className="flex items-center gap-2">
           <div className="flex items-center rounded-lg bg-surface-800 border border-surface-700 p-0.5">
             <button onClick={() => setViewMode('table')} className={`p-1.5 rounded-md transition-colors ${viewMode === 'table' ? 'bg-surface-700 text-white' : 'text-surface-400 hover:text-surface-200'}`}><LayoutList className="w-3.5 h-3.5" /></button>
             <button onClick={() => setViewMode('gallery')} className={`p-1.5 rounded-md transition-colors ${viewMode === 'gallery' ? 'bg-surface-700 text-white' : 'text-surface-400 hover:text-surface-200'}`}><LayoutGrid className="w-3.5 h-3.5" /></button>
           </div>
+          {viewMode === 'gallery' && <GallerySizeControl {...gallery} />}
           <SearchBar value={search} onChange={setSearch} placeholder="搜索圣遗物..." />
           <button
             onClick={() => {
@@ -251,11 +292,12 @@ export default function ArtifactsPage() {
           selectable selectedIds={selected} onToggleSelect={toggleSelect} onToggleSelectAll={toggleSelectAll}
           onRowClick={row => navigateToDetail(row.id)} onRowContextMenu={(e, row) => { e.preventDefault(); setContextMenu({ x: e.clientX, y: e.clientY, art: row }) }} itemIdKey="id" />
       ) : (
-        <div className="grid grid-cols-3 sm:grid-cols-4 md:grid-cols-5 lg:grid-cols-6 xl:grid-cols-8 2xl:grid-cols-10 gap-2">
+        <div className="grid gap-2" style={{ gridTemplateColumns: gridCols(cols, gallery.opts, LIST_COLS_VAR), '--gallery-card-h': `${gallery.cardHeight}px` }}>
           {processed.map(a => (
             <ArtGalleryCard
               key={a.id + '|s' + sortKeys.map(s => s.key + s.dir).join(',') + '|f' + Object.entries(filters).flat().join(',')}
               art={a}
+              imgWidth={gallery.imgWidth}
               rarityStars_5={RARITY_STARS}
               rarityColor={RARITY_COLOR}
               bgStyle={RARITY_BG_STYLES[a.max_rarity || 5]}
@@ -270,6 +312,29 @@ export default function ArtifactsPage() {
           )}
         </div>
       )}
+
+
+      {/* 右键菜单 */}
+      {contextMenu && (
+        <div className="fixed z-[300] w-40 py-1 rounded-xl bg-surface-900/95 backdrop-blur-xl border border-white/10 shadow-2xl animate-scale-in"
+          style={{ left: Math.min(contextMenu.x, window.innerWidth - 170), top: Math.min(contextMenu.y, window.innerHeight - 100) }}
+          onClick={e => e.stopPropagation()}>
+          <button onClick={() => { openEdit(contextMenu.art); setContextMenu(null) }}
+            className="w-full flex items-center gap-2.5 px-3.5 py-2 text-xs text-surface-300 hover:bg-white/10 transition-colors">
+            <svg xmlns="http://www.w3.org/2000/svg" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2"><path d="M17 3a2.83 2.83 0 1 1 4 4L7.5 20.5 2 22l1.5-5.5Z"/></svg>
+            编辑
+          </button>
+          <button onClick={() => { if (window.confirm(`确认删除圣遗物「${contextMenu.art.name_zh}」？此操作不可撤销。`)) handleDelete(contextMenu.art); setContextMenu(null) }}
+            className="w-full flex items-center gap-2.5 px-3.5 py-2 text-xs text-red-400 hover:bg-red-500/10 transition-colors">
+            <svg xmlns="http://www.w3.org/2000/svg" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2"><path d="M3 6h18"/><path d="M19 6v14c0 1-1 2-2 2H7c-1 0-2-1-2-2V6"/><path d="M8 6V4c0-1 1-2 2-2h4c1 0 2 1 2 2v2"/></svg>
+            删除
+          </button>
+        </div>
+      )}
+      {contextMenu && <div className="fixed inset-0 z-[299]" onClick={() => setContextMenu(null)} />}
+      </div>
+      )}
+    />
 
       <EditModal isOpen={modalOpen} onClose={() => setModalOpen(false)} onSave={handleSave} title={editing ? `编辑圣遗物 - ${editing.name_zh}` : '添加圣遗物'}>
         <div className="grid grid-cols-2 gap-x-6">
@@ -306,26 +371,7 @@ export default function ArtifactsPage() {
           <ImagePicker label="理之冠图片" currentImage={form.circlet_image} onSelect={v => setForm({ ...form, circlet_image: v })} onRemove={() => setForm({ ...form, circlet_image: null })} />
         </div>
       </EditModal>
-
-      {/* 右键菜单 */}
-      {contextMenu && (
-        <div className="fixed z-[300] w-40 py-1 rounded-xl bg-surface-900/95 backdrop-blur-xl border border-white/10 shadow-2xl animate-scale-in"
-          style={{ left: Math.min(contextMenu.x, window.innerWidth - 170), top: Math.min(contextMenu.y, window.innerHeight - 100) }}
-          onClick={e => e.stopPropagation()}>
-          <button onClick={() => { openEdit(contextMenu.art); setContextMenu(null) }}
-            className="w-full flex items-center gap-2.5 px-3.5 py-2 text-xs text-surface-300 hover:bg-white/10 transition-colors">
-            <svg xmlns="http://www.w3.org/2000/svg" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2"><path d="M17 3a2.83 2.83 0 1 1 4 4L7.5 20.5 2 22l1.5-5.5Z"/></svg>
-            编辑
-          </button>
-          <button onClick={() => { if (window.confirm(`确认删除圣遗物「${contextMenu.art.name_zh}」？此操作不可撤销。`)) handleDelete(contextMenu.art); setContextMenu(null) }}
-            className="w-full flex items-center gap-2.5 px-3.5 py-2 text-xs text-red-400 hover:bg-red-500/10 transition-colors">
-            <svg xmlns="http://www.w3.org/2000/svg" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2"><path d="M3 6h18"/><path d="M19 6v14c0 1-1 2-2 2H7c-1 0-2-1-2-2V6"/><path d="M8 6V4c0-1 1-2 2-2h4c1 0 2 1 2 2v2"/></svg>
-            删除
-          </button>
-        </div>
-      )}
-      {contextMenu && <div className="fixed inset-0 z-[299]" onClick={() => setContextMenu(null)} />}
-    </div>
+    </>
   )
 }
 
@@ -339,8 +385,8 @@ function ArtThumb({ filename, rarity }) {
   )
 }
 
-function ArtThumbGallery({ filename }) {
-  const { ref, src } = useLazyImage(filename, 256)
+function ArtThumbGallery({ filename, imgWidth = 256 }) {
+  const { ref, src } = useLazyImage(filename, imgWidth)
   return (
     <div ref={ref} className="w-full h-full flex items-center justify-center">
       {src ? <img src={src} alt="" className="max-w-[85%] max-h-[85%] object-contain drop-shadow-md" /> : null}
@@ -349,19 +395,19 @@ function ArtThumbGallery({ filename }) {
 }
 
 // React.memo 画廊卡片
-const ArtGalleryCard = memo(function ArtGalleryCard({ art, rarityStars_5, rarityColor, bgStyle, onNavigate, onContextMenu }) {
+const ArtGalleryCard = memo(function ArtGalleryCard({ art, imgWidth, rarityStars_5, rarityColor, bgStyle, onNavigate, onContextMenu }) {
   return (
     <div data-item-id={art.id} onClick={() => onNavigate(art.id)}
       onContextMenu={(e) => onContextMenu(e, art)}
       className="group relative rounded-xl overflow-hidden border border-surface-700 bg-surface-800/50 hover:border-primary-500/50 hover:scale-[1.02] transition-all duration-200 cursor-pointer"
-      style={{ contentVisibility: 'auto', containIntrinsicSize: 'auto 200px' }}>
+      style={{ contentVisibility: 'auto', containIntrinsicSize: 'auto var(--gallery-card-h, 200px)' }}>
       <div className="aspect-square relative flex items-center justify-center p-2" style={bgStyle}>
         {(art.flower_image || art.image || art.circlet_image)
-          ? <ArtThumbGallery filename={art.flower_image || art.image || art.circlet_image} />
+          ? <ArtThumbGallery filename={art.flower_image || art.image || art.circlet_image} imgWidth={imgWidth} />
           : <Gem className="w-10 h-10 text-surface-500" />}
       </div>
       <div className="p-2">
-        <p className="text-xs font-semibold text-white truncate">{art.name_zh}</p>
+        <p className="text-xs font-semibold text-white break-words leading-tight line-clamp-2">{art.name_zh}</p>
         <p className={`text-[10px] ${rarityColor[art.max_rarity] || 'text-amber-400'}`}>{rarityStars_5[art.max_rarity] || '★★★★★'}</p>
       </div>
     </div>

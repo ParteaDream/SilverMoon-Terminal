@@ -1,15 +1,24 @@
 import { useState, useEffect, useRef, memo, useMemo, useCallback } from 'react'
+import { useParams, useLocation } from 'react-router-dom'
 import { useDb } from '../context/DbContext'
-import { useNav } from '../context/NavContext'
+import { useTerminal } from '../context/TerminalContext'
 import { loadPageStateSync } from '../utils/pageStateStore'
 import { useScrollMemory } from '../hooks/useScrollMemory'
-import { getScroller } from '../utils/scrollMemory.mjs'
+import useSplitDetail from '../hooks/useSplitDetail'
+import { gridCols, useListColumns, LIST_COLS_VAR } from '../hooks/useElementWidth'
+import useGallerySize from '../hooks/useGallerySize'
+import GallerySizeControl from '../components/GallerySizeControl'
+import SplitDetail from '../components/SplitDetail'
+import { WeaponDetailPanel } from './WeaponDetailPage'
 import { useLazyImage, bumpLazyRevision } from '../hooks/useLazyImage'
 import DataTable, { useSortFilter, FilterBar, SortBar } from '../components/DataTable'
 import SearchBar from '../components/SearchBar'
 import EditModal, { FormInput, FormSelect, ImagePicker } from '../components/EditModal'
 import ColoredText from '../components/ColoredText'
 import { LayoutList, LayoutGrid, Plus, Sword, Filter, ArrowUpDown, Shield } from 'lucide-react'
+
+// 「装备」视图的列数变量：与画廊的 --list-cols 分开（useListColumns 的 varName）
+const EQUIP_COLS_VAR = '--list-cols-equip'
 
 // 星级背景图片 URL（只计算一次）
 const RARITY_BG_URLS = {
@@ -51,7 +60,8 @@ function _invalidateWeaponsCache() { _cachedWeapons = null }
 
 export default function WeaponsPage() {
   const { query } = useDb()
-  const { push } = useNav()
+  // /weapons/:id 深链（跨板块跳转、"上一步"回来）时用它决定详情栏打开哪一条
+  const routeId = useParams().id
   const [weapons, setWeapons] = useState([])
   const [weaponTypes, setWeaponTypes] = useState([])
 
@@ -72,18 +82,23 @@ export default function WeaponsPage() {
   const [selected, setSelected] = useState(new Set())
   const [saving, setSaving] = useState(false)
   const [contextMenu, setContextMenu] = useState(null)
+  const { launchTrainCalc } = useTerminal()
+  const location = useLocation()
 
   // ── 滚动位置记忆 ──
   // 状态字段随滚动一起落盘；返回列表时按「内容锚点」精确还原（见 utils/scrollMemory.mjs）。
   // stateRef 的实际内容在 useSortFilter 之后填充（排序/筛选状态那时才存在）。
+  // 两栏布局后列表自成一栏滚动容器，快照必须落在它身上（<main> 不再滚动）。
+  const listScrollRef = useRef(null)
   const stateRef = useRef({})
   const { restoring, readSaved, restore, saveNow, shouldRestore } = useScrollMemory('weapons', {
     getState: () => stateRef.current,
+    scrollerRef: listScrollRef,
   })
   // ── 挂载：返回则恢复（状态 + 滚动位置），从侧栏进入则置顶 ──
   useEffect(() => {
     if (!shouldRestore()) {
-      const main = getScroller()
+      const main = listScrollRef.current
       if (main) main.scrollTop = 0
       try {
         const defs = JSON.parse(localStorage.getItem('default_view_mode') || '{}')
@@ -129,14 +144,12 @@ export default function WeaponsPage() {
     window.dispatchEvent(new CustomEvent('devtoolbar-weapon-selection', { detail: selectedData }))
   }, [selected, weapons])
 
-  // push 的引用会随 location 变化，作为 useCallback 依赖会让卡片 memo 失效；
-  // 用 ref 保存最新实现，保证 navigateToDetail 引用长期稳定。
-  const pushRef = useRef(push)
-  pushRef.current = push
-
+  // 详情不再跳页：点卡片只把右侧详情栏切到这一条。
+  // saveNow 保留（离开列表前把滚动快照落盘），引用必须稳定，否则 memo 卡片全部重渲。
+  const splitRef = useRef(null)
   const navigateToDetail = useCallback((id) => {
     saveNow()
-    pushRef.current(`/weapons/${id}`)
+    splitRef.current?.setActiveId(id)
   }, [saveNow])
   // 稳定引用：卡片带 memo，每次渲染新建箭头函数会让 memo 完全失效
   const handleCardContextMenu = useCallback((e, weapon) => {
@@ -261,6 +274,29 @@ export default function WeaponsPage() {
   // 排序/筛选状态在 useSortFilter 之后才存在，这里只放引用，赋值见下方
   stateRef.current = { viewMode, search, sortKeys, filters }
 
+  // ── 两栏布局：左列表 + 右详情栏 ──
+  const split = useSplitDetail({
+    storageKey: 'weapons',
+    items: processed,
+    initialId: routeId,
+    enabled: !restoring,
+    listRef: listScrollRef,
+  })
+
+  // 画廊卡片大小：默认最小格宽 150px（基准库 settings.gallery_card_size 可调）× 本机缩放；
+  // Ctrl+滚轮绑在左列滚动容器上 —— 指针在列表里就能缩放（见 hooks/useGallerySize.js）
+  const gallery = useGallerySize('weapons', {
+    min: 150, gap: 8, max: 10, minCols: 2, wheelRef: split.listRef, imageBase: 300,
+  })
+
+  // 左列列数：写进左列滚动容器（--list-cols），画廊网格用 gridCols(cols, gallery.opts, LIST_COLS_VAR) 消费；
+  // 写入发生在 ResizeObserver 回调里（paint 之前），所以本页打开/详情栏开合时不会闪一帧
+  const cols = useListColumns({ ref: split.listRef, opts: gallery.opts })
+  // 「装备」密集视图也吃同一份缩放：武器是唯一有三视图的板块，用户在这里同样
+  // 需要 Ctrl+滚轮/工具栏缩放来调密度；变量名仍独立，避免与画廊互相覆盖。
+  const equipCols = useListColumns({ ref: split.listRef, opts: gallery.opts, varName: EQUIP_COLS_VAR })
+  splitRef.current = split
+
   // 排序/筛选变化时通知懒加载图片重新检查视口
   // 排序/筛选变化时通知懒加载图片重新检查视口（挂载时跳过，见 useLazyImage 注释）
   const lazySyncDone = useRef(false)
@@ -269,10 +305,20 @@ export default function WeaponsPage() {
     bumpLazyRevision()
   }, [sortKeys, filters])
 
+  const activeWeapon = split.activeId != null ? weapons.find(w => w.id === split.activeId) : null
+
   return (
-    <div className={`p-6 ${restoring ? 'opacity-0' : 'opacity-100'} transition-opacity duration-100`}>
+    <>
+    <SplitDetail
+      state={split}
+      storageKey="weapons"
+      className="gap-3 p-6"
+      detailTitle={activeWeapon?.name_zh || '武器详情'}
+      detail={<WeaponDetailPanel id={split.activeId} />}
+      list={(listWidth) => (
+      <div className={restoring ? 'opacity-0' : 'opacity-100 transition-opacity duration-100'}>
       {/* Header */}
-      <div className="flex items-center justify-between mb-4">
+      <div className="flex flex-wrap items-center justify-between gap-y-2 mb-4">
         <div>
           <h1 className="text-lg font-semibold tracking-tight">武器</h1>
           <p className="text-xs text-surface-500 mt-0.5">{processed.length} 条记录</p>
@@ -283,6 +329,7 @@ export default function WeaponsPage() {
             <button onClick={() => setViewMode('gallery')} className={`p-1.5 rounded-md transition-colors ${viewMode === 'gallery' ? 'bg-surface-700 text-white' : 'text-surface-400 hover:text-surface-200'}`} title="画廊视图"><LayoutGrid className="w-3.5 h-3.5" /></button>
             <button onClick={() => setViewMode('equipment')} className={`p-1.5 rounded-md transition-colors ${viewMode === 'equipment' ? 'bg-surface-700 text-white' : 'text-surface-400 hover:text-surface-200'}`} title="装备视图"><Shield className="w-3.5 h-3.5" /></button>
           </div>
+          {viewMode !== 'table' && <GallerySizeControl {...gallery} />}
           <SearchBar value={search} onChange={setSearch} placeholder="搜索武器名称..." />
           {/* 筛选按钮 */}
           <button
@@ -336,7 +383,7 @@ export default function WeaponsPage() {
           selectable selectedIds={selected} onToggleSelect={toggleSelect} onToggleSelectAll={toggleSelectAll}
           onRowClick={row => navigateToDetail(row.id)} onRowContextMenu={handleRowContextMenu} itemIdKey="id" />
       ) : viewMode === 'equipment' ? (
-        <div className="grid grid-cols-5 sm:grid-cols-7 md:grid-cols-9 lg:grid-cols-11 xl:grid-cols-13 2xl:grid-cols-16 gap-1">
+        <div className="grid gap-1" style={{ gridTemplateColumns: gridCols(equipCols, gallery.opts, EQUIP_COLS_VAR) }}>
           {processed.map(w => (
             <WeaponEquipCard
               key={w.id}
@@ -356,11 +403,12 @@ export default function WeaponsPage() {
           )}
         </div>
       ) : (
-        <div className="grid grid-cols-3 sm:grid-cols-4 md:grid-cols-5 lg:grid-cols-6 xl:grid-cols-7 2xl:grid-cols-10 gap-2">
+        <div className="grid gap-2" style={{ gridTemplateColumns: gridCols(cols, gallery.opts, LIST_COLS_VAR), '--gallery-card-h': `${gallery.cardHeight}px` }}>
           {processed.map(w => (
             <WeaponGalleryCard
               key={w.id}
               weapon={w}
+              imgWidth={gallery.imgWidth}
               weaponTypes={weaponTypes}
               gradient={RARITY_GRADIENT[w.rarity] || ''}
               borderCls={RARITY_BORDER[w.rarity] || 'border-surface-700'}
@@ -378,6 +426,10 @@ export default function WeaponsPage() {
           )}
         </div>
       )}
+
+      </div>
+      )}
+    />
 
       <EditModal isOpen={modalOpen} onClose={() => setModalOpen(false)} onSave={handleSave} saving={saving} title={editing ? `编辑武器 - ${editing.name_zh}` : '添加武器'}>
         <div className="grid grid-cols-2 gap-x-6">
@@ -403,11 +455,17 @@ export default function WeaponsPage() {
         </div>
       </EditModal>
 
+
       {/* 右键菜单 */}
       {contextMenu && (
         <div className="fixed z-[300] w-40 py-1 rounded-xl bg-surface-900/95 backdrop-blur-xl border border-white/10 shadow-2xl animate-scale-in"
-          style={{ left: Math.min(contextMenu.x, window.innerWidth - 170), top: Math.min(contextMenu.y, window.innerHeight - 100) }}
+          style={{ left: Math.min(contextMenu.x, window.innerWidth - 170), top: Math.min(contextMenu.y, window.innerHeight - 130) }}
           onClick={e => e.stopPropagation()}>
+          <button onClick={() => { launchTrainCalc({ weaponId: contextMenu.weapon.id }, location.pathname); setContextMenu(null) }}
+            className="w-full flex items-center gap-2.5 px-3.5 py-2 text-xs text-surface-200 hover:bg-white/10 transition-colors">
+            <svg xmlns="http://www.w3.org/2000/svg" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2"><rect x="3" y="3" width="18" height="18" rx="2"/><path d="M12 8v8M8 12h8"/></svg>
+            养成计算
+          </button>
           <button onClick={() => { openEdit(contextMenu.weapon); setContextMenu(null) }}
             className="w-full flex items-center gap-2.5 px-3.5 py-2 text-xs text-surface-300 hover:bg-white/10 transition-colors">
             <svg xmlns="http://www.w3.org/2000/svg" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2"><path d="M17 3a2.83 2.83 0 1 1 4 4L7.5 20.5 2 22l1.5-5.5Z"/></svg>
@@ -421,7 +479,7 @@ export default function WeaponsPage() {
         </div>
       )}
       {contextMenu && <div className="fixed inset-0 z-[299]" onClick={() => setContextMenu(null)} />}
-    </div>
+    </>
   )
 }
 
@@ -435,8 +493,8 @@ function WeaponThumb({ filename, rarity }) {
   )
 }
 
-function WeaponThumbLarge({ filename, bgStyle }) {
-  const { ref, src } = useLazyImage(filename, 300)
+function WeaponThumbLarge({ filename, bgStyle, imgWidth = 300 }) {
+  const { ref, src } = useLazyImage(filename, imgWidth)
   return (
     <div ref={ref} className="w-full h-full flex items-center justify-center">
       {src ? <img src={src} alt="" className="max-w-[85%] max-h-[85%] object-contain drop-shadow-md" /> : null}
@@ -445,15 +503,15 @@ function WeaponThumbLarge({ filename, bgStyle }) {
 }
 
 // React.memo 画廊卡片
-const WeaponGalleryCard = memo(function WeaponGalleryCard({ weapon, weaponTypes, gradient, borderCls, rarityStars, rarityColor, bgStyle, onNavigate, onContextMenu }) {
+const WeaponGalleryCard = memo(function WeaponGalleryCard({ weapon, imgWidth, weaponTypes, gradient, borderCls, rarityStars, rarityColor, bgStyle, onNavigate, onContextMenu }) {
   return (
     <div data-item-id={weapon.id} onClick={() => onNavigate(weapon.id)}
       onContextMenu={(e) => onContextMenu(e, weapon)}
       className={`group relative rounded-xl overflow-hidden border ${borderCls} bg-surface-800/50 hover:border-primary-500/50 hover:scale-[1.02] transition-all duration-200 cursor-pointer`}
-      style={{ contentVisibility: 'auto', containIntrinsicSize: 'auto 250px' }}>
+      style={{ contentVisibility: 'auto', containIntrinsicSize: 'auto var(--gallery-card-h, 250px)' }}>
       {gradient && <div className={`absolute inset-0 bg-gradient-to-b ${gradient} pointer-events-none`} />}
       <div className="relative aspect-[3/4] bg-surface-700/50 flex items-center justify-center" style={bgStyle}>
-        {weapon.image ? <WeaponThumbLarge filename={weapon.image} bgStyle={bgStyle} /> : <Sword className="w-10 h-10 text-surface-500" />}
+        {weapon.image ? <WeaponThumbLarge filename={weapon.image} bgStyle={bgStyle} imgWidth={imgWidth} /> : <Sword className="w-10 h-10 text-surface-500" />}
       </div>
       <div className="relative p-3">
         <p className="text-xs font-semibold text-white truncate">{weapon.name_zh}</p>

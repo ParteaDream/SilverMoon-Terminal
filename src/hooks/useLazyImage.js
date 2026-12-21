@@ -80,8 +80,24 @@ function viewState() {
   return { top: window.scrollY || 0, height: window.innerHeight, base: 0 }
 }
 
+// ── 量哪个盒子 ──
+// 画廊卡片带 content-visibility:auto：卡片里的内容离屏时本该整块跳过布局。
+// 但直接对本组件这层 div 调 getBoundingClientRect，浏览器为了让 rect 准确，
+// 会当场把这张卡片内部补布局出来 —— 正好把 content-visibility 省下的又还回去。
+// 实测角色页 126 张卡挂载时 220 次测量共 98ms，就是切页那个 120ms 长任务的来源。
+// 可见性判定只需要知道「卡片这块占位盒」在哪：图片就在它里面，
+// 判 viewport / 预加载带完全够用，读到的还是现成的占位尺寸，不触发补布局。
+function hostOf(el) {
+  let node = el
+  for (let i = 0; i < 6 && node; i++) {
+    if (node.style && node.style.contentVisibility === 'auto') return node
+    node = node.parentElement
+  }
+  return el
+}
+
 function measure(el, view) {
-  const r = el.getBoundingClientRect()
+  const r = hostOf(el).getBoundingClientRect()
   const top = r.top - view.base + view.top
   return { top, bottom: top + r.height, w: r.width, h: r.height }
 }
@@ -219,23 +235,30 @@ export function useLazyImage(filename, maxWidth) {
   }, [])
 
   const prevFilenameRef = useRef(null)
+  const prevHintRef = useRef(null)
 
   useEffect(() => {
     if (!filename) return
     const el = ref.current
     if (!el) return
 
-    // 仅 filename 变化时重置
-    if (filename !== prevFilenameRef.current) {
-      prevFilenameRef.current = filename
-      loaded.current = false
-      setSrc(null)
-    }
-
     // 归一化尺寸提示：300 → 300；'100px' → 100；undefined → 原图
     const sizeHint = typeof maxWidth === 'number'
       ? (maxWidth > 0 ? Math.round(maxWidth) : undefined)
       : (parseInt(maxWidth || '', 10) > 0 ? parseInt(maxWidth, 10) : undefined)
+
+    // 仅 filename 变化时重置
+    if (filename !== prevFilenameRef.current) {
+      prevFilenameRef.current = filename
+      prevHintRef.current = sizeHint
+      loaded.current = false
+      setSrc(null)
+    } else if (sizeHint !== prevHintRef.current) {
+      // 同一张图换尺寸（版本卡折叠 ↔ 展开：720 ↔ 2048）：重新取一张，
+      // 旧图继续留在 src 上直到新图到达，调用方不用处理「先清空再加载」的中间态。
+      prevHintRef.current = sizeHint
+      loaded.current = false
+    }
 
     const rec = {
       el,

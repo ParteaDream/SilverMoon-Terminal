@@ -1,9 +1,14 @@
 import { useState, useEffect, useRef, memo, useMemo, useCallback } from 'react'
+import { useParams } from 'react-router-dom'
 import { useDb } from '../context/DbContext'
-import { useNav } from '../context/NavContext'
 import { loadPageStateSync } from '../utils/pageStateStore'
 import { useScrollMemory } from '../hooks/useScrollMemory'
-import { getScroller } from '../utils/scrollMemory.mjs'
+import useSplitDetail from '../hooks/useSplitDetail'
+import { gridCols, useListColumns, LIST_COLS_VAR } from '../hooks/useElementWidth'
+import useGallerySize from '../hooks/useGallerySize'
+import GallerySizeControl from '../components/GallerySizeControl'
+import SplitDetail from '../components/SplitDetail'
+import { MaterialDetailPanel } from './MaterialDetailPage'
 import { useLazyImage, bumpLazyRevision } from '../hooks/useLazyImage'
 import DataTable, { useSortFilter, SortBar, FilterBar } from '../components/DataTable'
 import SearchBar from '../components/SearchBar'
@@ -55,7 +60,8 @@ function _invalidateMaterialsCache() { _cachedMaterials = null }
 
 export default function MaterialsPage() {
   const { query } = useDb()
-  const { push } = useNav()
+  // /materials/:id 深链：详情栏直接定位到该条目
+  const routeId = useParams().id
   const [materials, setMaterials] = useState([])
 
   // ── 同步初始化：仅 viewMode 从缓存恢复 ──
@@ -79,18 +85,17 @@ export default function MaterialsPage() {
   // 状态字段随滚动一起落盘；返回列表时按「内容锚点」精确还原（见 utils/scrollMemory.mjs）。
   const stateRef = useRef({ viewMode, search })
   stateRef.current = { viewMode, search }
+  // 两栏布局后列表自成一栏滚动容器，快照必须落在它身上（<main> 不再滚动）
+  const listScrollRef = useRef(null)
   const { restoring, readSaved, restore, saveNow, shouldRestore } = useScrollMemory('materials', {
     getState: () => stateRef.current,
+    scrollerRef: listScrollRef,
   })
-  // push 的引用会随 location 变化，若作为 useCallback 依赖会让卡片 memo 失效；
-  // 用 ref 保存最新实现，保证 navigateToDetail 引用长期稳定。
-  const pushRef = useRef(push)
-  pushRef.current = push
 
   // ── 挂载：返回则恢复（视图模式 + 滚动位置），从侧栏进入则置顶 ──
   useEffect(() => {
     if (!shouldRestore()) {
-      const main = getScroller()
+      const main = listScrollRef.current
       if (main) main.scrollTop = 0
       try {
         const defs = JSON.parse(localStorage.getItem('default_view_mode') || '{}')
@@ -124,9 +129,22 @@ export default function MaterialsPage() {
     setMaterials(data)
   }
 
+  // 开发者工具栏的材料爬虫写库后，模块缓存不会自己失效：回源刷新列表，
+  // 当前选中项由 useSplitDetail 保持不变。
+  useEffect(() => {
+    const onChanged = () => {
+      _invalidateMaterialsCache()
+      loadData()
+    }
+    window.addEventListener('material-data-changed', onChanged)
+    return () => window.removeEventListener('material-data-changed', onChanged)
+  }, [])
+
+  // 详情不再跳页：点卡片只把右侧详情栏切到这一条
+  const splitRef = useRef(null)
   const navigateToDetail = useCallback((id) => {
     saveNow()
-    pushRef.current(`/materials/${id}`)
+    splitRef.current?.setActiveId(id)
   }, [saveNow])
   // 稳定引用：卡片是 memo 的，若每次渲染新建箭头函数会让 memo 完全失效，
   // 于是任意状态变化（搜索输入、右键菜单开合、勾选）都会重渲染全部卡片。
@@ -175,7 +193,7 @@ export default function MaterialsPage() {
   }
 
   async function handleDelete(row) {
-    if (!confirm(`确定删除材料「${row.name_zh}」？`)) return
+    if (!confirm(`确定删除物品「${row.name_zh}」？`)) return
     await query('DELETE FROM materials WHERE id = ?', [row.id])
     _invalidateMaterialsCache(); loadData()
   }
@@ -199,7 +217,7 @@ export default function MaterialsPage() {
 
   async function handleBulkDelete() {
     if (selected.size === 0) return
-    if (!confirm(`确定删除选中的 ${selected.size} 个材料？此操作不可撤销。`)) return
+    if (!confirm(`确定删除选中的 ${selected.size} 个物品？此操作不可撤销。`)) return
     const ids = [...selected]
     await query(`DELETE FROM materials WHERE id IN (${ids.map(() => '?').join(',')})`, ids)
     setSelected(new Set())
@@ -212,7 +230,7 @@ export default function MaterialsPage() {
     !search || m.name_zh.includes(search) || (m.name_en || '').toLowerCase().includes(search.toLowerCase())
   ), [materials, search])
 
-  // 同步选中材料到 DevToolbar
+  // 同步选中物品到 DevToolbar
   useEffect(() => {
     const selectedData = materials.filter(m => selected.has(m.id))
     window.dispatchEvent(new CustomEvent('devtoolbar-material-selection', { detail: selectedData }))
@@ -264,16 +282,46 @@ export default function MaterialsPage() {
   // 用 ref 保持最新状态
   stateRef.current = { viewMode, search, sortKeys, filters }
 
+  // ── 两栏布局：左列表 + 右详情栏 ──
+  const split = useSplitDetail({
+    storageKey: 'materials',
+    items: processed,
+    initialId: routeId,
+    enabled: !restoring,
+    listRef: listScrollRef,
+  })
+
+  // 画廊卡片大小：默认最小格宽 96px（基准库 settings.gallery_card_size 可调）× 本机缩放；
+  // Ctrl+滚轮绑在左列滚动容器上 —— 指针在列表里就能缩放（见 hooks/useGallerySize.js）
+  const gallery = useGallerySize('materials', {
+    min: 96, gap: 4, max: 16, minCols: 4, wheelRef: split.listRef, imageBase: 256,
+  })
+
+  // 左列列数：写进左列滚动容器（--list-cols），画廊网格用 gridCols(cols, gallery.opts, LIST_COLS_VAR) 消费；
+  // 写入发生在 ResizeObserver 回调里（paint 之前），所以本页打开/详情栏开合时不会闪一帧
+  const cols = useListColumns({ ref: split.listRef, opts: gallery.opts })
+  splitRef.current = split
+  const activeMaterial = split.activeId != null ? materials.find(m => m.id === split.activeId) : null
+
   return (
-    <div className={`p-6 ${restoring ? 'opacity-0' : 'opacity-100'} transition-opacity duration-100`}>
-      <div className="flex items-center justify-between mb-4">
-        <div><h1 className="text-lg font-semibold tracking-tight">材料</h1><p className="text-xs text-surface-500 mt-0.5">{processed.length} 条记录</p></div>
+    <>
+    <SplitDetail
+      state={split}
+      storageKey="materials"
+      className="gap-3 p-6"
+      detailTitle={activeMaterial?.name_zh || '物品详情'}
+      detail={<MaterialDetailPanel id={split.activeId} />}
+      list={(listWidth) => (
+      <div className={restoring ? 'opacity-0' : 'opacity-100 transition-opacity duration-100'}>
+      <div className="flex flex-wrap items-center justify-between gap-y-2 mb-4">
+        <div><h1 className="text-lg font-semibold tracking-tight">背包</h1><p className="text-xs text-surface-500 mt-0.5">{processed.length} 条记录</p></div>
         <div className="flex items-center gap-2">
           <div className="flex items-center rounded-lg bg-surface-800 border border-surface-700 p-0.5">
             <button onClick={() => setViewMode('table')} className={`p-1.5 rounded-md transition-colors ${viewMode === 'table' ? 'bg-surface-700 text-white' : 'text-surface-400 hover:text-surface-200'}`}><LayoutList className="w-3.5 h-3.5" /></button>
             <button onClick={() => setViewMode('gallery')} className={`p-1.5 rounded-md transition-colors ${viewMode === 'gallery' ? 'bg-surface-700 text-white' : 'text-surface-400 hover:text-surface-200'}`}><LayoutGrid className="w-3.5 h-3.5" /></button>
           </div>
-          <SearchBar value={search} onChange={setSearch} placeholder="搜索材料..." />
+          {viewMode === 'gallery' && <GallerySizeControl {...gallery} />}
+          <SearchBar value={search} onChange={setSearch} placeholder="搜索物品..." />
           <button
             onClick={() => {
               if (sortKeys.length === 0) setSortKeys([{ key: 'id', dir: 'desc' }])
@@ -329,11 +377,12 @@ export default function MaterialsPage() {
           onRowClick={row => navigateToDetail(row.id)} onRowContextMenu={handleRowContextMenu} itemIdKey="id"
         />
       ) : (
-        <div className="grid grid-cols-6 sm:grid-cols-8 md:grid-cols-10 lg:grid-cols-12 xl:grid-cols-14 2xl:grid-cols-16 gap-1">
+        <div className="grid gap-1" style={{ gridTemplateColumns: gridCols(cols, gallery.opts, LIST_COLS_VAR), '--gallery-card-h': `${gallery.cardHeight}px` }}>
           {processed.map(m => (
             <MatGalleryCard
               key={m.id}
               mat={m}
+              imgWidth={gallery.imgWidth}
               rarityStars={RARITY_STARS}
               rarityColor={RARITY_COLOR}
               bgStyle={RARITY_BG_STYLES[m.rarity || 1]}
@@ -343,13 +392,36 @@ export default function MaterialsPage() {
           ))}
           {processed.length === 0 && (
             <div className="col-span-full py-16 text-center text-surface-500 text-sm">
-              {materials.length === 0 ? '暂无材料数据' : '没有匹配筛选条件的结果'}
+              {materials.length === 0 ? '暂无物品数据' : '没有匹配筛选条件的结果'}
             </div>
           )}
         </div>
       )}
 
-      <EditModal isOpen={modalOpen} onClose={() => setModalOpen(false)} onSave={handleSave} title={editing ? `编辑材料 - ${editing.name_zh}` : '添加材料'}>
+
+      {/* 右键菜单 */}
+      {contextMenu && (
+        <div className="fixed z-[300] w-40 py-1 rounded-xl bg-surface-900/95 backdrop-blur-xl border border-white/10 shadow-2xl animate-scale-in"
+          style={{ left: Math.min(contextMenu.x, window.innerWidth - 170), top: Math.min(contextMenu.y, window.innerHeight - 100) }}
+          onClick={e => e.stopPropagation()}>
+          <button onClick={() => { openEdit(contextMenu.mat); setContextMenu(null) }}
+            className="w-full flex items-center gap-2.5 px-3.5 py-2 text-xs text-surface-300 hover:bg-white/10 transition-colors">
+            <svg xmlns="http://www.w3.org/2000/svg" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2"><path d="M17 3a2.83 2.83 0 1 1 4 4L7.5 20.5 2 22l1.5-5.5Z"/></svg>
+            编辑
+          </button>
+          <button onClick={() => { if (window.confirm(`确认删除物品「${contextMenu.mat.name_zh}」？此操作不可撤销。`)) handleDelete(contextMenu.mat); setContextMenu(null) }}
+            className="w-full flex items-center gap-2.5 px-3.5 py-2 text-xs text-red-400 hover:bg-red-500/10 transition-colors">
+            <svg xmlns="http://www.w3.org/2000/svg" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2"><path d="M3 6h18"/><path d="M19 6v14c0 1-1 2-2 2H7c-1 0-2-1-2-2V6"/><path d="M8 6V4c0-1 1-2 2-2h4c1 0 2 1 2 2v2"/></svg>
+            删除
+          </button>
+        </div>
+      )}
+      {contextMenu && <div className="fixed inset-0 z-[299]" onClick={() => setContextMenu(null)} />}
+      </div>
+      )}
+    />
+
+      <EditModal isOpen={modalOpen} onClose={() => setModalOpen(false)} onSave={handleSave} title={editing ? `编辑物品 - ${editing.name_zh}` : '添加物品'}>
         <div className="grid grid-cols-2 gap-x-6">
           <FormInput label="ID" value={form.id ?? 0} onChange={v => setForm({ ...form, id: v === '' ? 0 : Number(v) })} />
           <FormInput label="中文名" value={form.name_zh} onChange={v => setForm({ ...form, name_zh: v })} />
@@ -362,28 +434,9 @@ export default function MaterialsPage() {
           <FormInput label="获取来源" value={form.source} onChange={v => setForm({ ...form, source: v })} />
           <FormInput label="用途" value={form.usage} onChange={v => setForm({ ...form, usage: v })} multiline />
         </div>
-        <ImagePicker label="材料图片" currentImage={form.image} onSelect={v => setForm({ ...form, image: v })} onRemove={() => setForm({ ...form, image: null })} />
+        <ImagePicker label="物品图片" currentImage={form.image} onSelect={v => setForm({ ...form, image: v })} onRemove={() => setForm({ ...form, image: null })} />
       </EditModal>
-
-      {/* 右键菜单 */}
-      {contextMenu && (
-        <div className="fixed z-[300] w-40 py-1 rounded-xl bg-surface-900/95 backdrop-blur-xl border border-white/10 shadow-2xl animate-scale-in"
-          style={{ left: Math.min(contextMenu.x, window.innerWidth - 170), top: Math.min(contextMenu.y, window.innerHeight - 100) }}
-          onClick={e => e.stopPropagation()}>
-          <button onClick={() => { openEdit(contextMenu.mat); setContextMenu(null) }}
-            className="w-full flex items-center gap-2.5 px-3.5 py-2 text-xs text-surface-300 hover:bg-white/10 transition-colors">
-            <svg xmlns="http://www.w3.org/2000/svg" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2"><path d="M17 3a2.83 2.83 0 1 1 4 4L7.5 20.5 2 22l1.5-5.5Z"/></svg>
-            编辑
-          </button>
-          <button onClick={() => { if (window.confirm(`确认删除材料「${contextMenu.mat.name_zh}」？此操作不可撤销。`)) handleDelete(contextMenu.mat); setContextMenu(null) }}
-            className="w-full flex items-center gap-2.5 px-3.5 py-2 text-xs text-red-400 hover:bg-red-500/10 transition-colors">
-            <svg xmlns="http://www.w3.org/2000/svg" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2"><path d="M3 6h18"/><path d="M19 6v14c0 1-1 2-2 2H7c-1 0-2-1-2-2V6"/><path d="M8 6V4c0-1 1-2 2-2h4c1 0 2 1 2 2v2"/></svg>
-            删除
-          </button>
-        </div>
-      )}
-      {contextMenu && <div className="fixed inset-0 z-[299]" onClick={() => setContextMenu(null)} />}
-    </div>
+    </>
   )
 }
 
@@ -399,8 +452,8 @@ function MatThumb({ filename, rarity }) {
   )
 }
 
-function MatThumbGallery({ filename }) {
-  const { ref, src } = useLazyImage(filename, 256)
+function MatThumbGallery({ filename, imgWidth = 256 }) {
+  const { ref, src } = useLazyImage(filename, imgWidth)
   return (
     <div ref={ref} className="w-full h-full flex items-center justify-center">
       {src ? <img src={src} alt="" className="max-w-[85%] max-h-[85%] object-contain drop-shadow-md" /> : null}
@@ -409,17 +462,17 @@ function MatThumbGallery({ filename }) {
 }
 
 // React.memo 画廊卡片 — 先检查 rarity 变化（最可能改变），再深层比较，避免筛选/排序变化时的全量重渲染
-const MatGalleryCard = memo(function MatGalleryCard({ mat, rarityStars, rarityColor, bgStyle, onNavigate, onContextMenu }) {
+const MatGalleryCard = memo(function MatGalleryCard({ mat, imgWidth, rarityStars, rarityColor, bgStyle, onNavigate, onContextMenu }) {
   return (
     <div data-item-id={mat.id} onClick={() => onNavigate(mat.id)}
       onContextMenu={(e) => onContextMenu(e, mat)}
       className="group relative rounded-lg overflow-hidden border border-surface-700/50 bg-surface-800/50 hover:border-primary-500/50 hover:scale-105 transition-all duration-200 cursor-pointer"
-      style={{ contentVisibility: 'auto', containIntrinsicSize: 'auto 90px' }}>
+      style={{ contentVisibility: 'auto', containIntrinsicSize: 'auto var(--gallery-card-h, 90px)' }}>
       <div className="aspect-square relative flex items-center justify-center p-1.5" style={bgStyle}>
-        {mat.image ? <MatThumbGallery filename={mat.image} /> : <Package className="w-6 h-6 text-surface-500" />}
+        {mat.image ? <MatThumbGallery filename={mat.image} imgWidth={imgWidth} /> : <Package className="w-6 h-6 text-surface-500" />}
       </div>
       <div className="px-1.5 pb-1.5">
-        <p className="text-[10px] font-semibold text-white truncate leading-tight">{mat.name_zh}</p>
+        <p className="text-[10px] font-semibold text-white break-words leading-tight line-clamp-2">{mat.name_zh}</p>
         <p className={`text-[9px] ${rarityColor[mat.rarity] || 'text-surface-400'}`}>{rarityStars[mat.rarity]}</p>
       </div>
     </div>

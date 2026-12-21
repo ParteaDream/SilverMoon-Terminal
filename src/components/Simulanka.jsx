@@ -58,6 +58,16 @@ function defaultConfig() {
   return { pools: emptyPoolConfig(), sourceWish: null, animations: true, dialogs: true }
 }
 
+/**
+ * 抽卡记录页的筛选状态。
+ * 放在本组件（而不是 SimulankaRecords 内部）是有意的：切到「祈愿 / 抽卡数据」
+ * 再回来时 Records 会卸载重挂，若状态留在它自己身上，筛选就被重置了。
+ * 这是一次模拟会话内的临时状态，不写存档；新建/打开另一个存档时复位。
+ */
+function defaultRecordsFilter() {
+  return { poolFilter: 'all', rankFilter: { 3: true, 4: true, 5: true }, search: '', importedOpen: false }
+}
+
 // ═════════════════════════════════════════════════════════════════
 export default function Simulanka() {
   const { query } = useDb()
@@ -71,10 +81,15 @@ export default function Simulanka() {
   const [archives, setArchives] = useState([])
   const [view, setView] = useState('library')      // library | setup | play
   const [tab, setTab] = useState('wish')           // wish | records | stats
+  // 抽卡记录的筛选（卡池 / 星级 / 搜索词 / 模拟前记录折叠）在一次模拟期间保留，
+  // 切页签不重置；新建或打开另一个存档时回到默认值（见 defaultRecordsFilter）。
+  const [recordsFilter, setRecordsFilter] = useState(defaultRecordsFilter)
 
   const [config, setConfig] = useState(defaultConfig)
   const [draftResources, setDraftResources] = useState(() => ({ ...emptyResources(), genesis: 6480, primogem: 16000, intertwined: 50, acquaint: 20 }))
   const [draftPity, setDraftPity] = useState(emptyPityState)
+  // 从世界树导入的「角色已获得份数」（{ [角色id]: 份数 }），开始模拟时作为 obtained 的初值
+  const [draftOwned, setDraftOwned] = useState({})
   const [draftRecords, setDraftRecords] = useState([])
 
   const runtimeRef = useRef(null)
@@ -182,7 +197,13 @@ export default function Simulanka() {
         base.sourceWish = { version: c.wish.version, phase: c.wish.phase, id: c.wish.id }
       }
       if (w?.pools?.weapon) base.pools.weapon = { ...base.pools.weapon, ...w.pools.weapon }
-      if (ch?.pools?.chronicled) base.pools.chronicled = { ...base.pools.chronicled, ...ch.pools.chronicled }
+      // 集录祈愿是可选池：数据齐全才默认安排；没有可用的一期就关掉开关，
+      // 避免新建模拟一进来就被「集录祈愿需要指定五星」卡住。
+      base.pools.chronicled = {
+        ...base.pools.chronicled,
+        ...(ch?.pools?.chronicled || {}),
+        enabled: complete('chronicled', ch?.pools),
+      }
       if (st?.pools?.standard) base.pools.standard = { ...base.pools.standard, ...st.pools.standard }
     } catch (_) { /* 预填失败不阻塞新建 */ }
     return base
@@ -205,11 +226,13 @@ export default function Simulanka() {
   const configRef = useRef(config)
   const draftResRef = useRef(draftResources)
   const draftPityRef = useRef(draftPity)
+  const draftOwnedRef = useRef(draftOwned)
   const draftRecsRef = useRef(draftRecords)
   useEffect(() => { archiveNameRef.current = archiveName }, [archiveName])
   useEffect(() => { configRef.current = config }, [config])
   useEffect(() => { draftResRef.current = draftResources }, [draftResources])
   useEffect(() => { draftPityRef.current = draftPity }, [draftPity])
+  useEffect(() => { draftOwnedRef.current = draftOwned }, [draftOwned])
   useEffect(() => { draftRecsRef.current = draftRecords }, [draftRecords])
 
   /**
@@ -229,6 +252,7 @@ export default function Simulanka() {
       draft: stage === 'setup' ? {
         resources: draftResRef.current,
         pity: draftPityRef.current,
+        owned: draftOwnedRef.current,
         // 导入的历史记录动辄四五千条，落库前压成精简形态，读档时用 roster 还原
         records: slimArchiveRecords(draftRecsRef.current),
       } : null,
@@ -252,6 +276,7 @@ export default function Simulanka() {
    */
   const saveToCurrent = useCallback(async () => {
     const id = archiveIdRef.current
+    // 新模拟还没点「开始模拟」：这局尚未落库，配置阶段的改动只留在内存里
     if (!id) return null
     const res = await window.electronAPI?.wishsimSaveArchive?.({
       id, name: archiveNameRef.current, data: buildPayload(),
@@ -273,6 +298,7 @@ export default function Simulanka() {
     if (!res?.success) { showToast(res?.error || '另存为失败'); return null }
     archiveIdRef.current = id
     archiveNameRef.current = name
+    pendingRef.current = null
     setArchiveId(id)
     setArchiveName(name)
     setDirty(false)
@@ -292,8 +318,11 @@ export default function Simulanka() {
   }, [])
 
   /**
-   * 新建模拟：**立刻**落一条存档（不再等第一次保存才创建），
-   * 之后配置阶段与模拟阶段的所有改动都自动写回这条存档。
+   * 新建模拟：**先只在内存里开一局**，不落库。
+   * 曾经是「一点新建就立刻写一条存档」，结果用户只是进去看一眼、
+   * 没点「开始模拟」就返回，存档库里已经多了一条空存档 —— 那是脏数据。
+   * 现在改为「开始模拟」或「另存为」时才真正创建（见 handleStart / saveAsCopy），
+   * 期间配置阶段的改动只留在内存里（archiveId 为 null → 自动保存直接跳过）。
    */
   const handleNew = useCallback(async (opts = {}) => {
     const cfg = opts.config || await buildDefaultConfig()
@@ -308,34 +337,25 @@ export default function Simulanka() {
     setDraftResources(resources); draftResRef.current = resources
     setDraftPity(pity); draftPityRef.current = pity
     setDraftRecords([]); draftRecsRef.current = []
+    setDraftOwned({}); draftOwnedRef.current = {}
     setRuntime(null)
     runtimeRef.current = null
     setActivePool('character1')
+    setRecordsFilter(defaultRecordsFilter())
     closeTransientUi()
 
-    archiveIdRef.current = id
+    // 还没有 archiveId：这是一局「尚未落库」的新模拟
+    pendingRef.current = { id, name }
+    archiveIdRef.current = null
     archiveNameRef.current = name
-    setArchiveId(id)
+    setArchiveId(null)
     setArchiveName(name)
     setDirty(false)
 
-    await window.electronAPI?.wishsimSaveArchive?.({
-      id, name,
-      data: {
-        version: SIM_ARCHIVE_VERSION,
-        name,
-        config: cfg,
-        savedAt: new Date().toISOString(),
-        stage: 'setup',
-        draft: { resources, pity, records: [] },
-        runtime: null,
-      },
-    })
-    await refreshArchives()
     skipSetupSaveRef.current = true
     setView('setup')
     setTab('wish')
-  }, [buildDefaultConfig, nextAutoName, closeTransientUi, refreshArchives])
+  }, [buildDefaultConfig, nextAutoName, closeTransientUi])
 
   /**
    * 打开存档 = **进入该存档本身**（就地编辑，不产生副本）。
@@ -357,6 +377,7 @@ export default function Simulanka() {
     setDirty(false)
     closeTransientUi()
     setTab('wish')
+    setRecordsFilter(defaultRecordsFilter())
 
     if (data.stage === 'setup' || !data.runtime) {
       // 还没开始模拟：回配置界面，并把草稿一起恢复
@@ -366,6 +387,8 @@ export default function Simulanka() {
       setDraftResources(dr); draftResRef.current = dr
       setDraftPity(dp); draftPityRef.current = dp
       setDraftRecords(drecs); draftRecsRef.current = drecs
+      const downed = data.draft?.owned && typeof data.draft.owned === 'object' ? data.draft.owned : {}
+      setDraftOwned(downed); draftOwnedRef.current = downed
       setRuntime(null)
       runtimeRef.current = null
       setActivePool('character1')
@@ -380,7 +403,7 @@ export default function Simulanka() {
     runtimeRef.current = rt
     setRuntime(rt)
     setDraftRecords([]); draftRecsRef.current = []
-    setActivePool(POOL_IDS.find(p => cfg.pools?.[p]) || 'character1')
+    setActivePool(POOL_IDS.find(p => cfg.pools?.[p] && cfg.pools[p].enabled !== false) || 'character1')
     setView('play')
     showToast(`已打开存档「${name}」`)
   }, [defaultConfig, roster, showToast, closeTransientUi])
@@ -438,6 +461,8 @@ export default function Simulanka() {
   // 配置阶段的改动同样自动保存（卡池编排、初始资源、垫池与历史导入…）。
   // 刚新建/刚打开时状态是"装填"进来的，不是用户改的，跳过那一次以免无谓回写。
   const skipSetupSaveRef = useRef(false)
+  /** 尚未落库的新模拟（{id, name}）：点「开始模拟」或「另存为」时才真正建存档 */
+  const pendingRef = useRef(null)
   useEffect(() => {
     if (view !== 'setup' || !archiveId) return
     if (skipSetupSaveRef.current) { skipSetupSaveRef.current = false; return }
@@ -451,11 +476,21 @@ export default function Simulanka() {
     const rt = createRuntime(draftResources)
     rt.pity = { ...emptyPityState(), ...draftPity }
     for (const k of Object.keys(rt.pity)) rt.pity[k] = { ...emptyPityState()[k], ...rt.pity[k], kind: k }
+    // ① 世界树导入的角色获取情况：份数 = 本体 1 + 已点亮命座层数。
+    //    这是「模拟开始前就已经拿到过几份」的基数，决定下一次抽到同名角色算第几份。
+    const ownedSeed = draftOwned || {}
+    for (const [cid, cnt] of Object.entries(ownedSeed)) {
+      const n = Number(cnt) || 0
+      if (n > 0) rt.obtained[`character:${cid}`] = n
+    }
+    // ② 导入的历史抽卡记录：同一角色已经有世界树基数时不再叠加
+    //    （捕捉站的历史与世界树的命座说的是同一件事，叠加会翻倍）
     if (draftRecords?.length) {
       rt.records = draftRecords.slice()
       rt.seq = rt.records.length
       for (const r of rt.records) {
         const key = `${r.itemType}:${r.itemId}`
+        if (r.itemType === 'character' && ownedSeed[r.itemId]) continue
         rt.obtained[key] = (rt.obtained[key] || 0) + 1
       }
     }
@@ -467,11 +502,19 @@ export default function Simulanka() {
     setView('play')
     setTab('wish')
     setActivePool(POOL_IDS.find(p => pools[p]) || 'character1')
-    // 立刻写回本存档：stage 由 setup 变 play，中途崩溃也不会丢配置
     setDirty(true)
+    // 到这一步才真正落库：新模拟在「开始模拟」之前不写存档（见 handleNew）
+    const pend = pendingRef.current
+    if (pend && !archiveIdRef.current) {
+      archiveIdRef.current = pend.id
+      archiveNameRef.current = pend.name
+      pendingRef.current = null
+      setArchiveId(pend.id)
+      setArchiveName(pend.name)
+    }
     setTimeout(() => { saveToCurrent() }, 0)
     showToast('模拟开始')
-  }, [draftResources, draftPity, draftRecords, config.pools, pools, showToast, saveToCurrent])
+  }, [draftResources, draftPity, draftRecords, draftOwned, config.pools, pools, showToast, saveToCurrent])
 
   /** 真正执行抽卡（资源已确认充足） */
   const commitDraw = useCallback((poolId, count) => {
@@ -634,8 +677,11 @@ export default function Simulanka() {
               aria-label="存档名"
               className="px-2 py-0.5 text-[11px] rounded bg-transparent hover:bg-white/5 focus:bg-black/30 border border-transparent focus:border-white/15 text-white/85 w-40 focus:outline-none"
             />
-            <span className="text-[10px] text-white/35" title="所有改动都会自动写回本存档，无需手动保存">
-              {dirty ? '保存中…' : '已自动保存'}
+            <span className="text-[10px] text-white/35"
+              title={archiveId
+                ? '所有改动都会自动写回本存档，无需手动保存'
+                : '新模拟要到点「开始模拟」时才落库；现在返回存档库不会留下空存档'}>
+              {!archiveId ? '尚未落库' : dirty ? '保存中…' : '已自动保存'}
             </span>
             {savedTick > 0 && <span className="sr-only" aria-live="polite">已自动保存</span>}
           </>
@@ -695,6 +741,8 @@ export default function Simulanka() {
             setResources={setDraftResources}
             pity={draftPity}
             setPity={setDraftPity}
+            owned={draftOwned}
+            setOwned={setDraftOwned}
             onImportRecords={setDraftRecords}
             onStart={handleStart}
             onBack={() => setView('library')}
@@ -719,7 +767,8 @@ export default function Simulanka() {
               setAnimations={setAnimations}
             />
           ) : tab === 'records' ? (
-            <SimulankaRecords runtime={runtime} pools={pools} />
+            <SimulankaRecords runtime={runtime} pools={pools}
+              filter={recordsFilter} setFilter={setRecordsFilter} />
           ) : (
             <SimulankaStats runtime={runtime} pools={pools} />
           )

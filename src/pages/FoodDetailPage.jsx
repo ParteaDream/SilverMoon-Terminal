@@ -1,4 +1,4 @@
-import { useState, useEffect, useMemo, useCallback } from 'react'
+import { useState, useEffect, useMemo, useCallback, useRef } from 'react'
 import { useParams, useNavigate } from 'react-router-dom'
 import { useDb } from '../context/DbContext'
 import { useNav } from '../context/NavContext'
@@ -6,13 +6,17 @@ import { PageMemoryProvider, usePageMemory } from '../context/PageMemoryContext'
 import useDetailState, { useDetailScroll } from '../hooks/useDetailState'
 import { useImageDrag } from '../hooks/useImageDrag'
 import {
-  ArrowLeft, Edit3, UtensilsCrossed, Info, ChevronDown, ChevronRight, Sparkles, Plus, Trash2,
+  Edit3, UtensilsCrossed, Info, ChevronDown, ChevronRight, Sparkles, Plus, Trash2,
   Package, Lightbulb, MapPin, ChefHat, Layers, Link2, CornerDownRight,
 } from 'lucide-react'
 import EditModal, { FormInput, FormSelect, SearchSelect, ImagePicker } from '../components/EditModal'
 import ColoredText from '../components/ColoredText'
 import Lightbox from '../components/Lightbox'
 import { findDishCharacter, findDishRelations } from '../utils/dishLinks'
+import { ShareButton, useShareCard } from '../components/ShareCard'
+import { buildFoodShareSpec } from '../utils/shareCardSpecs.mjs'
+import { plainText } from '../utils/globalSearch.mjs'
+import { textMatchesHighlight, useSearchHighlightPending } from '../utils/searchHighlight.mjs'
 import {
   FOOD_TYPES, FOOD_TYPE_ORDER, FOOD_TYPE_STYLE, FOOD_VARIANT_ORDER, variantMeta,
   variantDisplayName, RARITY_BG_STYLES, RARITY_COLOR, rarityStars,
@@ -25,19 +29,33 @@ const MATERIAL_TYPE_ZH = {
   valuable: '贵重物品',
 }
 
+/**
+ * 食物详情 —— 现为「食物」板块右侧详情栏的内容，不再是独立页面。
+ * 仍保留默认导出，供 /foods/:id 这种深链直接渲染（见 App.jsx 路由）。
+ */
 export default function FoodDetailPage() {
   const { id } = useParams()
+  return <FoodDetailPanel id={id} />
+}
+
+/**
+ * @param {object} props
+ * @param {string|number} props.id 食物 id（详情栏当前选中项）
+ */
+export function FoodDetailPanel({ id }) {
   return (
     <PageMemoryProvider pageKey={`food_${id}`}>
-      <FoodDetailContent />
+      <FoodDetailContent id={id} />
     </PageMemoryProvider>
   )
 }
 
-function FoodDetailContent() {
-  const { id } = useParams()
+function FoodDetailContent({ id }) {
   const { query } = useDb()
-  const { backToList, consumeBackToList, push } = useNav()
+  const share = useShareCard()
+  // 只留 push：详情栏内跳到别的食物/角色仍然要进导航栈（浮动「上一步」可用），
+  // "返回列表"已由布局本身取代。
+  const { push } = useNav()
   const { saveNow } = usePageMemory()
   const [food, setFood] = useState(null)
   const [variants, setVariants] = useState([])
@@ -52,10 +70,27 @@ function FoodDetailContent() {
   const [specialCharInfo, setSpecialCharInfo] = useState(null)  // 特殊料理对应的角色（双向跳转用）
   const [dishRelations, setDishRelations] = useState({ prototype: null, derivatives: [] })  // 料理原型 / 衍生特殊料理
   const [activeKind, setActiveKind] = useDetailState('variantKind', 'normal')
+  const highlightPending = useSearchHighlightPending()
+  const highlightKindRef = useRef(null)
 
   useDetailScroll('food', id)
 
-  useEffect(() => { consumeBackToList(); loadAll() }, [id])
+  // 注意：这里刻意不消费「返回列表」标记 —— 两栏布局下该标记由列表页
+  // （useScrollMemory）持有，用来恢复左列的滚动位置。
+  useEffect(() => { loadAll() }, [id])
+
+  // 全局搜索命中某个形态（如「美味的」）的简介/效果：先切到那个形态，
+  // 否则非当前形态的正文根本没渲染，SearchHighlightHost 找不到目标。
+  useEffect(() => {
+    if (!food || !highlightPending || highlightPending.category !== 'foods') return
+    if (highlightPending.route.split(/[?#]/)[0] !== `/foods/${id}`) return
+    if (highlightKindRef.current === highlightPending.token) return
+    const hit = variants.find(v => [v.name_zh, v.description_zh, v.effect]
+      .some(text => textMatchesHighlight(plainText(text), highlightPending.query)))
+    if (!hit) return
+    highlightKindRef.current = highlightPending.token
+    setActiveKind(hit.kind)
+  }, [food, variants, highlightPending, id, setActiveKind])
 
   // 开发者工具栏的食物爬虫写库后通知本页刷新（两边不共享 React 状态）
   useEffect(() => {
@@ -122,10 +157,6 @@ function FoodDetailContent() {
   const effectiveKind = availableKinds.includes(activeKind) ? activeKind : (availableKinds.includes('normal') ? 'normal' : availableKinds[0])
   const activeVariant = variantByKind[effectiveKind] || null
   const activeMeta = variantMeta(effectiveKind)
-
-  function handleBack() {
-    backToList('/foods', food?.id)
-  }
 
   // ── 特殊料理角色 → 角色板块详情页 ──
   // saveNow 先把本页的位置/状态落盘，从角色页返回时还能回到原处；
@@ -196,32 +227,39 @@ function FoodDetailContent() {
 
   if (!food) {
     return (
-      <div className="p-8 text-center text-surface-500">
-        食物未找到
-        <button onClick={handleBack} className="ml-2 text-primary-400 hover:underline">返回列表</button>
-      </div>
+      <div className="p-8 text-center text-surface-500">食物未找到</div>
     )
   }
 
   const hasVariants = availableKinds.length >= 2
 
+  function openShareFood() {
+    share.open({
+      title: '分享食物',
+      subtitle: [food.name_zh, food.region].filter(Boolean).join(' · '),
+      buildSpec: () => buildFoodShareSpec({
+        food,
+        activeKind: effectiveKind,
+        activeVariant,
+        variantByKind,
+        materials,
+        specialCharInfo,
+        dishRelations,
+      }),
+    })
+  }
+
   return (
     <div className="animate-fade-in">
       {/* ── Banner ── */}
-      <div className="relative px-8 py-8 border-b border-surface-800 overflow-hidden">
+      <div className="relative px-5 py-6 border-b border-surface-800 overflow-hidden">
         <div className="absolute inset-0 bg-surface-900" />
-        <div className="relative z-10 flex items-center gap-2 mb-5">
-          <button onClick={handleBack}
-            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs bg-[rgb(var(--color-1))] text-[rgb(var(--btn-text-1)_/_0.8)] hover:bg-[rgb(var(--scrollbar-thumb))] hover:text-[rgb(var(--btn-text-4th))] hover:scale-105 transition-all">
-            <ArrowLeft className="w-3.5 h-3.5" />返回食物列表
-          </button>
-        </div>
 
-        <div className="relative z-10 flex items-start justify-between gap-6 flex-wrap">
-          <div className="flex items-start gap-6 min-w-0">
+        <div className="relative z-10 flex flex-wrap items-start justify-between gap-4">
+          <div className="flex items-start gap-4 min-w-0">
             {/* 主图随当前形态切换配色与滤镜 */}
             <div
-              className={`w-28 h-28 rounded-2xl border-2 flex items-center justify-center flex-shrink-0 overflow-hidden shadow-lg cursor-pointer hover:scale-105 transition-transform ring-1 ${activeMeta.border} ${activeMeta.ring}`}
+              className={`w-20 h-20 rounded-2xl border-2 flex items-center justify-center flex-shrink-0 overflow-hidden shadow-lg cursor-pointer hover:scale-105 transition-transform ring-1 ${activeMeta.border} ${activeMeta.ring}`}
               style={{
                 backgroundImage: `url(./background/${food.rarity || 1}star.webp)`,
                 backgroundSize: 'cover', backgroundPosition: 'center',
@@ -230,13 +268,13 @@ function FoodDetailContent() {
               onClick={() => activeVariant?.image && setLightbox({ filename: activeVariant.image, label: activeVariant.name_zh })}
             >
               {activeVariant?.image
-                ? <LocalImage filename={activeVariant.image} className="w-20 h-20 object-contain drop-shadow-md" style={{ filter: activeMeta.filter }} />
-                : <UtensilsCrossed className="w-10 h-10 text-surface-500" />}
+                ? <LocalImage filename={activeVariant.image} className="w-14 h-14 object-contain drop-shadow-md" style={{ filter: activeMeta.filter }} />
+                : <UtensilsCrossed className="w-8 h-8 text-surface-500" />}
             </div>
 
             <div className="min-w-0">
-              <div className="flex items-center gap-3 mb-1 flex-wrap">
-                <h1 className="text-2xl font-bold tracking-tight">{food.name_zh}</h1>
+              <div className="flex flex-wrap items-center gap-x-3 gap-y-1 mb-1">
+                <h1 className="text-xl font-bold tracking-tight"><ColoredText text={food.name_zh} /></h1>
                 <span className={`text-sm ${RARITY_COLOR[food.rarity] || 'text-surface-400'}`}>{rarityStars(food.rarity)}</span>
                 <span className={`inline-block text-[11px] px-2 py-0.5 rounded-full border ${FOOD_TYPE_STYLE[food.type] || FOOD_TYPE_STYLE.other}`}>
                   {FOOD_TYPES[food.type] || food.type}
@@ -272,20 +310,23 @@ function FoodDetailContent() {
           </div>
 
           <div className="flex items-center gap-2 flex-shrink-0">
+            <ShareButton onClick={openShareFood} />
             <button onClick={() => { setForm({ ...food }); setEditOpen(true) }}
-              className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs bg-[rgb(var(--color-1))] text-[rgb(var(--btn-text-1)_/_0.8)] hover:bg-[rgb(var(--scrollbar-thumb))] hover:text-[rgb(var(--btn-text-4th))] hover:scale-105 transition-all">
+              className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs whitespace-nowrap bg-[rgb(var(--color-1))] text-[rgb(var(--btn-text-1)_/_0.8)] hover:bg-[rgb(var(--scrollbar-thumb))] hover:text-[rgb(var(--btn-text-4th))] hover:scale-105 transition-all">
               <Edit3 className="w-3.5 h-3.5" />编辑
             </button>
           </div>
         </div>
       </div>
 
-      <div className="px-8 py-6 space-y-8 max-w-6xl">
+      <div className="px-5 py-5 space-y-6" data-ui-glass-read="">
         {/* ── 三形态 ── */}
         {hasVariants ? (
           <SectionCard icon={<Layers className="w-4 h-4" />} title="形态"
             extra={<span className="text-[11px] text-surface-500">同一道菜的三种烹饪结果，点击卡片查看详情</span>}>
-            <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 mb-5">
+            {/* 详情栏最窄 380px：形态卡按「每格不小于 140px」自动折行，
+                不能用 sm:/md: 视口断点（视口很宽时它们照样并列，会挤成一团） */}
+            <div className="grid gap-3 mb-5" style={{ gridTemplateColumns: 'repeat(auto-fit, minmax(140px, 1fr))' }}>
               {FOOD_VARIANT_ORDER.filter(k => variantByKind[k]).map(k => {
                 const v = variantByKind[k]
                 const m = variantMeta(k)
@@ -309,7 +350,7 @@ function FoodDetailContent() {
                           {active && <span className={`text-[9px] px-1 rounded ${m.chip} border`}>当前</span>}
                         </div>
                         <p className={`text-xs font-semibold truncate ${active ? m.textStrong : 'text-surface-200'}`}>
-                          {v.name_zh || variantDisplayName(food.name_zh, k)}
+                          <ColoredText text={v.name_zh || variantDisplayName(food.name_zh, k)} />
                         </p>
                         <p className="text-[10px] text-surface-500 truncate mt-0.5">{m.desc}</p>
                       </div>
@@ -330,16 +371,18 @@ function FoodDetailContent() {
                 <div className="grid grid-cols-1 md:grid-cols-[200px_1fr] gap-4 p-4">
                   <div>
                     {/* 绝对定位的内层给出确定宽高：百分比高度在 aspect-square 父级里会塌成 0 */}
-                    <div className="aspect-square rounded-xl overflow-hidden relative border border-surface-700/60"
+                    <button type="button" aria-label={`查看${activeVariant.name_zh || food.name_zh}大图`}
+                      onClick={() => activeVariant.image && setLightbox({ filename: activeVariant.image, label: activeVariant.name_zh || food.name_zh })}
+                      className="aspect-square w-full rounded-xl overflow-hidden relative border border-surface-700/60 cursor-zoom-in focus:outline-none focus-visible:ring-2 focus-visible:ring-primary-400"
                       style={{ ...RARITY_BG_STYLES[activeVariant.rarity || food.rarity || 1], boxShadow: `inset 0 0 40px -10px ${activeMeta.glow}` }}>
                       <div className="absolute inset-[11%] flex items-center justify-center">
                         {activeVariant.image
                           ? <LocalImage filename={activeVariant.image} className="w-full h-full object-contain drop-shadow-lg" style={{ filter: activeMeta.filter }} />
                           : <UtensilsCrossed className="w-10 h-10 text-surface-500" />}
                       </div>
-                    </div>
+                    </button>
                     <p className={`text-center text-xs font-semibold mt-2 ${activeMeta.textStrong}`}>
-                      {activeVariant.name_zh || variantDisplayName(food.name_zh, effectiveKind)}
+                      <ColoredText text={activeVariant.name_zh || variantDisplayName(food.name_zh, effectiveKind)} />
                     </p>
                     <p className="text-center text-[10px] text-surface-500">{activeMeta.label} · {activeMeta.desc}</p>
                   </div>
@@ -366,14 +409,16 @@ function FoodDetailContent() {
         ) : (
           <SectionCard icon={<Info className="w-4 h-4" />} title="简介">
             <div className="grid grid-cols-1 md:grid-cols-[200px_1fr] gap-4">
-              <div className="aspect-square rounded-xl overflow-hidden relative border border-surface-700/60 w-full max-w-[200px]"
+              <button type="button" aria-label={`查看${food.name_zh}大图`}
+                onClick={() => food.image && setLightbox({ filename: food.image, label: food.name_zh })}
+                className="aspect-square rounded-xl overflow-hidden relative border border-surface-700/60 w-full max-w-[200px] cursor-zoom-in focus:outline-none focus-visible:ring-2 focus-visible:ring-primary-400"
                 style={RARITY_BG_STYLES[food.rarity || 1]}>
                 <div className="absolute inset-[11%] flex items-center justify-center">
                   {food.image
                     ? <LocalImage filename={food.image} className="w-full h-full object-contain drop-shadow-lg" />
                     : <UtensilsCrossed className="w-10 h-10 text-surface-500" />}
                 </div>
-              </div>
+              </button>
               <div className="space-y-3 min-w-0">
                 <p className="text-sm text-surface-300 leading-relaxed whitespace-pre-line">
                   <ColoredText text={food.description_zh || '暂无简介'} />
@@ -440,7 +485,7 @@ function FoodDetailContent() {
           }>
           {materials.length > 0 ? (
             <>
-              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-2">
+              <div className="grid gap-2" style={{ gridTemplateColumns: 'repeat(auto-fit, minmax(160px, 1fr))' }}>
                 {materials.map(m => (
                   <MaterialChip key={m.id} material={m}
                     onEdit={() => setEditMat({ ...m })} onDelete={() => handleDeleteMaterial(m)} />
@@ -449,7 +494,7 @@ function FoodDetailContent() {
               {/* 合计（同一道菜的配方里同名材料不会重复，直接求和即可） */}
               <p className="mt-3 text-[11px] text-surface-500">
                 共 {materials.reduce((sum, m) => sum + (Number(m.quantity) || 0), 0)} 份材料 ·
-                点击材料可跳转到材料板块
+                点击材料可跳转到背包板块
               </p>
             </>
           ) : (
@@ -467,7 +512,7 @@ function FoodDetailContent() {
 
         {/* ── 详细信息 ── */}
         <SectionCard icon={<Info className="w-4 h-4" />} title="详细信息">
-          <div className="grid grid-cols-2 md:grid-cols-4 gap-3 text-xs">
+          <div className="grid gap-3 text-xs" style={{ gridTemplateColumns: 'repeat(auto-fit, minmax(110px, 1fr))' }}>
             <StatBadge label="类型" value={FOOD_TYPES[food.type] || food.type || '-'} />
             <StatBadge label="稀有度" value={rarityStars(food.rarity)} />
             <StatBadge label="功效类别" value={food.category || '-'} />
@@ -546,7 +591,13 @@ function SectionCard({ icon, title, children, extra }) {
   return (
     <div className="rounded-xl border border-surface-800 bg-surface-900/50 overflow-hidden">
       <div className="flex items-center gap-2 px-5 py-3 border-b border-surface-800 hover:bg-surface-800/30 transition-colors">
-        <button onClick={() => setCollapsed(!collapsed)} className="flex items-center gap-2 flex-1 min-w-0 text-left select-none">
+        <button
+          onClick={() => setCollapsed(!collapsed)}
+          data-search-expandable
+          data-collapsed={collapsed ? '1' : '0'}
+          aria-expanded={!collapsed}
+          className="flex items-center gap-2 flex-1 min-w-0 text-left select-none"
+        >
           <ChevronDown className={`w-3.5 h-3.5 text-surface-500 transition-transform flex-shrink-0 ${collapsed ? '-rotate-90' : ''}`} />
           <span className="text-primary-400">{icon}</span>
           <h2 className="text-sm font-semibold">{title}</h2>
@@ -601,7 +652,7 @@ function FoodLinkCard({ food, label, onClick }) {
       </div>
       <div className="min-w-0 flex-1">
         {label && <p className="text-[10px] text-surface-500 mb-0.5">{label}</p>}
-        <p className="text-xs font-medium text-surface-200 truncate">{food.name_zh}</p>
+        <p className="text-xs font-medium text-surface-200 truncate"><ColoredText text={food.name_zh} /></p>
         <p className="text-[10px] text-surface-500 flex items-center gap-1.5 mt-0.5">
           <span className={`px-1.5 py-0.5 rounded-full border ${FOOD_TYPE_STYLE[food.type] || FOOD_TYPE_STYLE.other}`}>
             {FOOD_TYPES[food.type] || food.type}
@@ -624,7 +675,8 @@ function MaterialChip({ material, onEdit, onDelete }) {
 
   useEffect(() => {
     let cancelled = false
-    if (!material.image) { setSrc(null); return undefined }
+    setSrc(null)
+    if (!material.image) return undefined
     ;(async () => {
       const data = await readImage(material.image)
       if (!cancelled && data) setSrc(data)
@@ -678,7 +730,8 @@ function LocalImage({ filename, className = '', style }) {
   const handleDrag = useImageDrag(filename)
   useEffect(() => {
     let cancelled = false
-    if (!filename) { setSrc(null); return undefined }
+    setSrc(null)
+    if (!filename) return undefined
     ;(async () => {
       const data = await readImage(filename)
       if (!cancelled && data) setSrc(data)

@@ -1,0 +1,51 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+	<!--
+		析构万理 · 命令行前端。
+
+		与上游 AnimeStudio.CLI 的差异：
+		  * TFM 由 net9.0-windows 改为 net10.0（框架依赖，跨平台）
+		  * 去掉 System.CommandLine / System.Configuration.ConfigurationManager 依赖，
+		    改为手写参数解析 + 静态 ExportSettings
+		  * stdout 改为 NDJSON 事件协议，供 Electron 渲染进程消费
+		  * 原生库（.dylib）与 CNKeys.json 随输出目录一起分发
+	-->
+	<PropertyGroup>
+		<OutputType>Exe</OutputType>
+		<TargetFramework>net10.0</TargetFramework>
+		<AssemblyName>xigou</AssemblyName>
+		<RootNamespace>AnimeStudio.Xigou</RootNamespace>
+		<Copyright>Copyright © Escartem 2024-2026; Copyright © Razmoth 2022-2024; Copyright © Perfare 2018-2022</Copyright>
+		<Nullable>disable</Nullable>
+		<InvariantGlobalization>true</InvariantGlobalization>
+		<DebugType>embedded</DebugType>
+		<RollForward>LatestMinor</RollForward>
+		<NoWarn>$(NoWarn);CS8632;CS0168</NoWarn>
+	</PropertyGroup>
+
+	<ItemGroup>
+		<PackageReference Include="Newtonsoft.Json" Version="13.0.4" />
+	</ItemGroup>
+
+	<ItemGroup>
+		<ProjectReference Include="..\AnimeStudio.Utility\AnimeStudio.Utility.csproj" />
+		<ProjectReference Include="..\AnimeStudio\AnimeStudio.csproj" />
+	</ItemGroup>
+
+	<!--
+		原生库随输出目录分发。放在 runtimes/<rid>/native/ 下可让 .NET 的
+		默认 DllImport 探测规则直接命中（无需 DllImportResolver）。
+		这些产物由 native/xigou/build-macos.sh 构建。
+	-->
+	<ItemGroup>
+		<None Include="$(MSBuildThisFileDirectory)..\..\runtimes\osx-arm64\*.dylib"
+		      CopyToOutputDirectory="PreserveNewest"
+		      TargetPath="%(Filename)%(Extension)" />
+		<!-- Wwise Vorbis 转码所需的打包码本（数据文件，运行时按路径加载） -->
+		<None Include="$(MSBuildThisFileDirectory)..\..\runtimes\osx-arm64\*.bin"
+		      CopyToOutputDirectory="PreserveNewest"
+		      Link="%(Filename)%(Extension)"
+		      Condition="Exists('$(MSBuildThisFileDirectory)..\..\runtimes\osx-arm64')" />
+	</ItemGroup>
+
+</Project>

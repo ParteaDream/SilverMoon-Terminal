@@ -192,6 +192,38 @@ await testAsync('upsertMaterialRow：目标 ID 被别的材料占用时按名称
   assert.equal(id, null, '重新查询也拿不到 ID 时返回 null')
 })
 
+await testAsync('saveFoodData：特殊料理落库时把关联锚点回填到基础菜', async () => {
+  // 老庭院熏肠 / 格鲁波夫黑列巴 这类基础菜身上没写「特殊料理角色」时，
+  // 爬特殊料理必须顺手把锚点补到基础菜那一行，否则 dishLinks 查不到原型。
+  const special = {
+    ...baseData, id: 132053, name_zh: '「应急防御墙」', name_en: 'Emergency Barricade',
+    type: 'special', special_char: '瓦列里', specialty: '', prototype_name: '格鲁波夫黑列巴',
+    variants: [], materials: [],
+  }
+  const q = makeQuery([
+    [/^SELECT id FROM foods WHERE id = \?/, { data: [{ id: 132053 }] }],
+  ])
+  const out = await saveFoodData(q, special, { foodId: 132053 })
+  assert.equal(out.foodId, 132053)
+
+  const link = q.find(/^UPDATE foods SET special_char = \?/)
+  assert.ok(link, '应回填基础菜的 special_char/specialty')
+  assert.deepEqual(link.params, ['瓦列里', '「应急防御墙」', '格鲁波夫黑列巴'],
+    '参数顺序：角色、特殊料理名、基础菜名')
+  assert.match(link.sql, /type <> 'special'/, '锚点只能写在基础菜上，不能写回特殊料理自己')
+  assert.match(link.sql, /special_char IS NULL OR special_char = ''/, '人工维护过的关联不能被覆盖')
+  assert.ok(q.log.some(l => /^UPDATE foods SET /.test(l.sql) && /\btype = \?/.test(l.sql) && l.params.includes('special')),
+    '特殊料理自身也要落成 special 类型')
+})
+
+await testAsync('saveFoodData：没有原型信息时不动别的菜', async () => {
+  const q = makeQuery([
+    [/^SELECT id FROM foods WHERE id = \?/, { data: [{ id: 108102 }] }],
+  ])
+  await saveFoodData(q, baseData, { foodId: 108102 })
+  assert.ok(!q.find(/^UPDATE foods SET special_char = \?/), '普通条目不得跨行改关联')
+})
+
 // ═══════════════════════════════════════════════════════════
 test('imageBaseName：剥掉任意图片扩展名', () => {
   assert.equal(imageBaseName('UI_ItemIcon_108102.png'), 'UI_ItemIcon_108102')

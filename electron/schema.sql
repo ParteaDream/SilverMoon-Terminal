@@ -180,6 +180,106 @@ CREATE TABLE IF NOT EXISTS enemies (
   sort_order INTEGER DEFAULT 0
 );
 
+-- ── 敌情档案（大世界敌人为基准，挑战出场/地图标点另表关联）──
+CREATE TABLE IF NOT EXISTS enemy_archive (
+  id TEXT PRIMARY KEY,
+  source TEXT DEFAULT 'alioth',          -- alioth / map（地图标点补录）
+  alioth_id INTEGER,
+  name_zh TEXT NOT NULL,
+  name_en TEXT,
+  title TEXT,                            -- 称号/别名，多段用 / 分隔
+  category TEXT,                         -- 元素生命/丘丘部族/.../地方传奇/世界Boss
+  subgroup TEXT,
+  element TEXT,
+  hp REAL,                               -- 生命成长系数（非最终面板）
+  hp_curve INTEGER,
+  atk REAL,
+  atk_curve INTEGER,
+  res_base TEXT,                         -- JSON [{key,value}]
+  res_states TEXT,                       -- JSON [{state,all,values}]
+  immune TEXT,                           -- JSON ["fire",...]
+  icon TEXT,                             -- alioth 图标名
+  codex TEXT,
+  image_url TEXT,                        -- 远程图标兜底
+  local_image TEXT,                      -- 图包 Monster/ 下的文件名（或地图图片名）
+  description TEXT,
+  guide TEXT,                            -- JSON {id,sections}
+  tutorial TEXT,                         -- JSON [{images,text}]
+  summon TEXT,                           -- JSON
+  drops TEXT,                            -- JSON
+  map_kind TEXT,                         -- world_boss/nightsoul_trial/local_legend
+  base_id TEXT,                          -- 挑战变体指向大世界基础怪
+  is_variant INTEGER DEFAULT 0,
+  sort_order INTEGER DEFAULT 0,
+  updated_at TEXT DEFAULT (datetime('now', 'localtime'))
+);
+CREATE INDEX IF NOT EXISTS idx_enemy_archive_category ON enemy_archive(category, sort_order);
+CREATE INDEX IF NOT EXISTS idx_enemy_archive_name ON enemy_archive(name_zh);
+
+CREATE TABLE IF NOT EXISTS enemy_appearances (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  enemy_id TEXT NOT NULL,
+  enemy_name TEXT,                       -- 原始出场名（含「历经百战的」等前缀）
+  mode TEXT NOT NULL,                    -- spiral_abyss / imaginarium_theater / perilous_trail
+  phase TEXT,
+  version TEXT,
+  period TEXT,
+  location TEXT,
+  hp TEXT,
+  level TEXT,
+  note TEXT,
+  variant_json TEXT,                     -- 挑战版本差异（别名/倍率/抗性/增益/技能说明）
+  challenge_id INTEGER,                  -- 关联本地 challenges.id（能对上时）
+  sort_order INTEGER DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS idx_enemy_appearances_enemy ON enemy_appearances(enemy_id, mode, sort_order);
+CREATE INDEX IF NOT EXISTS idx_enemy_appearances_mode ON enemy_appearances(mode, version);
+CREATE INDEX IF NOT EXISTS idx_enemy_appearances_challenge ON enemy_appearances(challenge_id);
+
+CREATE TABLE IF NOT EXISTS enemy_locations (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  enemy_id TEXT NOT NULL,
+  placement_id TEXT,
+  map_id TEXT,
+  map_name TEXT,
+  world_x REAL,
+  world_y REAL,
+  kind TEXT,                             -- world_boss / nightsoul_trial / local_legend
+  tooltip_title TEXT,
+  tooltip_body TEXT,
+  world_hp TEXT,                         -- JSON 数组：世界8/9 血量行
+  res_note TEXT,
+  achievements TEXT,                     -- JSON 数组
+  image TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_enemy_locations_enemy ON enemy_locations(enemy_id, kind);
+CREATE INDEX IF NOT EXISTS idx_enemy_locations_placement ON enemy_locations(placement_id);
+
+CREATE TABLE IF NOT EXISTS enemy_archive_meta (
+  key TEXT PRIMARY KEY,
+  value TEXT
+);
+
+-- 用户手动编辑的敌情详情（crawl-enemies / 内置档案重导都不会删除）
+CREATE TABLE IF NOT EXISTS enemy_overrides (
+  enemy_id TEXT PRIMARY KEY,
+  patch_json TEXT NOT NULL DEFAULT '{}',
+  updated_at TEXT DEFAULT (datetime('now', 'localtime'))
+);
+
+-- 用户手动把敌人关联到摹忆中枢标点（与自动 enemy_locations 分开保存）
+CREATE TABLE IF NOT EXISTS enemy_manual_locations (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  enemy_id TEXT NOT NULL,
+  placement_id TEXT NOT NULL,
+  note TEXT,
+  sort_order INTEGER DEFAULT 0,
+  created_at TEXT DEFAULT (datetime('now', 'localtime')),
+  UNIQUE(enemy_id, placement_id)
+);
+CREATE INDEX IF NOT EXISTS idx_enemy_manual_locations_enemy ON enemy_manual_locations(enemy_id, sort_order);
+CREATE INDEX IF NOT EXISTS idx_enemy_manual_locations_placement ON enemy_manual_locations(placement_id);
+
 CREATE TABLE IF NOT EXISTS game_data (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   category TEXT NOT NULL,             -- 'damage_formula' / 'reaction' / 'stat' / 'gacha' / 'resin' / 'other'
@@ -339,8 +439,9 @@ CREATE TABLE IF NOT EXISTS perilous_trail_bosses (
       advantages TEXT,
       disadvantages TEXT,
       details TEXT,
-      sort_order INTEGER DEFAULT 0
-    , hidden_info TEXT);
+      sort_order INTEGER DEFAULT 0,
+      resistances TEXT,
+      hidden_info TEXT);
 
 CREATE TABLE IF NOT EXISTS regions (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -522,3 +623,182 @@ CREATE TABLE IF NOT EXISTS map_global_defaults (
   updated_at TEXT DEFAULT (datetime('now','localtime'))
 );
 
+
+-- 实战分析 v2：增减益包（基准库分发内容；user.db 同名表保存用户包）
+CREATE TABLE IF NOT EXISTS combat_buff_packages (
+  id TEXT PRIMARY KEY,
+  series_id TEXT NOT NULL,
+  name TEXT NOT NULL,
+  owner_type TEXT NOT NULL DEFAULT 'other',
+  owner_key TEXT,
+  owner_name TEXT,
+  owner_image TEXT,
+  config_json TEXT NOT NULL DEFAULT '{}',
+  base_variant INTEGER DEFAULT 0,
+  data_json TEXT NOT NULL,
+  created_at TEXT DEFAULT (datetime('now','localtime')),
+  updated_at TEXT DEFAULT (datetime('now','localtime'))
+);
+CREATE INDEX IF NOT EXISTS idx_combat_pkg_series ON combat_buff_packages(series_id);
+
+-- 实战分析 v2：测试组合（按被分析角色绑定；保存在 user.db；基准库表仅用于开发者分发/兼容）
+CREATE TABLE IF NOT EXISTS combat_test_combinations (
+  id TEXT PRIMARY KEY,
+  character_id INTEGER,
+  character_name TEXT,
+  name TEXT NOT NULL,
+  data_json TEXT NOT NULL,
+  created_at TEXT DEFAULT (datetime('now','localtime')),
+  updated_at TEXT DEFAULT (datetime('now','localtime'))
+);
+CREATE INDEX IF NOT EXISTS idx_combat_combo_char ON combat_test_combinations(character_id);
+
+-- 提瓦特实战分析局：同角色多套配装（角色基础值 / 武器 / 圣遗物 / 面板微调 / 分析配置）
+CREATE TABLE IF NOT EXISTS combat_lab_loadouts (
+  id TEXT PRIMARY KEY,
+  character_id INTEGER,
+  character_name TEXT,
+  name TEXT NOT NULL,
+  data_json TEXT NOT NULL,
+  created_at TEXT DEFAULT (datetime('now','localtime')),
+  updated_at TEXT DEFAULT (datetime('now','localtime'))
+);
+CREATE INDEX IF NOT EXISTS idx_combat_lab_loadouts_char ON combat_lab_loadouts(character_id);
+
+-- ═══════════════════════════════════════════════════
+-- 角色语音 — 只保存中文语音文字（不保存音频/CV）
+-- ═══════════════════════════════════════════════════
+-- ── 智慧宫 · 日月全事（内置快照 / 开发者模式同步） ──
+CREATE TABLE IF NOT EXISTS wisehall_pages (
+  page_key TEXT PRIMARY KEY,
+  module TEXT NOT NULL DEFAULT '',
+  kind TEXT DEFAULT '',
+  title TEXT NOT NULL,
+  subtitle TEXT,
+  nation TEXT,
+  icon TEXT,
+  order_index INTEGER NOT NULL DEFAULT 0,
+  summary TEXT,
+  source_url TEXT,
+  word_count INTEGER NOT NULL DEFAULT 0,
+  section_count INTEGER NOT NULL DEFAULT 0,
+  footnote_count INTEGER NOT NULL DEFAULT 0,
+  updated_at TEXT DEFAULT (datetime('now', 'localtime'))
+);
+CREATE INDEX IF NOT EXISTS idx_wisehall_pages_module ON wisehall_pages(module, order_index);
+
+CREATE TABLE IF NOT EXISTS wisehall_sections (
+  section_key TEXT PRIMARY KEY,
+  page_key TEXT NOT NULL,
+  parent_key TEXT,
+  level INTEGER NOT NULL DEFAULT 1,
+  title TEXT,
+  anchor TEXT,
+  content TEXT,
+  summary TEXT,
+  sort_order INTEGER NOT NULL DEFAULT 0,
+  word_count INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS idx_wisehall_sections_page ON wisehall_sections(page_key, sort_order);
+
+CREATE TABLE IF NOT EXISTS wisehall_footnotes (
+  page_key TEXT NOT NULL,
+  n INTEGER NOT NULL,
+  text TEXT,
+  PRIMARY KEY (page_key, n)
+);
+
+CREATE TABLE IF NOT EXISTS wisehall_timeline (
+  row_index INTEGER NOT NULL,
+  col_start INTEGER NOT NULL,
+  colspan INTEGER NOT NULL DEFAULT 1,
+  nation TEXT,
+  period TEXT,
+  period_span INTEGER NOT NULL DEFAULT 1,
+  subperiod TEXT,
+  heading TEXT,
+  items_json TEXT DEFAULT '[]',
+  empty INTEGER NOT NULL DEFAULT 0,
+  PRIMARY KEY (row_index, col_start)
+);
+CREATE INDEX IF NOT EXISTS idx_wisehall_timeline_nation ON wisehall_timeline(nation, row_index);
+
+CREATE TABLE IF NOT EXISTS wisehall_meta (
+  id INTEGER PRIMARY KEY CHECK (id = 1),
+  site_title TEXT,
+  source_url TEXT,
+  canonical TEXT,
+  fetched_at TEXT,
+  seed_version INTEGER NOT NULL DEFAULT 0,
+  nations_json TEXT DEFAULT '[]',
+  topics_json TEXT DEFAULT '[]',
+  timeline_columns_json TEXT DEFAULT '[]',
+  periods_json TEXT DEFAULT '[]',
+  last_synced_at TEXT,
+  page_count INTEGER NOT NULL DEFAULT 0,
+  section_count INTEGER NOT NULL DEFAULT 0,
+  source_kind TEXT NOT NULL DEFAULT 'seed'
+);
+
+-- ── 旅记 · 任务目录（只存章节元信息；正文在可选的 quest.db） ──
+CREATE TABLE IF NOT EXISTS quest_catalog (
+  id INTEGER PRIMARY KEY,
+  type TEXT NOT NULL DEFAULT 'oq',
+  chapter_num TEXT DEFAULT '',
+  title TEXT NOT NULL DEFAULT '',
+  icon TEXT DEFAULT '',
+  image_title TEXT DEFAULT '',
+  route TEXT DEFAULT '',
+  sort_order INTEGER NOT NULL DEFAULT 0,
+  quest_titles_json TEXT DEFAULT '[]',
+  quest_count INTEGER NOT NULL DEFAULT 0,
+  step_count INTEGER NOT NULL DEFAULT 0,
+  line_count INTEGER NOT NULL DEFAULT 0,
+  char_count INTEGER NOT NULL DEFAULT 0,
+  updated_at TEXT DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS idx_quest_catalog_type ON quest_catalog(type, sort_order);
+
+CREATE TABLE IF NOT EXISTS character_voices (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  character_id INTEGER NOT NULL REFERENCES characters(id) ON DELETE CASCADE,
+  category TEXT NOT NULL DEFAULT '角色语音', -- 页签分类：角色语音 / 元素战技 / 元素爆发 / …
+  title TEXT NOT NULL,                        -- 语音类型（如「初次见面…」「闲聊·往生堂」）
+  content TEXT NOT NULL,                      -- 中文语音正文（纯文字）
+  sort_order INTEGER DEFAULT 0,
+  source_url TEXT                             -- 语音页地址（用于标注来源）
+);
+CREATE INDEX IF NOT EXISTS idx_character_voices_char ON character_voices(character_id, sort_order);
+CREATE INDEX IF NOT EXISTS idx_character_voices_category ON character_voices(character_id, category);
+
+-- ═══════════════════════════════════════════════════
+-- 北陆图书馆 — 原神考据智库（基准库）
+-- 一页 wiki 的层级标题拆成词条；content 为清洗后的 Markdown 风格正文。
+-- ═══════════════════════════════════════════════════
+CREATE TABLE IF NOT EXISTS northland_entries (
+  entry_key TEXT PRIMARY KEY,                 -- 稳定键：词条路径，如「提瓦特 / 龙 / 七龙王」
+  parent_key TEXT,                            -- 上级词条键（顶级为空字符串）
+  level INTEGER NOT NULL DEFAULT 1,           -- wiki 标题层级 1~6
+  title TEXT NOT NULL,
+  subtitle TEXT,                              -- 地区大标题的副标题（如「风与牧歌的城邦」）
+  path TEXT NOT NULL,                         -- 完整路径（面包屑用）
+  content TEXT,                               -- 本级正文（Markdown 风格；不含子词条）
+  summary TEXT,                               -- 纯文字摘要（列表/搜索结果用）
+  sort_order INTEGER NOT NULL DEFAULT 0,      -- 页面内顺序
+  anchor TEXT,                                -- wiki 锚点
+  source_url TEXT,                            -- 词条在 wiki 上的地址
+  updated_at TEXT DEFAULT (datetime('now','localtime'))
+);
+CREATE INDEX IF NOT EXISTS idx_northland_parent ON northland_entries(parent_key, sort_order);
+CREATE INDEX IF NOT EXISTS idx_northland_level ON northland_entries(level, sort_order);
+
+CREATE TABLE IF NOT EXISTS northland_meta (
+  id INTEGER PRIMARY KEY CHECK (id = 1),
+  source_page TEXT,
+  source_url TEXT,
+  revision TEXT,                              -- wiki revid（用于识别是否有更新）
+  entry_count INTEGER DEFAULT 0,
+  intro TEXT,                                 -- 页面导语（总览页展示）
+  last_synced_at TEXT,
+  seed_version INTEGER DEFAULT 0               -- 已应用的内置种子版本（用于修正旧数据）
+);

@@ -1,35 +1,51 @@
-import { useState, useEffect, useMemo, useCallback } from 'react'
-import { useParams } from 'react-router-dom'
+import { useState, useEffect, useMemo, useCallback, useRef } from 'react'
+import { useLocation, useParams } from 'react-router-dom'
 import { useDb } from '../context/DbContext'
-import { useNav } from '../context/NavContext'
+import { useTerminal } from '../context/TerminalContext'
 import { PageMemoryProvider, usePageMemory } from '../context/PageMemoryContext'
 import useDetailState, { useDetailScroll } from '../hooks/useDetailState'
 import { useImageDrag } from '../hooks/useImageDrag'
 import {
-  ArrowLeft, Edit3, BookMarked, BookOpen, Info, ChevronDown, ChevronRight,
+  Edit3, BookMarked, BookOpen, ChevronDown, ChevronRight,
   MapPin, Layers, Calendar, User, MapPinned, ScrollText, Plus, Trash2,
 } from 'lucide-react'
 import EditModal, { FormInput, FormSelect, ImagePicker } from '../components/EditModal'
 import ColoredText from '../components/ColoredText'
 import Lightbox from '../components/Lightbox'
-import Reader from '../components/Reader'
-import { GenreBadge, CountryBadge } from './BooksPage'
+import { GenreBadge, CountryBadge } from '../components/BookBadges'
 import { BOOK_GENRES, BOOK_COUNTRIES, BOOK_SOURCE_TYPES, splitMulti } from '../utils/bookMeta'
 import { RARITY_BG_STYLES, RARITY_COLOR, rarityStars } from '../utils/rarity'
+import { ShareButton, useShareCard } from '../components/ShareCard'
+import { buildBookShareSpec } from '../utils/shareCardSpecs.mjs'
+import { plainText } from '../utils/globalSearch.mjs'
+import { textMatchesHighlight, useSearchHighlightPending } from '../utils/searchHighlight.mjs'
 
+/**
+ * 书籍详情 —— 现为「书籍」板块右侧详情栏的内容，不再是独立页面。
+ * 仍保留默认导出，供 /books/:id 这种深链直接渲染（见 App.jsx 路由）。
+ */
 export default function BookDetailPage() {
   const { id } = useParams()
+  return <BookDetailPanel id={id} />
+}
+
+/**
+ * @param {object} props
+ * @param {string|number} props.id 书籍 id（详情栏当前选中项）
+ */
+export function BookDetailPanel({ id }) {
   return (
     <PageMemoryProvider pageKey={`book_${id}`}>
-      <BookDetailContent />
+      <BookDetailContent id={id} />
     </PageMemoryProvider>
   )
 }
 
-function BookDetailContent() {
-  const { id } = useParams()
+function BookDetailContent({ id }) {
   const { query } = useDb()
-  const { backToList, consumeBackToList } = useNav()
+  const { launchReader } = useTerminal()
+  const location = useLocation()
+  const share = useShareCard()
   const { saveNow } = usePageMemory()
   const [book, setBook] = useState(null)
   const [volumes, setVolumes] = useState([])
@@ -38,14 +54,16 @@ function BookDetailContent() {
   const [form, setForm] = useState({})
   const [saving, setSaving] = useState(false)
   const [lightbox, setLightbox] = useState(null)
-  const [readerOpen, setReaderOpen] = useState(false)
-  const [readerStart, setReaderStart] = useState(0)
+  const highlightPending = useSearchHighlightPending()
+  const highlightOpenedRef = useRef(null)
   const [editVol, setEditVol] = useState(null)
-  const [visible, setVisible] = useDetailState('sections', { volumes: true, intro: true, detail: true })
+  const [visible, setVisible] = useDetailState('sections', { volumes: true, detail: true })
 
   useDetailScroll('book', id)
 
-  useEffect(() => { consumeBackToList(); loadAll() }, [id])
+  // 「返回列表」标记留给列表页做滚动恢复（consumeScrollRestore 由 useScrollMemory 消费），
+  // 详情栏里只负责取数据。
+  useEffect(() => { loadAll() }, [id])
 
   // 开发者工具栏的书籍爬虫写库后通知本页刷新（两边不共享 React 状态）
   useEffect(() => {
@@ -75,9 +93,25 @@ function BookDetailContent() {
     }
   }
 
-  function handleBack() {
-    backToList('/books', book?.id)
-  }
+  // 全局搜索命中书籍正文：自动翻到包含搜索串的卷，再交给 Reader 里的
+  // SearchHighlightHost 做正文高亮。只处理「这一本」的 route，避免旧信号串书。
+  useEffect(() => {
+    if (!highlightPending || highlightPending.category !== 'books') return
+    if (highlightPending.route.split(/[?#]/)[0] !== `/books/${id}`) return
+    if (!volumes.length || highlightOpenedRef.current === highlightPending.token) return
+    const idx = volumes.findIndex(v => textMatchesHighlight(plainText(v.content), highlightPending.query))
+    if (idx < 0) return
+    highlightOpenedRef.current = highlightPending.token
+    launchReader({
+      title: book?.name_zh || '书籍',
+      subtitle: `${splitMulti(book?.genre)[0] || '书籍'} · 共 ${chapters.length} 卷`,
+      progressKey: `book_${id}`,
+      initialChapter: idx,
+      emptyText: '本卷暂无正文（两站均未收录，可在详情页手动补录）',
+      icon: <BookOpen className="w-4 h-4 text-primary-400 flex-shrink-0" />,
+      chapters,
+    }, location.pathname)
+  }, [highlightPending, volumes, id, book, launchReader, location.pathname])
 
   // 阅读器章节：卷名 + 该卷获取地点作为副标题
   const chapters = useMemo(() => volumes.map((v, i) => ({
@@ -89,9 +123,35 @@ function BookDetailContent() {
 
   const bodyCount = volumes.filter(v => v.content && String(v.content).trim()).length
 
+  function openShareBook() {
+    share.open({
+      title: '分享书籍',
+      subtitle: [book.name_zh, book.author].filter(Boolean).join(' · '),
+      options: [{
+        key: 'includeContent',
+        label: '包含正文内容',
+        hint: '勾选后把各卷正文一并排进卡片；正文越长，图片也越高',
+        default: false,
+      }],
+      buildSpec: (opts) => buildBookShareSpec({
+        book,
+        volumes,
+        includeContent: !!opts.includeContent,
+      }),
+    })
+  }
+
   function openReader(index = 0) {
-    setReaderStart(index)
-    setReaderOpen(true)
+    if (!book) return
+    launchReader({
+      title: book.name_zh,
+      subtitle: `${genres[0] || '书籍'} · 共 ${volumes.length} 卷`,
+      progressKey: `book_${book.id}`,
+      initialChapter: index,
+      emptyText: '本卷暂无正文（两站均未收录，可在详情页手动补录）',
+      icon: <BookOpen className="w-4 h-4 text-primary-400 flex-shrink-0" />,
+      chapters,
+    }, location.pathname)
   }
 
   // ── 保存书籍本体 ──
@@ -99,7 +159,8 @@ function BookDetailContent() {
     if (saving) return
     setSaving(true)
     try {
-      const keys = ['name_zh', 'name_en', 'genre', 'country', 'version', 'rarity', 'description_zh',
+      // 书籍级描述不在这里维护：它由各卷描述汇总而来，描述文字统一放到每卷里编辑
+      const keys = ['name_zh', 'name_en', 'genre', 'country', 'version', 'rarity',
         'author', 'source', 'source_type', 'image', 'illustrated', 'related_chars', 'volume_count']
       await query(`UPDATE books SET ${keys.map(k => `${k} = ?`).join(', ')} WHERE id = ?`,
         [...keys.map(k => form[k] ?? null), book.id])
@@ -118,6 +179,16 @@ function BookDetailContent() {
     setEditVol({ book_id: Number(id), volume_no: nextNo, title_zh: `${book?.name_zh || ''}·卷${nextNo}`, description_zh: '', content: '', source: '', author: '' })
   }
 
+  /**
+   * books.description_zh 的既定口径就是「各卷描述去重合并」（见 schema 注释与爬虫），
+   * 描述现在只在本卷里维护，所以卷一变就回写一次，避免搜索/分享读到旧文案。
+   */
+  async function syncBookDescription() {
+    const res = await query('SELECT description_zh FROM book_volumes WHERE book_id = ? ORDER BY volume_no', [Number(id)])
+    const merged = [...new Set((res.data || []).map(r => String(r.description_zh || '').trim()).filter(Boolean))].join('\n')
+    await query('UPDATE books SET description_zh = ? WHERE id = ?', [merged, Number(id)])
+  }
+
   async function handleSaveVolume() {
     if (!editVol) return
     const keys = ['volume_no', 'title_zh', 'description_zh', 'content', 'source', 'author']
@@ -132,12 +203,14 @@ function BookDetailContent() {
       )
     }
     setEditVol(null)
+    await syncBookDescription()
     await loadAll()
   }
 
   async function handleDeleteVolume(row) {
     if (!confirm(`删除「${row.title_zh || `卷${row.volume_no}`}」？`)) return
     await query('DELETE FROM book_volumes WHERE id = ?', [row.id])
+    await syncBookDescription()
     await loadAll()
   }
 
@@ -151,10 +224,7 @@ function BookDetailContent() {
 
   if (!book) {
     return (
-      <div className="p-8 text-center text-surface-500">
-        书籍未找到
-        <button onClick={handleBack} className="ml-2 text-primary-400 hover:underline">返回列表</button>
-      </div>
+      <div className="p-8 text-center text-surface-500">书籍未找到</div>
     )
   }
 
@@ -165,28 +235,22 @@ function BookDetailContent() {
   return (
     <div className="animate-fade-in">
       {/* ── Banner ── */}
-      <div className="relative px-8 py-8 border-b border-surface-800 overflow-hidden">
+      <div className="relative px-5 py-6 border-b border-surface-800 overflow-hidden">
         <div className="absolute inset-0 bg-surface-900" />
-        <div className="relative z-10 flex items-center gap-2 mb-5">
-          <button onClick={handleBack}
-            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs bg-[rgb(var(--color-1))] text-[rgb(var(--btn-text-1)_/_0.8)] hover:bg-[rgb(var(--scrollbar-thumb))] hover:text-[rgb(var(--btn-text-4th))] hover:scale-105 transition-all">
-            <ArrowLeft className="w-3.5 h-3.5" />返回书籍列表
-          </button>
-        </div>
 
-        <div className="relative z-10 flex items-start justify-between gap-6 flex-wrap">
-          <div className="flex items-start gap-6 min-w-0">
+        <div className="relative z-10 flex flex-wrap items-start justify-between gap-4">
+          <div className="flex items-start gap-4 min-w-0">
             <div
-              className="w-28 h-28 rounded-2xl border-2 border-surface-600/60 flex items-center justify-center flex-shrink-0 overflow-hidden shadow-lg cursor-pointer hover:scale-105 transition-transform"
+              className="w-20 h-20 rounded-2xl border-2 border-surface-600/60 flex items-center justify-center flex-shrink-0 overflow-hidden shadow-lg cursor-pointer hover:scale-105 transition-transform"
               style={{ ...(RARITY_BG_STYLES[book.rarity || 0]), boxShadow: '0 8px 28px -10px rgba(0,0,0,0.6)' }}
               onClick={() => book.image && setLightbox({ filename: book.image, label: book.name_zh })}
             >
-              <LocalImage filename={book.image} className="w-20 h-20 object-contain drop-shadow-md" />
+              <LocalImage filename={book.image} className="w-14 h-14 object-contain drop-shadow-md" />
             </div>
 
             <div className="min-w-0">
-              <div className="flex items-center gap-3 mb-1 flex-wrap">
-                <h1 className="text-2xl font-bold tracking-tight">{book.name_zh}</h1>
+              <div className="flex flex-wrap items-center gap-x-3 gap-y-1 mb-1">
+                <h1 className="text-xl font-bold tracking-tight"><ColoredText text={book.name_zh} /></h1>
                 <span className={`text-sm ${RARITY_COLOR[book.rarity] || 'text-surface-400'}`}>{rarityStars(book.rarity, 5)}</span>
                 <GenreBadge genre={book.genre} />
                 {book.illustrated ? (
@@ -196,7 +260,7 @@ function BookDetailContent() {
                 ) : null}
               </div>
               {book.name_en && <p className="text-sm text-surface-400 mb-1">{book.name_en}</p>}
-              <div className="flex items-center gap-3 text-[11px] text-surface-500 flex-wrap">
+              <div className="flex items-center gap-x-3 gap-y-1 text-[11px] text-surface-500 flex-wrap">
                 {countries.length > 0 && <CountryBadge country={book.country} />}
                 {versions.length > 0 && (
                   <span className="flex items-center gap-1"><Calendar className="w-3 h-3" />{versions.join(' / ')}</span>
@@ -209,19 +273,20 @@ function BookDetailContent() {
           </div>
 
           <div className="flex items-center gap-2 flex-shrink-0">
+            <ShareButton onClick={openShareBook} />
             <button onClick={() => openReader(0)} disabled={volumes.length === 0}
-              className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs bg-[rgb(var(--color-1))] text-[rgb(var(--btn-text-1)_/_0.8)] hover:bg-[rgb(var(--scrollbar-thumb))] hover:text-[rgb(var(--btn-text-4th))] hover:scale-105 disabled:opacity-40 disabled:hover:scale-100 transition-all">
+              className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs whitespace-nowrap bg-[rgb(var(--color-1))] text-[rgb(var(--btn-text-1)_/_0.8)] hover:bg-[rgb(var(--scrollbar-thumb))] hover:text-[rgb(var(--btn-text-4th))] hover:scale-105 disabled:opacity-40 disabled:hover:scale-100 transition-all">
               <BookOpen className="w-3.5 h-3.5" />阅读
             </button>
             <button onClick={() => { setForm({ ...book }); setEditOpen(true) }}
-              className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs bg-[rgb(var(--color-1))] text-[rgb(var(--btn-text-1)_/_0.8)] hover:bg-[rgb(var(--scrollbar-thumb))] hover:text-[rgb(var(--btn-text-4th))] hover:scale-105 transition-all">
+              className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs whitespace-nowrap bg-[rgb(var(--color-1))] text-[rgb(var(--btn-text-1)_/_0.8)] hover:bg-[rgb(var(--scrollbar-thumb))] hover:text-[rgb(var(--btn-text-4th))] hover:scale-105 transition-all">
               <Edit3 className="w-3.5 h-3.5" />编辑
             </button>
           </div>
         </div>
       </div>
 
-      <div className="px-8 py-6 space-y-6 max-w-5xl">
+      <div className="px-5 py-5 space-y-6" data-ui-glass-read="">
         {/* ── 卷 ── */}
         <SectionCard icon={<Layers className="w-4 h-4" />} title="卷"
           collapsed={!visible.volumes} onToggle={() => setVisible(v => ({ ...v, volumes: !v.volumes }))}
@@ -246,14 +311,16 @@ function BookDetailContent() {
                     {v.volume_no || i + 1}
                   </span>
                   <div className="min-w-0 flex-1">
-                    <div className="flex items-center gap-2">
-                      <span className="text-sm font-medium text-white truncate">{v.title_zh || `卷${v.volume_no || i + 1}`}</span>
+                    <div className="flex items-center gap-2 min-w-0">
+                      <ColoredText text={v.title_zh || `卷${v.volume_no || i + 1}`} className="text-sm font-medium line-clamp-1 min-w-0" />
                       {!v.content && <span className="text-[10px] px-1.5 py-0.5 rounded-full bg-amber-500/12 text-amber-300 border border-amber-500/25 flex-shrink-0">无正文</span>}
                       {v.content_source === 'mihoyo' && <span className="text-[10px] text-surface-600 flex-shrink-0">观测枢</span>}
                       {v.content_source === 'biligame' && <span className="text-[10px] text-surface-600 flex-shrink-0">wiki</span>}
                     </div>
+                    {/* 卷描述就放在本卷里，不再在页面底部单开「描述」区块：
+                        书籍级描述本身就是各卷描述拼起来的，两处显示的是同一段文字 */}
                     {v.description_zh && (
-                      <p className="text-xs text-surface-500 mt-0.5 line-clamp-2">{v.description_zh}</p>
+                      <p className="text-xs text-surface-400 mt-1 leading-relaxed whitespace-pre-wrap">{v.description_zh}</p>
                     )}
                     {v.source && (
                       <p className="text-[11px] text-surface-600 mt-0.5 flex items-start gap-1">
@@ -277,14 +344,6 @@ function BookDetailContent() {
               ))}
             </div>
           )}
-        </SectionCard>
-
-        {/* ── 描述 ── */}
-        <SectionCard icon={<Info className="w-4 h-4" />} title="描述"
-          collapsed={!visible.intro} onToggle={() => setVisible(v => ({ ...v, intro: !v.intro }))}>
-          {book.description_zh
-            ? <div className="text-sm text-surface-300 leading-relaxed whitespace-pre-wrap"><ColoredText text={book.description_zh} /></div>
-            : <p className="text-xs text-surface-500">暂无描述</p>}
         </SectionCard>
 
         {/* ── 获取方式 ── */}
@@ -323,20 +382,6 @@ function BookDetailContent() {
         </SectionCard>
       </div>
 
-      {/* ═══ 阅读器 ═══ */}
-      {readerOpen && volumes.length > 0 && (
-        <Reader
-          chapters={chapters}
-          title={book.name_zh}
-          subtitle={`${genres[0] || '书籍'} · 共 ${volumes.length} 卷`}
-          progressKey={`book_${book.id}`}
-          initialChapter={readerStart}
-          emptyText="本卷暂无正文（两站均未收录，可在详情页手动补录）"
-          icon={<BookOpen className="w-4 h-4 text-primary-400 flex-shrink-0" />}
-          onClose={() => setReaderOpen(false)}
-        />
-      )}
-
       {/* ═══ 编辑书籍 ═══ */}
       <EditModal isOpen={editOpen} onClose={() => setEditOpen(false)} onSave={handleSave} saving={saving} title={`编辑书籍 - ${book.name_zh}`}>
         <div className="grid grid-cols-2 gap-x-6">
@@ -356,7 +401,6 @@ function BookDetailContent() {
             onChange={v => setForm({ ...form, illustrated: Number(v) })}
             options={[{ value: '0', label: '否' }, { value: '1', label: '是' }]} />
         </div>
-        <FormInput label="描述" value={form.description_zh} onChange={v => setForm({ ...form, description_zh: v })} multiline />
         <FormInput label="获取方式" value={form.source} onChange={v => setForm({ ...form, source: v })} multiline />
         <ImagePicker label="封面图片" currentImage={form.image} onSelect={v => setForm({ ...form, image: v })} onRemove={() => setForm({ ...form, image: null })} />
       </EditModal>
@@ -388,6 +432,9 @@ function SectionCard({ icon, title, children, extra, collapsed, onToggle }) {
   return (
     <div className="rounded-2xl border border-surface-800 bg-surface-900/40 overflow-hidden">
       <div className="flex items-center justify-between px-4 py-3 cursor-pointer select-none hover:bg-surface-800/40 transition-colors"
+        data-search-expandable
+        data-collapsed={collapsed ? '1' : '0'}
+        aria-expanded={!collapsed}
         onClick={onToggle}>
         <div className="flex items-center gap-2 text-sm font-medium text-white">
           <span className="text-primary-400">{icon}</span>{title}
@@ -422,7 +469,8 @@ function LocalImage({ filename, className = '', style }) {
   const handleDrag = useImageDrag(filename)
   useEffect(() => {
     let cancelled = false
-    if (!filename) { setSrc(null); return undefined }
+    setSrc(null)
+    if (!filename) return undefined
     ;(async () => {
       const data = await readImage(filename)
       if (!cancelled && data) setSrc(data)

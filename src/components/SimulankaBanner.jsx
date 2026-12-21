@@ -132,8 +132,10 @@ export default function SimulankaBanner({ pool }) {
   const panelFrom = pool.kind === 'weapon' ? shade(theme.main, 0.30) : theme.from
   const panelTo = pool.kind === 'weapon' ? shade(theme.main, -0.10) : theme.to
 
+  // data-sim-banner / data-sim-row 是布局自检钩子：scripts/shot-simulanka-fx.cjs
+  // 靠它实测两行有没有越过横幅右边界（越界就是被 overflow:hidden 切掉）
   return (
-    <div ref={ref} className="absolute inset-0 overflow-hidden"
+    <div ref={ref} data-sim-banner="true" className="absolute inset-0 overflow-hidden"
       style={{ background: light ? LIGHT_BG : `linear-gradient(160deg, ${theme.from} 0%, ${theme.to} 100%)` }}>
 
       {/* ── 主题色区域与分界线 ── */}
@@ -330,9 +332,15 @@ function WeaponLineup({ lu, src, h, geo, rightInset, nameSize, theme }) {
         })}
       </div>
 
-      {/* 五星铭牌：贴横幅底部、对齐五星组（相对横幅定位，避免被裁切） */}
+      {/* 五星铭牌：紧贴「两把五星武器」这一组图片的右下侧。
+          武器图 512×1024，四周各留约 16% 的透明外框，所以再往里收一个 transparent margin，
+          否则铭牌会飘在武器的透明边上、看着像脱开了。 */}
       {lu.main.length > 0 && (
-        <div className="absolute pointer-events-none" style={{ left: Math.round(group5Left) + 24, bottom: 10 }}>
+        <div className="absolute pointer-events-none flex items-end justify-end"
+          style={{
+            left: group5Left, top: '50%', transform: 'translateY(-50%)', width: group5W, height: h5,
+            paddingRight: Math.round(w5 * 0.16), paddingBottom: Math.round(h5 * 0.05),
+          }}>
           <div className="px-2.5 py-1 rounded-sm"
             style={{ background: 'linear-gradient(90deg, rgba(10,9,14,0.86), rgba(10,9,14,0.30))' }}>
             {lu.main.map((it, i) => (
@@ -362,9 +370,13 @@ function WeaponLineup({ lu, src, h, geo, rightInset, nameSize, theme }) {
         </div>
       )}
 
-      {/* 四星铭牌 */}
+      {/* 四星铭牌：贴在「四星五把」整组的中下方 */}
       {n4 > 0 && (
-        <div className="absolute pointer-events-none" style={{ left: Math.round(group4Left) + Math.round(group4W * 0.30), bottom: 10 }}>
+        <div className="absolute pointer-events-none flex items-end justify-center"
+          style={{
+            left: group4Left, top: '50%', transform: 'translateY(-50%)', width: group4W, height: h4,
+            paddingBottom: Math.round(h4 * 0.05),
+          }}>
           <div className="px-2 py-1 rounded-sm whitespace-nowrap"
             style={{ background: 'linear-gradient(90deg, rgba(10,9,14,0.86), rgba(10,9,14,0.35))' }}>
             <div className="text-white/90 font-medium leading-tight" style={{ fontSize: nameSize }}>{lu.side[0].name}等</div>
@@ -379,44 +391,71 @@ function WeaponLineup({ lu, src, h, geo, rightInset, nameSize, theme }) {
 // ═════════════════════════════════════════════════════════════════
 // 集录祈愿 / 常驻祈愿：角色胶囊（中心 1/7 裁切）+ 武器方砖，两行铺满
 // 不写名称与稀有度；确实塞不下时才截断并显示「+N」
+//
+// ⚠️ 解算与渲染必须共用同一个间距函数 rowGap()：
+//    旧写法解算按 GAP_MIN=4px、渲染按「尺寸 × 比例」（14px 上下），
+//    于是「算出来刚好塞满」的一行实际比可用区宽出几十像素，
+//    最右侧那根角色长条被横幅的 overflow:hidden 切掉。
 // ═════════════════════════════════════════════════════════════════
+
+/**
+ * 一行 n 个「宽 = 高 × ratio」的格子、间距取 rowGap(高)，求整行总宽不超过 availW 的最大高度。
+ * f(h) = n·ratio·h + (n−1)·max(gapMin, h·gapRatio) 单调递增：
+ * 先假设「间距由比例决定」解一支、再假设「间距贴最小值」解一支，取交界内的那一支。
+ */
+function solveRowHeight(availW, n, ratio, gapRatio, gapMin, maxH = Infinity) {
+  if (!n || availW <= 0) return 0
+  // 留 1.5px 余量：渲染侧对宽高都做了 Math.floor，解算侧是浮点，
+  // 不留余量的话「刚好塞满」会差出零点几个像素，fit 判定就会把最后一根挤成「+N」
+  const W = Math.max(0, availW - 1.5)
+  if (n === 1) return Math.min(W / ratio, maxH)
+  const T = gapMin / gapRatio                              // 两种情形切换的临界高度
+  const hProp = W / (n * ratio + (n - 1) * gapRatio)        // 情形 A：间距 = h·gapRatio
+  const hMin = (W - (n - 1) * gapMin) / (n * ratio)         // 情形 B：间距 = gapMin
+  return Math.min(hMin, Math.max(hProp, T), maxH)
+}
+
+/** 相邻两格的水平间距：解算与渲染都必须走这里（不取整，避免「差 1px 又越界」） */
+const rowGap = (size, gapRatio, gapMin) => Math.max(gapMin, size * gapRatio)
+
 function MultiLineup({ lu, src, w, h, availH, leftW, padX, theme }) {
   const n1 = lu.chars.length
   const n2 = lu.weapons.length
-  const areaW = Math.max(120, w - leftW - padX * 1.4)
+  // 与下面渲染容器的实际宽度一致：left = leftW + padX·0.5，right = padX
+  const areaW = Math.max(120, w - leftW - padX * 1.5)
   const ROW_GAP = Math.max(6, Math.round(h * 0.022))
   // 胶囊宽 = 高度 × 2 × (1/7)；方砖为正方形
   const CAP_RATIO = CHAR_ASPECT * CAPSULE_CROP   // ≈ 0.2857
   const GAP_MIN = 4
+  const GAP_RATIO1 = 0.045
+  const GAP_RATIO2 = 0.10
 
   // ── 尺寸解算：两行各自受宽度约束，再共同受高度约束（胶囊优先）──
-  const wLimit1 = n1 > 1 ? (areaW - GAP_MIN * (n1 - 1)) / (n1 * CAP_RATIO) : (n1 ? areaW / CAP_RATIO : 0)
-  const wLimit2 = n2 > 1 ? (areaW - GAP_MIN * (n2 - 1)) / n2 : (n2 ? areaW : 0)
   const maxTotal = Math.max(80, availH - ROW_GAP)
-
-  let capH = n1 ? wLimit1 : 0
-  let tile = n2 ? wLimit2 : 0
+  // 两行都在时胶囊最多吃掉 70% 高度，剩下留给方砖；只有一行时该行可以吃满
+  let capH = n1 ? solveRowHeight(areaW, n1, CAP_RATIO, GAP_RATIO1, GAP_MIN, n2 ? maxTotal * 0.7 : maxTotal) : 0
+  let tile = n2 ? solveRowHeight(areaW, n2, 1, GAP_RATIO2, GAP_MIN, maxTotal - capH) : 0
   if (n1 && n2) {
-    const minTile = 34
-    capH = Math.min(capH, maxTotal * 0.68)
-    tile = Math.min(tile, maxTotal - capH)
-    if (tile < Math.min(minTile, wLimit2)) {
-      tile = Math.min(wLimit2, minTile)
-      capH = Math.min(wLimit1, maxTotal - tile)
+    // 方砖被压到最小仍放不下时，反过来压胶囊（此前是反过来把方砖顶出画面）
+    const minTile = Math.min(34, solveRowHeight(areaW, n2, 1, GAP_RATIO2, GAP_MIN))
+    if (tile < minTile) {
+      tile = minTile
+      capH = Math.min(capH, Math.max(0, maxTotal - tile))
     }
-  } else if (n1) {
-    capH = Math.min(capH, maxTotal)
-  } else if (n2) {
-    tile = Math.min(tile, maxTotal)
   }
-  capH = Math.max(44, capH)
-  tile = Math.max(34, tile)
+  // 下限只保「看得见」，真放不下时由下面的 fit 截断成 +N，绝不硬撑出边界
+  capH = Math.max(capH, n1 ? Math.min(44, maxTotal) : 0)
+  tile = Math.max(tile, n2 ? Math.min(34, maxTotal) : 0)
 
-  const cw = Math.max(22, capH * CAP_RATIO)
-  const fit1 = Math.max(1, Math.floor((areaW + GAP_MIN) / (cw + GAP_MIN)))
-  const fit2 = Math.max(1, Math.floor((areaW + GAP_MIN) / (tile + GAP_MIN)))
-  const show1 = lu.chars.slice(0, fit1)
-  const show2 = lu.weapons.slice(0, fit2)
+  const cw = Math.max(18, capH * CAP_RATIO)
+  const gap1 = rowGap(capH, GAP_RATIO1, GAP_MIN)
+  const gap2 = rowGap(tile, GAP_RATIO2, GAP_MIN)
+  // 装得下的格数：间距与渲染同源，所以这个上界是真的上界
+  const fit1 = Math.max(1, Math.floor((areaW + gap1) / (cw + gap1)))
+  const fit2 = Math.max(1, Math.floor((areaW + gap2) / (tile + gap2)))
+  // 需要「+N」时再多留一格给它
+  const show1 = lu.chars.slice(0, fit1 < n1 ? Math.max(1, fit1 - 1) : n1)
+  const show2 = lu.weapons.slice(0, fit2 < n2 ? Math.max(1, fit2 - 1) : n2)
   const more1 = n1 - show1.length
   const more2 = n2 - show2.length
 
@@ -431,49 +470,51 @@ function MultiLineup({ lu, src, w, h, availH, leftW, padX, theme }) {
     <div className="absolute flex flex-col justify-center"
       style={{ left: leftW + padX * 0.5, right: padX, top: 0, bottom: 0, gap: ROW_GAP }}>
       {n1 > 0 && (
-        <div className="flex items-end justify-center w-full" style={{ gap: Math.max(GAP_MIN, Math.round(capH * 0.045)) }}>
+        <div data-sim-row="chars" className="flex items-end justify-center w-full" style={{ gap: gap1 }}>
           {show1.map((it, i) => {
             const s = src(it)
+            const cwI = Math.floor(cw)
             return (
               <div key={it.key || i} className="relative overflow-hidden shrink-0"
                 style={{
-                  width: Math.round(cw), height: Math.round(capH),
-                  borderRadius: Math.round(cw * 0.5),
+                  width: cwI, height: Math.floor(capH),
+                  borderRadius: Math.round(cwI * 0.5),
                   ...panelStyle,
                 }}>
                 {s && (
                   <img src={s} alt={it.name} draggable={false}
                     style={{
                       position: 'absolute', top: 0, left: '50%',
-                      height: Math.round(capH), width: 'auto', maxWidth: 'none',
+                      height: Math.floor(capH), width: 'auto', maxWidth: 'none',
                       transform: 'translateX(-50%)',
                     }} />
                 )}
               </div>
             )
           })}
-          {more1 > 0 && <MoreChip w={Math.round(cw)} h={Math.round(capH)} label={`+${more1}`} radius={Math.round(cw * 0.5)} />}
+          {more1 > 0 && <MoreChip w={Math.floor(cw)} h={Math.floor(capH)} label={`+${more1}`} radius={Math.round(Math.floor(cw) * 0.5)} />}
         </div>
       )}
 
       {n2 > 0 && (
-        <div className="flex items-center justify-center w-full" style={{ gap: Math.max(GAP_MIN, Math.round(tile * 0.10)) }}>
+        <div data-sim-row="weapons" className="flex items-center justify-center w-full" style={{ gap: gap2 }}>
           {show2.map((it, i) => {
             const s = src(it)
+            const tileI = Math.floor(tile)
             return (
               <div key={it.key || i} className="relative overflow-hidden shrink-0 flex items-center justify-center"
                 style={{
-                  width: Math.round(tile), height: Math.round(tile),
-                  borderRadius: Math.round(tile * 0.22),
+                  width: tileI, height: tileI,
+                  borderRadius: Math.round(tileI * 0.22),
                   ...panelStyle,
                 }}>
                 {s && <img src={s} alt={it.name} draggable={false}
-                  style={{ height: Math.round(tile * 1.12), width: 'auto', maxWidth: 'none' }}
+                  style={{ height: Math.round(tileI * 1.12), width: 'auto', maxWidth: 'none' }}
                   className="object-contain" />}
               </div>
             )
           })}
-          {more2 > 0 && <MoreChip w={Math.round(tile)} h={Math.round(tile)} label={`+${more2}`} radius={Math.round(tile * 0.22)} />}
+          {more2 > 0 && <MoreChip w={Math.floor(tile)} h={Math.floor(tile)} label={`+${more2}`} radius={Math.round(Math.floor(tile) * 0.22)} />}
         </div>
       )}
     </div>

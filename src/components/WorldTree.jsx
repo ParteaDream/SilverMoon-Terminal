@@ -1,18 +1,35 @@
 import { useNavigate } from 'react-router-dom'
 import { createPortal } from 'react-dom'
-import { useState, useEffect, useCallback, useRef, useLayoutEffect } from 'react'
+import { useState, useEffect, useCallback, useMemo, useRef, useLayoutEffect } from 'react'
+import useElementWidth, { columnsForWidth } from '../hooks/useElementWidth'
+import useLiveDaily from '../hooks/useLiveDaily'
 import { useDb } from '../context/DbContext'
 import { useTerminal } from '../context/TerminalContext'
 import {
-  Globe, Loader2, Plus, Trash2, ArrowLeft, ChevronDown, ChevronUp,
-  Users, Swords, Clock, Zap, MapPin, TrendingUp, Award, Activity, Eye,
-  Shield, ChevronRight, ArrowUpDown, X,
+  Globe, Loader2, Plus, Trash2, ArrowLeft,
+  Users, Swords, Clock, MapPin, TrendingUp, Award,
+  ChevronRight, ArrowUpDown, X, FileJson, Gem, Boxes,
 } from 'lucide-react'
+import GoodImportModal from './GoodImportModal'
+import CrawlSourceBadge from './CrawlSourceBadge'
+import { WorldTreeOverlayProvider } from './worldtree/WorldTreeOverlayHost'
+import { clearZeroOnNumberFocus, restoreZeroOnNumberBlur } from '../utils/numberInput.js'
+import ArtifactInventoryPanel from './worldtree/ArtifactInventoryPanel'
+import AchievementPanel from './worldtree/AchievementPanel'
+import ArtifactOptimizerModal from './worldtree/ArtifactOptimizerModal'
+import MaterialInventoryPanel from './worldtree/MaterialInventoryPanel'
+import WeaponInventoryPanel from './worldtree/WeaponInventoryPanel'
+import GoodCharacterPanel from './worldtree/GoodCharacterPanel'
+import OverviewPanel from './worldtree/OverviewPanel'
+import ExplorePanel from './worldtree/ExplorePanel'
+import ChallengePanel from './worldtree/ChallengePanel'
+import DailyPanel from './worldtree/DailyPanel'
+import { EB, EC, ECONS, EN } from './worldtree/worldtreeShared'
+import { attachApiArtifactOwners, buildGoodLookups, mapGoodDocument, parseGoodDocument } from '../utils/goodImport.mjs'
+import { mergeWorldtreeAccounts } from '../utils/worldtreeAccounts.mjs'
+import { summarizeAchievements } from '../utils/achievements.mjs'
+import useAchievementCatalog from '../hooks/useAchievementCatalog'
 
-const EN = { Pyro:'火', Hydro:'水', Anemo:'风', Electro:'雷', Dendro:'草', Cryo:'冰', Geo:'岩' }
-const EB = { Pyro:'bg-red-500/10', Hydro:'bg-blue-500/10', Anemo:'bg-cyan-500/10', Electro:'bg-purple-500/10', Dendro:'bg-green-500/10', Cryo:'bg-sky-500/10', Geo:'bg-yellow-500/10' }
-const EC = { Pyro:'text-red-400', Hydro:'text-blue-400', Anemo:'text-cyan-400', Electro:'text-purple-400', Dendro:'text-green-400', Cryo:'text-sky-300', Geo:'text-yellow-400' }
-const WT = { 1:'单手剑',2:'弓',3:'长柄',4:'法器',5:'大剑',10:'单手剑',11:'弓',12:'长柄',13:'法器',14:'大剑' }
 const PN = { 1:'生之花',2:'死之羽',3:'时之沙',4:'空之杯',5:'理之冠' }
 const PT = {
   2000:'生命值',2001:'攻击力',2002:'防御力',
@@ -33,12 +50,6 @@ const PT = {
 const SKIP_PROP_TYPES = new Set([])
 // 元素→伤害加成 type 映射
 const ELEM_DMG_MAP = { Pyro:40, Hydro:42, Anemo:44, Electro:41, Dendro:43, Cryo:46, Geo:45 }
-// 知名地区名称映射（API 返回的 name 有些是英文或拼音，显示为中文常用名）
-const KNOWN_REGIONS = {
-  Mondstadt: '蒙德', Liyue: '璃月', Inazuma: '稻妻', Sumeru: '须弥', Fontaine: '枫丹',
-  Natlan: '纳塔', Snezhnaya: '至冬', ChenyuVale: '沉玉谷', TheChasm: '层岩巨渊',
-  Enkanomiya: '渊下宫', 'Ancient Sacred Mountain': '远古圣山',
-}
 
 // ═══════════════════════════════════════
 // 圣遗物练度分析
@@ -105,47 +116,230 @@ function substatCount(sub, rarity) {
   return matched.reduce((a, t) => a + TIER_FACTOR[t], 0)
 }
 
-export default function WorldTree() {
+// 数据库里的 updated_at 是本地时间字符串（YYYY-MM-DD HH:mm:ss），按本地时区解析
+function parseLocalTimestamp(value) {
+  if (!value) return null
+  const text = String(value).trim()
+  if (!text) return null
+  const time = new Date(text.replace(' ', 'T')).getTime()
+  return Number.isFinite(time) ? time : null
+}
+
+export default function WorldTree({ initialData = null }) {
+  const { catalog: achievementData } = useAchievementCatalog()
   const { query, devMode } = useDb()
   const { closeApp } = useTerminal()
   const [view, setView] = useState('home')
+  // 从「提瓦特实战分析局」跳转：带入角色 + 实战配置，到角色页后自动打开圣遗物分配建议
+  const [launchRequest, setLaunchRequest] = useState(null)
+  const launchSignatureRef = useRef('')
   const [accounts, setAccounts] = useState([])
+  const [unboundGood, setUnboundGood] = useState([])
   const [activeUid, setActiveUid] = useState(null)
   const [activeData, setActiveData] = useState(null)
+  const [goodSnapshot, setGoodSnapshot] = useState(null)
+  const [activeGood, setActiveGood] = useState(null)
+  const [goodLookups, setGoodLookups] = useState(() => buildGoodLookups({}))
   const [loading, setLoading] = useState(false)
   const [loadingHint, setLoadingHint] = useState('')
   const [error, setError] = useState('')
   const [charDBMap, setCharDBMap] = useState({})
   const [dailyData, setDailyData] = useState(null)
+  const [dailyRecordedAt, setDailyRecordedAt] = useState(null)
+  const [dailySyncError, setDailySyncError] = useState('')
+  // 小程序窗口内的全窗视图宿主：圣遗物分配建议 / 实战分析及其编辑器都挂在这里，
+  // 而不是 portal 到 body 覆盖整个软件。
+  const [overlayHost, setOverlayHost] = useState(null)
+  const overlayHostRef = useCallback((node) => { if (node) setOverlayHost(node) }, [])
+  // 用于在异步同步返回时判断账号是否已经切换，避免把旧账号的便笺写进新账号
+  const activeUidRef = useRef(activeUid)
+  activeUidRef.current = activeUid
 
-  useEffect(() => { query('SELECT id, name_zh, rarity, element_id, weapon_type_id, card_art FROM characters').then(r=>{const m={};for(const c of(r.data||[]))m[c.id]=c;setCharDBMap(m)}).catch(()=>{}) }, [query])
-  const loadAccounts = useCallback(async () => { try{const r=await window.electronAPI?.genshinListAccounts();if(r?.success)setAccounts(r.accounts||[])}catch(_){} }, [])
+  useEffect(() => { query('SELECT id, name_zh, name_en, rarity, element_id, weapon_type_id, card_art FROM characters').then(r=>{const m={};for(const c of(r.data||[]))m[c.id]=c;setCharDBMap(m)}).catch(()=>{}) }, [query])
+
+  // GOOD 映射所需的本地参考库（角色/武器/圣遗物套装）
+  useEffect(() => {
+    let cancelled = false
+    ;(async () => {
+      try {
+        const [chars, weapons, artifacts] = await Promise.all([
+          query('SELECT id, name_zh, name_en, rarity, element_id, weapon_type_id, card_art, splash_art, character_type FROM characters'),
+          query('SELECT id, name_zh, name_en, rarity, weapon_type_id, image, simple_art, max_base_atk, secondary_stat, max_secondary_stat_value, passive_name_zh, passive_description_zh, refinement FROM weapons'),
+          query('SELECT id, name_zh, name_en, max_rarity, image, flower_image, plume_image, sands_image, goblet_image, circlet_image, flower_name_zh, plume_name_zh, sands_name_zh, goblet_name_zh, circlet_name_zh, two_piece_bonus, four_piece_bonus FROM artifacts'),
+        ])
+        if (cancelled) return
+        setGoodLookups(buildGoodLookups({
+          characters: chars?.data || [],
+          weapons: weapons?.data || [],
+          artifacts: artifacts?.data || [],
+        }))
+      } catch (_) {}
+    })()
+    return () => { cancelled = true }
+  }, [query])
+
+  // GOOD 快照或参考库变化时重新映射（参考库是异步加载的）
+  useEffect(() => {
+    if (!goodSnapshot) { setActiveGood(null); return }
+    const parsed = parseGoodDocument(goodSnapshot.text)
+    if (!parsed.ok) {
+      setActiveGood(null)
+      setError(`GOOD 解析失败：${parsed.error}`)
+      return
+    }
+    const mapped = mapGoodDocument(parsed.data, goodLookups)
+    mapped.achievementSummary = summarizeAchievements(achievementData, mapped.achievements.ids)
+    setActiveGood(mapped)
+  }, [goodSnapshot, goodLookups, achievementData])
+
+  // GOOD 快照可能没带齐装备者（旧快照 / 新角色 / 只导出了背包），
+  // 用米游社角色详情里「每个角色当前穿的 5 件」把归属补回去，
+  // 否则圣遗物分配建议会把本人正在穿的件显示成「未装备」。
+  const goodView = useMemo(
+    () => attachApiArtifactOwners(activeGood, activeData?.data?.characterDetail?.data?.list, goodLookups, charDBMap),
+    [activeGood, activeData, goodLookups, charDBMap],
+  )
+
+  // 合并「扫码账号」与「GOOD 快照」：同一个 UID 双源，GOOD-only 也能进账号列表。
+  const loadAccounts = useCallback(async () => {
+    try {
+      const [apiRes, goodRes] = await Promise.all([
+        window.electronAPI?.genshinListAccounts ? window.electronAPI.genshinListAccounts() : Promise.resolve(null),
+        window.electronAPI?.goodImportList ? window.electronAPI.goodImportList() : Promise.resolve(null),
+      ])
+      const apiAccounts = apiRes?.success ? (apiRes.accounts || []) : []
+      const snapshots = goodRes?.success ? (goodRes.snapshots || []) : []
+      const merged = mergeWorldtreeAccounts(apiAccounts, snapshots)
+      setAccounts(merged.accounts)
+      setUnboundGood(merged.unbound)
+
+    } catch (_) {}
+  }, [])
   useEffect(() => { loadAccounts() }, [loadAccounts])
 
   const loadAccountDetail = useCallback(async (uid) => {
-    setLoading(true);setLoadingHint('加载中...');setError('')
-    try{const r=await window.electronAPI?.genshinGetAccount(String(uid));if(r?.success){setActiveData(r.account);setActiveUid(String(uid));setView('account');setDailyData(r.account.data?.dailyNote?.data||null)}else setError('加载失败')}catch(e){setError(e.message)}
-    finally{setLoading(false)}
+    const key = String(uid)
+    setLoading(true); setLoadingHint('加载中...'); setError(''); setActiveGood(null)
+    try {
+      const [apiRes, goodRes] = await Promise.all([
+        window.electronAPI?.genshinGetAccount ? window.electronAPI.genshinGetAccount(key) : Promise.resolve(null),
+        window.electronAPI?.goodImportLatest ? window.electronAPI.goodImportLatest(key) : Promise.resolve(null),
+      ])
+      const apiAccount = apiRes?.success ? apiRes.account : null
+      const snapshot = goodRes?.success ? goodRes.snapshot : null
+      if (!apiAccount && !snapshot) {
+        setError('加载失败：该账号没有扫码数据，也没有 GOOD 快照')
+        return
+      }
+      setActiveData(apiAccount)
+      setGoodSnapshot(snapshot)
+      setActiveUid(key)
+      const dailyNote = apiAccount?.data?.dailyNote?.data || null
+      setDailyData(dailyNote)
+      setDailyRecordedAt(dailyNote ? (parseLocalTimestamp(apiAccount?.updated_at) || Date.now()) : null)
+      setDailySyncError('')
+      setView('account')
+    } catch (e) { setError(e.message) } finally { setLoading(false) }
   }, [])
 
+  // 从实战分析局带来的深链：先切到对应账号，账号数据就绪后由 MainContent 选角色并打开圣遗物建议
+  useEffect(() => {
+    if (!initialData || initialData.action !== 'combatlab-artifact-analysis') return
+    const signature = [
+      initialData.uid || '',
+      initialData.characterId || '',
+      initialData.loadout?.id || '',
+      initialData.combatConfig?.updatedAt || '',
+      initialData.source || '',
+      initialData.requestedAt || '',
+    ].join(':')
+    if (signature === launchSignatureRef.current) return
+    launchSignatureRef.current = signature
+    setLaunchRequest({ ...initialData, requestKey: Date.now() })
+  }, [initialData])
+
+  useEffect(() => {
+    if (!launchRequest || activeData) return
+    const uid = String(launchRequest.uid || '')
+    if (uid) {
+      if (String(activeUid || '') !== uid) loadAccountDetail(uid)
+      return
+    }
+    if (accounts[0]?.uid) loadAccountDetail(String(accounts[0].uid))
+    else if (!loading && accounts.length === 0) {
+      setError('世界树还没有账号数据，无法打开圣遗物分配建议。请先扫码登录或导入 GOOD。')
+    }
+  }, [launchRequest, activeData, activeUid, accounts, loading, loadAccountDetail])
+
   const handleLogin = useCallback(async () => {
-    setLoading(true);setLoadingHint('扫码登录中...');setError('')
-    try{const r=await window.electronAPI?.genshinLoginAndCrawl();if(!r?.success){setError(r?.error||'失败');return}await loadAccounts();loadAccountDetail(String(r.uid))}catch(e){setError(e.message)}
-    finally{setLoading(false)}
+    setLoading(true); setLoadingHint('扫码登录中...'); setError('')
+    try {
+      const r = await window.electronAPI?.genshinLoginAndCrawl()
+      if (!r?.success) { setError(r?.error || '失败'); return }
+      await loadAccounts()
+      await loadAccountDetail(String(r.uid))
+      // 两个板块共用同一份扫码登录态：这里问一次是否顺手更新祈愿捕捉站
+      if (window.confirm('已登录米游社。是否同时更新「祈愿捕捉站」的祈愿数据？\n（约需半分钟；也可以稍后到祈愿捕捉站再更新）')) {
+        setLoading(true)
+        setLoadingHint('正在更新祈愿捕捉站...')
+        try {
+          const g = await window.electronAPI?.gachaFetchAndSave?.(String(r.uid), r.server)
+          if (!g?.success) setError(`祈愿捕捉站同步失败：${g?.error || '未知错误'}`)
+          else window.dispatchEvent(new CustomEvent('gacha-data-updated', { detail: { uid: String(r.uid) } }))
+        } catch (e) {
+          setError(`祈愿捕捉站同步失败：${e.message}`)
+        }
+      }
+    } catch (e) { setError(e.message) } finally { setLoading(false) }
   }, [loadAccounts, loadAccountDetail])
 
   const handlePasswordLogin = useCallback(async () => {
-    setLoading(true);setLoadingHint('账号登录中...');setError('')
-    try{const r=await window.electronAPI?.genshinPasswordLoginAndCrawl();if(!r?.success){setError(r?.error||'失败');return}await loadAccounts();loadAccountDetail(String(r.uid))}catch(e){setError(e.message)}
-    finally{setLoading(false)}
+    setLoading(true); setLoadingHint('账号登录中...'); setError('')
+    try {
+      const r = await window.electronAPI?.genshinPasswordLoginAndCrawl()
+      if (!r?.success) { setError(r?.error || '失败'); return }
+      await loadAccounts()
+      await loadAccountDetail(String(r.uid))
+    } catch (e) { setError(e.message) } finally { setLoading(false) }
   }, [loadAccounts, loadAccountDetail])
 
-  const handleDelete = useCallback(async (uid) => { if(!confirm(`删除账号 ${uid}`))return;await window.electronAPI?.genshinDeleteAccount(String(uid));if(activeUid===String(uid)){setView('home');setActiveUid(null);setActiveData(null)}await loadAccounts() }, [activeUid, loadAccounts])
-  useEffect(() => { if(!activeUid)return;const t=setInterval(async()=>{try{const r=await window.electronAPI?.genshinRefetchDaily(String(activeUid));if(r?.success&&r.daily)setDailyData(r.daily)}catch(_){}},60000);return()=>clearInterval(t) }, [activeUid])
-  useEffect(() => { if(error){const t=setTimeout(()=>setError(''),6000);return()=>clearTimeout(t)} }, [error])
+  const handleDelete = useCallback(async (uid) => {
+    const key = String(uid)
+    if (!confirm(`删除账号 ${key} 的扫码数据和 GOOD 快照？`)) return
+    try {
+      const list = await window.electronAPI?.goodImportList?.()
+      const snapshots = (list?.snapshots || []).filter((snapshot) => String(snapshot.uid || '') === key)
+      await Promise.all(snapshots.map((snapshot) => window.electronAPI?.goodImportDelete?.(snapshot.id)))
+      await window.electronAPI?.genshinDeleteAccount?.(key)
+      if (String(activeUid) === key) {
+        setView('home'); setActiveUid(null); setActiveData(null); setGoodSnapshot(null); setActiveGood(null)
+        setDailyData(null); setDailyRecordedAt(null); setDailySyncError('')
+      }
+      await loadAccounts()
+    } catch (e) { setError(e.message) }
+  }, [activeUid, loadAccounts])
 
-  // 开发者模式：练度评析设置弹窗（渲染在 WorldTree 根容器内，限定于小程序内容区）
+  const handleBindGood = useCallback(async (snapshot) => {
+    const uid = prompt('输入要绑定的 UID（需与游戏账号一致）', '')
+    if (!uid) return
+    const value = uid.trim()
+    if (!/^\d{6,12}$/.test(value)) { setError('UID 应为 6-12 位数字'); return }
+    const result = await window.electronAPI?.goodImportBind?.(snapshot.id, value)
+    if (!result?.success) { setError(result?.error || '绑定失败'); return }
+    await loadAccounts()
+    await loadAccountDetail(value)
+  }, [loadAccounts, loadAccountDetail])
+
+  const handleGoodSaved = useCallback(async (saved) => {
+    await loadAccounts()
+    if (saved?.uid && String(saved.uid) === String(activeUid)) {
+      await loadAccountDetail(activeUid)
+    }
+  }, [loadAccounts, loadAccountDetail, activeUid])
+
   const [showBuildModal, setShowBuildModal] = useState(false)
+  const [showGoodImport, setShowGoodImport] = useState(false)
+  const [goodImportUid, setGoodImportUid] = useState('')
   const [buildModalCharId, setBuildModalCharId] = useState(null) // 从练度栏跳转时预选的角色
 
   const openBuildModal = useCallback((charId) => {
@@ -153,28 +347,175 @@ export default function WorldTree() {
     setShowBuildModal(true)
   }, [])
 
+  const openGoodImport = useCallback((uid = '') => {
+    setGoodImportUid(uid ? String(uid) : '')
+    setShowGoodImport(true)
+  }, [])
+
+  useEffect(() => {
+    const handler = (event) => {
+      loadAccounts()
+      const uid = event?.detail?.uid
+      if (activeUid && (!uid || String(uid) === String(activeUid))) loadAccountDetail(activeUid)
+    }
+    window.addEventListener('good-data-updated', handler)
+    return () => window.removeEventListener('good-data-updated', handler)
+  }, [activeUid, loadAccounts, loadAccountDetail])
+
+  // 祈愿捕捉站扫码后勾选「同时更新世界树」时，若世界树窗口正开着，立即回源刷新
+  useEffect(() => {
+    const handler = (event) => {
+      loadAccounts()
+      const uid = event?.detail?.uid
+      if (activeUid && (!uid || String(uid) === String(activeUid))) loadAccountDetail(activeUid)
+    }
+    window.addEventListener('worldtree-data-updated', handler)
+    return () => window.removeEventListener('worldtree-data-updated', handler)
+  }, [activeUid, loadAccounts, loadAccountDetail])
+
+  // 便笺同步：优先走米游社 dailyNote API；接口不可用时由面板按快照恢复速度本地推算
+  const refreshDaily = useCallback(async () => {
+    const uid = String(activeUid || '')
+    if (!uid) return { ok: false, error: '没有选中账号' }
+    const request = window.electronAPI?.genshinRefetchDaily?.(uid)
+    if (!request) {
+      const error = '当前版本不支持自动同步'
+      setDailySyncError(error)
+      return { ok: false, error }
+    }
+    let timer = null
+    try {
+      const result = await Promise.race([
+        request.catch((e) => ({ success: false, error: e?.message || '同步失败' })),
+        new Promise((resolve) => { timer = setTimeout(() => resolve(null), 8000) }),
+      ])
+      // 账号已切换 / 已退出账号视图：丢弃旧请求结果，避免串号
+      if (String(activeUidRef.current || '') !== uid) return { ok: false, error: '账号已切换' }
+      if (result?.success && result.daily) {
+        setDailyData(result.daily)
+        setDailyRecordedAt(Date.now())
+        setDailySyncError('')
+        return { ok: true }
+      }
+      const error = result?.error || (result ? '同步失败' : '同步超时，请检查网络或重新登录')
+      setDailySyncError(error)
+      return { ok: false, error }
+    } catch (e) {
+      const error = e?.message || '同步失败'
+      if (String(activeUidRef.current || '') === uid) setDailySyncError(error)
+      return { ok: false, error }
+    } finally {
+      if (timer) clearTimeout(timer)
+    }
+  }, [activeUid])
+
+  // 打开扫码账号时立刻同步一次，之后每 60 秒同步一次；同步失败时仍保留本地推算
+  useEffect(() => {
+    if (view !== 'account' || !activeUid || !activeData) {
+      setDailySyncError('')
+      return undefined
+    }
+    const sync = () => { refreshDaily() }
+    void sync()
+    const timer = setInterval(sync, 60000)
+    return () => clearInterval(timer)
+  }, [view, activeUid, activeData, refreshDaily])
+
+  useEffect(() => { if(error){const t=setTimeout(()=>setError(''),6000);return()=>clearTimeout(t)} }, [error])
+
+  const accountView = view === 'account' && (activeData || goodSnapshot)
+  const sidebarAccount = activeData || { uid: activeUid, nickname: 'GOOD 数据' }
+
   return (
+    <WorldTreeOverlayProvider host={overlayHost}>
     <div className="relative flex flex-col h-full bg-surface-900/95 text-surface-100 select-none" style={{fontSize:'clamp(10px,0.7vw + 6px,16px)'}}>
       {error && <div className="mx-3 mt-1 px-2 py-1 rounded-lg bg-red-500/10 border border-red-500/20 text-[10px] text-red-400">{error}</div>}
       <div className="flex flex-1 overflow-hidden">
-        {view === 'account' && activeData && (
-          <Sidebar account={activeData} data={activeData.data||{}} onBack={()=>{setView('home');setActiveUid(null);setActiveData(null);setDailyData(null)}} onDelete={()=>handleDelete(activeUid)} onRefresh={handleLogin} loading={loading} />
+        {accountView && (
+          <Sidebar
+            account={sidebarAccount}
+            data={activeData?.data || {}}
+            good={activeGood}
+            goodMeta={goodSnapshot}
+            onBack={()=>{setView('home');setActiveUid(null);setActiveData(null);setGoodSnapshot(null);setActiveGood(null);setDailyData(null);setDailyRecordedAt(null);setDailySyncError('')}}
+            onDelete={()=>handleDelete(activeUid)}
+            onRefresh={activeData ? handleLogin : () => openGoodImport(activeUid)}
+            loading={loading}
+          />
         )}
         <div className="flex-1 overflow-y-auto">
           {loading && <div className="flex flex-col items-center justify-center py-16 gap-2"><Loader2 className="w-6 h-6 text-green-400 animate-spin" /><span className="text-xs text-surface-500">{loadingHint}</span></div>}
-          {!loading && view === 'home' && <HomePage accounts={accounts} onLogin={handleLogin} onPasswordLogin={handlePasswordLogin} onDelete={handleDelete} onSelect={loadAccountDetail} loading={loading} devMode={devMode} onOpenBuildModal={() => openBuildModal(null)} />}
-          {!loading && view === 'account' && activeData && <MainContent data={activeData.data||{}} charDBMap={charDBMap} dailyData={dailyData} onOpenBuildSettings={openBuildModal} />}
+          {!loading && view === 'home' && (
+            <HomePage
+              accounts={accounts}
+              unboundGood={unboundGood}
+              onBindGood={handleBindGood}
+              onLogin={handleLogin}
+              onPasswordLogin={handlePasswordLogin}
+              onDelete={handleDelete}
+              onSelect={loadAccountDetail}
+              loading={loading}
+              devMode={devMode}
+              onOpenBuildModal={() => openBuildModal(null)}
+              onImportGood={openGoodImport}
+            />
+          )}
+          {!loading && accountView && (
+            <MainContent
+              key={activeUid}
+              data={activeData?.data || {}}
+              hasApi={Boolean(activeData)}
+              good={goodView}
+              goodMeta={goodSnapshot}
+              uid={activeUid}
+              charDBMap={charDBMap}
+              dailyData={dailyData}
+              dailyRecordedAt={dailyRecordedAt}
+              dailySyncError={dailySyncError}
+              onOpenBuildSettings={openBuildModal}
+              onImportGood={() => openGoodImport(activeUid)}
+              onRefreshDaily={refreshDaily}
+              onRelogin={handleLogin}
+              launchRequest={launchRequest}
+              onLaunchHandled={() => setLaunchRequest(null)}
+            />
+          )}
         </div>
       </div>
       {showBuildModal && <BuildDefaultsModal query={query} onClose={() => setShowBuildModal(false)} initialCharId={buildModalCharId} />}
+      {showGoodImport && (
+        <GoodImportModal
+          initialUid={goodImportUid}
+          accountUids={accounts.map((account) => account.uid)}
+          onSaved={handleGoodSaved}
+          onClose={() => setShowGoodImport(false)}
+        />
+      )}
+      {/* 世界树窗口内的全窗视图宿主；z-40 低于窗口标题栏 z-50 和缩放手柄 z-60，
+          因此只覆盖小程序内容区，不会盖住红绿灯/标题栏。 */}
+      <div ref={overlayHostRef} data-worldtree-overlay-host=""
+        className="absolute inset-0 z-40 overflow-hidden pointer-events-none" />
     </div>
+    </WorldTreeOverlayProvider>
   )
 }
 
-function Sidebar({ account, data, onBack, onDelete }) {
+function Sidebar({ account, data, good, goodMeta, onBack, onDelete, onRefresh, loading }) {
   const r = data.index?.data?.role || data.roleBasicInfo?.data || {}
   const s = data.index?.data?.stats || {}
-  const n = r.nickname || account.nickname || '旅行者'
+  const n = r.nickname || account.nickname || 'GOOD 数据'
+  const sources = []
+  if (data && Object.keys(data).length) sources.push('扫码')
+  if (good) sources.push('GOOD')
+  const counts = {
+    characters: s.avatar_number ?? good?.counts?.characters,
+    weapons: good?.counts?.weapons,
+    artifacts: good?.counts?.artifacts,
+    achievements: good
+      ? (good.achievements?.exported ? (good.achievementSummary?.totals?.stageCompleted ?? null) : (s.achievement_number ?? null))
+      : (goodMeta?.stats?.achievements ?? s.achievement_number ?? null),
+    abyss: data.spiralAbyss?.data?.max_floor,
+  }
   return (
     <div className="w-28 shrink-0 border-r border-surface-700/30 bg-surface-850/30 flex flex-col overflow-y-auto">
       <button onClick={onBack} className="flex items-center gap-1 px-3 py-1.5 text-[10px] text-surface-400 hover:text-surface-200 hover:bg-surface-800/40 border-b border-surface-700/20"><ArrowLeft className="w-3 h-3" />账号列表</button>
@@ -182,19 +523,58 @@ function Sidebar({ account, data, onBack, onDelete }) {
         <div className="w-10 h-10 mx-auto rounded-full bg-gradient-to-br from-green-500/30 to-emerald-700/30 border border-green-500/30 flex items-center justify-center">
           <span className="text-base font-bold text-green-400">{n[0]}</span>
         </div>
-        <h4 className="mt-1 text-[11px] font-bold truncate">{n}</h4>
-        <div className="mt-1 text-[10px] font-semibold text-surface-200">Lv.{r.level|| account.level}</div>
-        <div className="text-[9px] text-surface-500">UID {account.uid}</div>
+        <h4 className="mt-1 text-[11px] font-bold truncate" title={n}>{n}</h4>
+        <div className="mt-1 text-[10px] font-semibold text-surface-200">{r.level || account.level ? `Lv.${r.level || account.level}` : 'GOOD 快照'}</div>
+        <div className="text-[9px] text-surface-500">UID {account.uid || '未绑定'}</div>
+        <div className="mt-1 flex items-center justify-center gap-1 flex-wrap">
+          {sources.map((source) => (
+            <span key={source} className={`px-1 py-0.5 rounded text-[7px] border ${source === 'GOOD' ? 'border-sky-500/30 text-sky-300 bg-sky-500/10' : 'border-green-500/30 text-green-300 bg-green-500/10'}`}>{source}</span>
+          ))}
+        </div>
       </div>
       <div className="px-3 py-2 space-y-1 text-[9px]">
-        {[{l:'角色',v:s.avatar_number},{l:'成就',v:s.achievement_number},{l:'深境',v:data.spiralAbyss?.data?.max_floor}].map((t,i)=><div key={i} className="flex justify-between"><span className="text-surface-500">{t.l}</span><span>{t.v||'?'}</span></div>)}
+        {[{l:'角色',v:counts.characters},{l:'武器',v:counts.weapons},{l:'圣遗物',v:counts.artifacts},{l:'成就',v:counts.achievements},{l:'深境',v:counts.abyss}].map((t,i)=><div key={i} className="flex justify-between"><span className="text-surface-500">{t.l}</span><span>{t.v ?? '—'}</span></div>)}
+      </div>
+      <div className="px-3 py-2 mt-auto border-t border-surface-700/20 space-y-1.5">
+        <button onClick={onRefresh} disabled={loading} className="w-full flex items-center justify-center gap-1 px-2 py-1 rounded bg-surface-800 hover:bg-surface-700 text-[9px] text-surface-300 disabled:opacity-50">
+          {loading ? <Loader2 className="w-2.5 h-2.5 animate-spin" /> : <FileJson className="w-2.5 h-2.5" />}
+          {data && Object.keys(data).length ? '更新数据' : '导入 GOOD'}
+        </button>
+        <button onClick={onDelete} className="w-full flex items-center justify-center gap-1 px-2 py-1 rounded text-[9px] text-surface-500 hover:text-red-400 hover:bg-red-500/10">
+          <Trash2 className="w-2.5 h-2.5" />删除账号
+        </button>
+        {(goodMeta?.captured_at || goodMeta?.created_at) && <div className="text-center text-[7px] text-surface-600">{goodMeta?.captured_at ? `抓包 ${fmtCapture(goodMeta.captured_at)}` : `导入 ${goodMeta.created_at.slice(0, 16)}`}</div>}
       </div>
     </div>
   )
 }
 
-function HomePage({ accounts, onLogin, onPasswordLogin, onDelete, onSelect, loading, devMode, onOpenBuildModal }) {
-  if(!accounts.length) return <div className="flex flex-col items-center justify-center h-full gap-3"><Globe className="w-10 h-10 text-surface-600"/><p className="text-[10px] text-surface-500">登录并爬取数据</p><div className="flex gap-2"><button onClick={onLogin} disabled={loading} className="px-4 py-1.5 rounded-lg bg-green-600 hover:bg-green-500 disabled:opacity-50 text-white text-[10px] flex items-center gap-1">{loading?<Loader2 className="w-3 h-3 animate-spin"/>:<Plus className="w-3 h-3"/>}扫码登录</button><button onClick={onPasswordLogin} disabled={loading} className="px-4 py-1.5 rounded-lg bg-surface-700 hover:bg-surface-600 disabled:opacity-50 text-surface-200 text-[10px] flex items-center gap-1">账号登录</button></div></div>
+function SourceBadges({ sources = [] }) {
+  return (
+    <div className="flex items-center gap-1">
+      {sources.includes('login') && <span className="px-1 py-0 rounded bg-green-500/10 border border-green-500/20 text-green-400 text-[7px]">扫码</span>}
+      {sources.includes('good') && <span className="px-1 py-0 rounded bg-sky-500/10 border border-sky-500/20 text-sky-300 text-[7px]">GOOD</span>}
+    </div>
+  )
+}
+
+function HomePage({ accounts, unboundGood = [], onBindGood, onLogin, onPasswordLogin, onDelete, onSelect, loading, devMode, onOpenBuildModal, onImportGood }) {
+  if (!accounts.length && !unboundGood.length) {
+    return (
+      <div className="flex flex-col items-center justify-center h-full gap-3">
+        <Globe className="w-10 h-10 text-surface-600" />
+        <p className="text-[10px] text-surface-500">登录并爬取数据，或导入 GOOD 快照</p>
+        <CrawlSourceBadge sources="mihoyoRecord" variant="plain" prefix="数据源" />
+        <div className="flex gap-2">
+          <button onClick={onLogin} disabled={loading} className="px-4 py-1.5 rounded-lg bg-green-600 hover:bg-green-500 disabled:opacity-50 text-white text-[10px] flex items-center gap-1">{loading?<Loader2 className="w-3 h-3 animate-spin"/>:<Plus className="w-3 h-3"/>}扫码登录</button>
+          <button onClick={onPasswordLogin} disabled={loading} className="px-4 py-1.5 rounded-lg bg-surface-700 hover:bg-surface-600 disabled:opacity-50 text-surface-200 text-[10px] flex items-center gap-1">账号登录</button>
+        </div>
+        <button onClick={() => onImportGood('')} className="flex items-center gap-1 text-[9px] text-surface-500 hover:text-sky-300"><FileJson className="w-3 h-3"/>不登录，直接导入 GOOD 数据</button>
+        <p className="text-[8px] text-surface-600 max-w-[280px] text-center">GOOD 快照包含全部圣遗物与成就；扫码数据包含探索、深渊与便笺。两者可以按 UID 合并。</p>
+      </div>
+    )
+  }
+
   return (
     <div className="p-3 space-y-1.5 max-w-md mx-auto">
       {devMode && (
@@ -208,20 +588,62 @@ function HomePage({ accounts, onLogin, onPasswordLogin, onDelete, onSelect, load
           <ChevronRight className="w-3.5 h-3.5 text-surface-500" />
         </button>
       )}
-      <div className="flex justify-between mb-1"><span className="text-[9px] text-surface-500">{accounts.length} 个账号</span>
+      <div className="flex justify-between items-center mb-1">
+        <div className="flex min-w-0 items-center gap-1.5">
+          <span className="text-[9px] text-surface-500">{accounts.length} 个账号{unboundGood.length ? ` · ${unboundGood.length} 个未绑定 GOOD` : ''}</span>
+          <CrawlSourceBadge sources="mihoyoRecord" variant="plain" prefix="源" />
+        </div>
         <div className="flex gap-1">
+          <button onClick={() => onImportGood('')} className="flex items-center gap-0.5 px-1.5 py-0.5 rounded text-[9px] bg-sky-500/15 text-sky-300 hover:bg-sky-500/25" title="导入 GGScanner / ggcapture 的 GOOD JSON"><FileJson className="w-2.5 h-2.5"/>GOOD</button>
           <button onClick={onLogin} disabled={loading} className="flex items-center gap-0.5 px-1.5 py-0.5 rounded text-[9px] bg-green-600/20 text-green-400 hover:bg-green-600/30 disabled:opacity-50">{loading?<Loader2 className="w-2.5 h-2.5 animate-spin"/>:<Plus className="w-2.5 h-2.5"/>}扫码</button>
           <button onClick={onPasswordLogin} disabled={loading} className="flex items-center gap-0.5 px-1.5 py-0.5 rounded text-[9px] bg-surface-700 text-surface-400 hover:bg-surface-600 disabled:opacity-50">账号</button>
         </div>
       </div>
-      {accounts.map(acc => (
-        <div key={acc.uid} onClick={()=>onSelect(acc.uid)} className="flex items-center gap-2.5 p-2 rounded-lg bg-surface-800/40 border border-surface-700/30 hover:border-green-500/30 hover:bg-surface-800/60 cursor-pointer group">
-          <div className="w-8 h-8 rounded-full bg-gradient-to-br from-green-500/20 to-emerald-700/20 border border-green-500/30 flex items-center justify-center shrink-0"><span className="text-sm font-bold text-green-400">{(acc.nickname||'?')[0]}</span></div>
-          <div className="flex-1 min-w-0"><div className="flex items-center gap-1"><span className="text-[11px] font-semibold truncate">{acc.nickname||'旅行者'}</span><span className="text-[8px] px-1 py-0 rounded bg-amber-500/10 text-amber-400">Lv.{acc.level}</span></div><div className="text-[9px] text-surface-500">UID {acc.uid}</div><div className="text-[8px] text-surface-600">最近更新 {acc.updated_at?.slice(0, 19) || '未知'}</div></div>
-          <button onClick={e=>{e.stopPropagation();onLogin()}} disabled={loading} className="p-0.5 rounded text-surface-500 hover:text-green-400 hover:bg-green-500/10 opacity-0 group-hover:opacity-100 transition-opacity" title="更新数据">{loading?<Loader2 className="w-2.5 h-2.5 animate-spin"/>:<svg className="w-2.5 h-2.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2"><path d="M21 12a9 9 0 11-9-9"/><path d="M21 3v6h-6"/></svg>}</button>
-          <button onClick={e=>{e.stopPropagation();onDelete(acc.uid)}} className="p-0.5 rounded text-surface-500 hover:text-red-400 hover:bg-red-500/10 opacity-0 group-hover:opacity-100 transition-opacity"><Trash2 className="w-2.5 h-2.5"/></button>
+
+      <div className="text-[8px] text-surface-600 px-0.5 pb-1">扫码看探索/挑战/便笺；GOOD 补充全部圣遗物与成就，同一 UID 自动合并。</div>
+
+      {accounts.map(acc => {
+        const stats = acc.good?.stats || {}
+        const hasLogin = (acc.sources || []).includes('login')
+        const goodTime = acc.good?.captured_at ? fmtCapture(acc.good.captured_at) : (acc.good?.created_at ? acc.good.created_at.slice(0, 16) : '')
+        return (
+          <div key={acc.uid} onClick={() => onSelect(acc.uid)} className="flex items-center gap-2.5 p-2 rounded-lg bg-surface-800/40 border border-surface-700/30 hover:border-green-500/30 hover:bg-surface-800/60 cursor-pointer group">
+            <div className="w-8 h-8 rounded-full bg-gradient-to-br from-green-500/20 to-emerald-700/20 border border-green-500/30 flex items-center justify-center shrink-0"><span className="text-sm font-bold text-green-400">{(acc.nickname || '?')[0]}</span></div>
+            <div className="flex-1 min-w-0">
+              <div className="flex items-center gap-1">
+                <span className="text-[11px] font-semibold truncate">{acc.nickname || '旅行者'}</span>
+                {acc.level != null && <span className="text-[8px] px-1 py-0 rounded bg-amber-500/10 text-amber-400">Lv.{acc.level}</span>}
+                <SourceBadges sources={acc.sources} />
+              </div>
+              <div className="text-[9px] text-surface-500">UID {acc.uid}{stats.characters != null ? ` · 角色 ${stats.characters} · 圣遗物 ${stats.artifacts ?? '—'}` : ''}</div>
+              <div className="text-[8px] text-surface-600">最近更新 {acc.updated_at?.slice(0, 19) || '未知'}{goodTime ? ` · GOOD ${goodTime}` : ''}</div>
+            </div>
+            <button onClick={e => { e.stopPropagation(); hasLogin ? onLogin() : onImportGood(acc.uid) }} disabled={loading}
+              className="p-0.5 rounded text-surface-500 hover:text-green-400 hover:bg-green-500/10 opacity-0 group-hover:opacity-100 transition-opacity" title={hasLogin ? '更新扫码数据' : '导入新的 GOOD'}>
+              {loading ? <Loader2 className="w-2.5 h-2.5 animate-spin" /> : <svg className="w-2.5 h-2.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2"><path d="M21 12a9 9 0 11-9-9"/><path d="M21 3v6h-6"/></svg>}
+            </button>
+            <button onClick={e => { e.stopPropagation(); onDelete(acc.uid) }} className="p-0.5 rounded text-surface-500 hover:text-red-400 hover:bg-red-500/10 opacity-0 group-hover:opacity-100 transition-opacity"><Trash2 className="w-2.5 h-2.5" /></button>
+          </div>
+        )
+      })}
+
+      {unboundGood.length > 0 && (
+        <div className="pt-2 mt-1 border-t border-surface-700/30 space-y-1">
+          <div className="flex items-center gap-1 text-[8px] text-surface-500"><FileJson className="w-2.5 h-2.5" />未绑定 GOOD 快照<span className="text-surface-600">（绑定 UID 后进入账号列表）</span></div>
+          {unboundGood.map((snapshot) => {
+            const stats = snapshot.stats || {}
+            return (
+              <div key={snapshot.id} className="flex items-center gap-2 px-2 py-1.5 rounded-lg bg-surface-800/30 border border-surface-700/25">
+                <div className="flex-1 min-w-0">
+                  <div className="text-[9px] text-surface-300 truncate">{snapshot.source || 'GOOD 数据'}</div>
+                  <div className="text-[8px] text-surface-500">角色 {stats.characters ?? '—'} · 圣遗物 {stats.artifacts ?? '—'} · 成就 {stats.achievements ?? '—'} · {snapshot.created_at?.slice(0, 16)}</div>
+                </div>
+                <button onClick={() => onBindGood(snapshot)} className="px-1.5 py-0.5 rounded bg-sky-500/15 text-sky-300 text-[8px] hover:bg-sky-500/25">绑定 UID</button>
+              </div>
+            )
+          })}
         </div>
-      ))}
+      )}
     </div>
   )
 }
@@ -229,6 +651,11 @@ function HomePage({ accounts, onLogin, onPasswordLogin, onDelete, onSelect, load
 // ─── 开发者模式：角色练度评析设置弹窗 ───
 // ─── 开发者模式：角色练度评析设置弹窗 ───
 // 元素 ID → 颜色圆点（角色列表标识）
+function fmtCapture(ts) {
+  if (!ts) return ''
+  try { return new Date(Number(ts) * 1000).toLocaleString('zh-CN', { hour12: false }) } catch (_) { return '' }
+}
+
 const ELEM_DOT = { 1:'bg-red-400', 2:'bg-blue-400', 3:'bg-cyan-400', 4:'bg-purple-400', 5:'bg-green-400', 6:'bg-sky-400', 7:'bg-yellow-400' }
 
 function BuildDefaultsModal({ query, onClose, initialCharId }) {
@@ -422,7 +849,7 @@ function BuildDefaultsModal({ query, onClose, initialCharId }) {
                             <span className="text-[9px] text-green-400 w-14 shrink-0 truncate">{SUB_NAMES[type]}</span>
                             <input type="range" min={0} max={1} step={0.05} value={weights[type] ?? 1}
                               onChange={e => setWeight(type, e.target.value)}
-                              className="flex-1 accent-green-500 h-1" />
+                              className="flex-1 min-w-0 accent-green-500 h-1" />
                             <span className="text-[9px] text-surface-400 font-mono w-10 text-right shrink-0">{(weights[type] ?? 1).toFixed(2)}</span>
                           </div>
                         ))}
@@ -461,49 +888,141 @@ function BuildDefaultsModal({ query, onClose, initialCharId }) {
 }
 
 // ─── 主内容 ───
-function MainContent({ data, charDBMap, dailyData, onOpenBuildSettings }) {
-  const [tab, setTab] = useState('overview')
+function MainContent({
+  data, hasApi, good, goodMeta, uid, charDBMap, dailyData, dailyRecordedAt, dailySyncError,
+  onOpenBuildSettings, onImportGood, onRefreshDaily, onRelogin,
+  launchRequest = null, onLaunchHandled,
+}) {
+  const [tab, setTab] = useState(hasApi ? 'overview' : 'artifacts')
   const [selectedChar, setSelectedChar] = useState(null)
+  const [autoOpenOptimizerCharId, setAutoOpenOptimizerCharId] = useState(null)
+  const [launchCombatConfig, setLaunchCombatConfig] = useState(null)
+  const [launchLoadout, setLaunchLoadout] = useState(null)
   const index = data.index?.data||{}
   const stats = index.stats||{}
   const avatars = index.avatars||[]
   const worlds = index.world_explorations||[]
   const worldDisplay = index.world_exploration_display||[]
-  const charsList = data.characters?.data?.list||[]
-  // 合并角色列表：characters.list 为准（含最新版本新增角色），index.avatars 补充字段
-  const avatarsById = {}; for (const a of avatars) avatarsById[a.id] = a
-  const mergedAvatars = charsList.length > 0
-    ? charsList.map(c => ({ ...(avatarsById[c.id] || {}), ...c }))
-    : avatars
+  // 合并角色列表：characters.list 为准（含最新版本新增角色），index.avatars 补充字段。
+  // 必须 memo：头像加载副作用以它为依赖，每次渲染都新建数组会导致无限重载。
+  const mergedAvatars = useMemo(() => {
+    const list = data.characters?.data?.list || []
+    const idx = data.index?.data?.avatars || []
+    if (!list.length) return idx
+    const byId = {}
+    for (const a of idx) byId[a.id] = a
+    return list.map(c => ({ ...(byId[c.id] || {}), ...c }))
+  }, [data])
   const cd = data.characterDetail?.data||{}
   const abyss = data.spiralAbyss?.data
   const abyssPrev = data.spiralAbyssPrev?.data
   const daily = dailyData||data.dailyNote?.data
+  // 只在概览 / 便笺页启用 5 秒级本地推算，其它页签不做无意义重渲染
+  const liveDaily = useLiveDaily(tab === 'overview' || tab === 'daily' ? daily : null, dailyRecordedAt)
   const rcDetail = data.roleCombat?.data?.data||[]
   const hardChallengeDetail = data.hardChallenge?.data?.data||[]
-  const cdMap = {};if(cd.list)for(const c of cd.list)cdMap[c.base?.id]=c
+  const cdMap = useMemo(() => { const m={}; if(cd.list) for(const c of cd.list) m[c.base?.id]=c; return m }, [data])
+  const charArt = useCharArt(mergedAvatars, charDBMap)
 
+  // 从实战分析局跳转：选中角色并自动打开圣遗物分配建议
+  useEffect(() => {
+    if (!launchRequest?.characterId) return
+    const targetId = Number(launchRequest.characterId)
+    const target = mergedAvatars.find((item) => Number(item.id) === targetId)
+      || (good?.characters || []).find((item) => Number(item.id) === targetId)
+    setTab('characters')
+    if (target) setSelectedChar(withDetailAliases(target))
+    setAutoOpenOptimizerCharId(targetId)
+    setLaunchCombatConfig(launchRequest.combatConfig || null)
+    setLaunchLoadout(launchRequest.loadout || null)
+    onLaunchHandled?.()
+  }, [launchRequest, mergedAvatars, good, onLaunchHandled])
+
+  // 角色页宽度自适应：小程序窗口可以拖到很窄，此时「列表 + 详情」并排会把图标压得极小，
+  // 因此按容器实测宽度切换版式（并排 → 窄窗的横滑快捷条 + 全宽详情）。
+  const [paneRef, paneW] = useElementWidth(0)
+  const roomy = paneW >= 620
+  const panelW = Math.max(300, Math.min(460, Math.round(paneW * 0.45)))
+
+  // 切换页签回到顶部：各模块高度差异很大，带着上一个模块的滚动位置会像「内容丢了」
+  useEffect(() => {
+    if (paneRef.current) paneRef.current.scrollTop = 0
+  }, [tab, paneRef])
+
+  // 成就数以 GOOD 快照的阶段完成数为准（与成就页一致）；快照尚未映射完成时先用快照 stats 兜底
+  const goodAchievements = good
+    ? (good.achievements?.exported ? (good.achievementSummary?.totals?.stageCompleted ?? null) : null)
+    : (goodMeta?.stats?.achievements ?? null)
   const tabs = [
-    {key:'overview',label:'概览',icon:TrendingUp},
-    {key:'explore',label:'探索',icon:MapPin},
-    {key:'characters',label:`角色(${mergedAvatars.length})`,icon:Users},
-    {key:'challenge',label:'挑战',icon:Swords},
-    {key:'daily',label:'便笺',icon:Clock},
+    ...(hasApi ? [
+      {key:'overview',label:'概览',icon:TrendingUp},
+      {key:'explore',label:'探索',icon:MapPin},
+      {key:'characters',label:`角色(${mergedAvatars.length})`,icon:Users},
+      {key:'weapons',label:good ? `武器(${good.counts.weapons})` : '武器',icon:Swords},
+      {key:'artifacts',label:good ? `圣遗物(${good.counts.artifacts})` : '圣遗物',icon:Gem},
+      {key:'achievements',label:goodAchievements != null ? `成就(${goodAchievements})` : '成就',icon:Award},
+      {key:'materials',label:good?.counts?.materials != null ? `材料(${good.counts.materials})` : '材料',icon:Boxes},
+      {key:'challenge',label:'挑战',icon:Swords},
+      {key:'daily',label:'便笺',icon:Clock},
+    ] : [
+      {key:'characters',label:good ? `角色(${good.counts.characters})` : '角色',icon:Users},
+      {key:'weapons',label:good ? `武器(${good.counts.weapons})` : '武器',icon:Swords},
+      {key:'artifacts',label:good ? `圣遗物(${good.counts.artifacts})` : '圣遗物',icon:Gem},
+      {key:'achievements',label:goodAchievements != null ? `成就(${goodAchievements})` : '成就',icon:Award},
+      {key:'materials',label:good?.counts?.materials != null ? `材料(${good.counts.materials})` : '材料',icon:Boxes},
+    ]),
   ]
 
   return (
     <div className="flex flex-col h-full">
-      <div className="flex items-center gap-1 px-3 py-1 border-b border-surface-700/30 shrink-0 overflow-x-auto">
+      <div className="flex flex-wrap items-center gap-1 gap-y-1 px-3 py-1.5 border-b border-surface-700/30 shrink-0">
         {tabs.map(t=>(
           <button key={t.key} onClick={()=>{setTab(t.key);setSelectedChar(null)}}
-            className={`px-2 py-0.5 rounded text-[10px] whitespace-nowrap transition-colors flex items-center gap-0.5 ${tab===t.key?'bg-surface-700 text-white':'text-surface-400 hover:text-surface-300'}`}>
-            <t.icon className="w-3 h-3"/>{t.label}</button>
+            aria-current={tab===t.key ? 'page' : undefined}
+            className={`px-2.5 py-1 rounded-lg text-[11px] whitespace-nowrap transition-colors flex items-center gap-1 ${tab===t.key?'bg-surface-700 text-white shadow-sm':'text-surface-400 hover:text-surface-200 hover:bg-surface-800/60'}`}>
+            <t.icon className="w-3.5 h-3.5"/>{t.label}</button>
         ))}
       </div>
-      <div className="flex-1 overflow-y-auto p-3 space-y-3" style={tab==='characters'&&selectedChar?{paddingBottom:0}:{}}>
-        {tab==='overview'&&<OverviewPanel stats={stats} daily={daily} worlds={worlds} rcDetail={rcDetail} hardChallengeDetail={hardChallengeDetail} />}
+      <div className="flex items-center gap-1.5 px-3 py-1.5 border-b border-surface-700/20 bg-surface-800/20 text-[9px] text-surface-500 shrink-0 overflow-x-auto">
+        <span>数据源</span>
+        <span className={hasApi ? 'text-green-400' : 'text-surface-600'}>{hasApi ? '扫码已加载' : '扫码未登录'}</span>
+        <span className="text-surface-700">·</span>
+        <span className={good ? 'text-sky-300' : 'text-surface-600'}>
+          {good ? `GOOD ${goodMeta?.created_at?.slice(0, 16) || ''}` : 'GOOD 未导入'}
+        </span>
+        {onImportGood && (
+          <button onClick={onImportGood} className="ml-auto px-2 py-0.5 rounded-md bg-sky-500/10 border border-sky-500/25 text-sky-300 hover:bg-sky-500/20 transition-colors">
+            {good ? '更新 GOOD' : '导入 GOOD'}
+          </button>
+        )}
+      </div>
+      {!hasApi && (
+        <div className="mx-3 mt-2 px-2.5 py-1.5 rounded-lg bg-sky-500/5 border border-sky-500/20 text-[9px] text-sky-200/80">
+          当前是 GOOD-only 账号：角色/武器/圣遗物/成就来自快照；扫码登录后可查看探索、挑战、便笺。
+        </div>
+      )}
+      <div ref={paneRef} className="flex-1 overflow-y-auto p-3 space-y-3" style={tab==='characters'&&selectedChar?{paddingBottom:0}:{}}>
+        {tab==='characters'&&!hasApi&&<GoodCharacterPanel good={good} onImportGood={onImportGood} />}
+        {tab==='weapons'&&<WeaponInventoryPanel good={good} onImportGood={onImportGood} />}
+        {tab==='artifacts'&&<ArtifactInventoryPanel good={good} onImportGood={onImportGood} />}
+        {tab==='achievements'&&<AchievementPanel good={good} onImportGood={onImportGood} />}
+        {tab==='materials'&&<MaterialInventoryPanel good={good} onImportGood={onImportGood} />}
+        {hasApi && tab==='overview'&&<OverviewPanel
+          stats={stats} daily={liveDaily} abyss={abyss}
+          worlds={worlds} worldDisplay={worldDisplay}
+          rcDetail={rcDetail} hardChallengeDetail={hardChallengeDetail}
+          onNavigate={setTab}
+          contentWidth={paneW}
+          achievementCount={goodAchievements}
+        />}
         {tab==='explore'&&<ExplorePanel stats={stats} worlds={worlds} worldDisplay={worldDisplay}/>}
-        {tab==='daily'&&<DailyPanel daily={daily}/>}
+        {tab==='daily'&&<DailyPanel
+          daily={liveDaily}
+          recordedAt={dailyRecordedAt}
+          syncError={dailySyncError}
+          onRefresh={onRefreshDaily}
+          onRelogin={onRelogin}
+        />}
         {tab==='challenge'&&<ChallengePanel
           abyss={abyss} abyssPrev={abyssPrev}
           rcDetail={rcDetail}
@@ -511,244 +1030,78 @@ function MainContent({ data, charDBMap, dailyData, onOpenBuildSettings }) {
           stats={stats}
           charDBMap={charDBMap}
         />}
-        {tab==='characters'&&!selectedChar&&<CharacterGrid avatars={mergedAvatars} charsList={charsList} charDBMap={charDBMap} onSelect={setSelectedChar} cdMap={cdMap}/>}
-        {tab==='characters'&&selectedChar&&<div className="flex gap-3 items-start">
-          <div className="flex-1 min-w-0 overflow-visible">
-            <CharacterGrid avatars={mergedAvatars} charsList={charsList} charDBMap={charDBMap} onSelect={setSelectedChar} selectedId={selectedChar.id} cdMap={cdMap} />
-          </div>
-          <div className="w-[400px] min-w-0 shrink-0 max-w-[min(520px,60%)] overflow-visible border-l border-surface-700/30 pl-3">
-            <CharacterDetail char={selectedChar} charDetail={cdMap[selectedChar.id]} charDBMap={charDBMap} onBack={()=>setSelectedChar(null)} sidePanel onOpenBuildSettings={onOpenBuildSettings} />
-          </div>
+        {hasApi&&tab==='characters'&&<div>
+          {!selectedChar && <CharacterGrid avatars={mergedAvatars} imgs={charArt} charDBMap={charDBMap} onSelect={setSelectedChar} cdMap={cdMap}/>}
+          {selectedChar && (roomy ? (
+            <div className="flex gap-3 items-start">
+              <div className="flex-1 min-w-0 overflow-visible">
+                <CharacterGrid avatars={mergedAvatars} imgs={charArt} charDBMap={charDBMap} onSelect={setSelectedChar} selectedId={selectedChar.id} cdMap={cdMap} />
+              </div>
+              <div className="min-w-0 shrink-0 overflow-visible border-l border-surface-700/30 pl-3" style={{width: panelW}}>
+                <CharacterDetail char={selectedChar} charDetail={cdMap[selectedChar.id]} charDBMap={charDBMap} good={good} uid={uid} onBack={()=>setSelectedChar(null)} sidePanel onOpenBuildSettings={onOpenBuildSettings}
+                  autoOpenOptimizer={autoOpenOptimizerCharId === selectedChar.id}
+                  onAutoOpenHandled={() => setAutoOpenOptimizerCharId(null)}
+                  initialCombatConfig={launchCombatConfig}
+                  initialLoadout={launchLoadout} />
+              </div>
+            </div>
+          ) : (
+            <div className="space-y-2">
+              <CharStrip avatars={mergedAvatars} imgs={charArt} selectedId={selectedChar.id} onSelect={setSelectedChar} onBack={()=>setSelectedChar(null)} />
+              <div className="border-t border-surface-700/30 pt-2">
+                <CharacterDetail char={selectedChar} charDetail={cdMap[selectedChar.id]} charDBMap={charDBMap} good={good} uid={uid} onBack={()=>setSelectedChar(null)} onOpenBuildSettings={onOpenBuildSettings}
+                  autoOpenOptimizer={autoOpenOptimizerCharId === selectedChar.id}
+                  onAutoOpenHandled={() => setAutoOpenOptimizerCharId(null)}
+                  initialCombatConfig={launchCombatConfig}
+                  initialLoadout={launchLoadout} />
+              </div>
+            </div>
+          ))}
         </div>}
       </div>
     </div>
   )
 }
 
-// ─── 概览 ───
-function OverviewPanel({ stats, daily, worlds, rcDetail, hardChallengeDetail }) {
-  const maxRound = rcDetail?.[0]?.stat?.max_round_id
-  const hcDif = hardChallengeDetail?.[0]?.single?.best?.difficulty || stats.hard_challenge?.difficulty
-  return <div className="grid grid-cols-6 gap-2">
-    <Box icon={Users} label="角色" value={stats.avatar_number} color="text-blue-400"/>
-    <Box icon={Award} label="成就" value={stats.achievement_number} color="text-amber-400"/>
-    <Box icon={Swords} label="深境" value={stats.spiral_abyss} color="text-purple-400"/>
-    <Box icon={Shield} label="剧诗" value={maxRound?`${maxRound}幕`:'?'} color="text-cyan-400"/>
-    <Box icon={Shield} label="危战" value={hcDif?`难度${hcDif}`:'?'} color="text-red-400"/>
-    <Box icon={Activity} label="活跃" value={`${stats.active_day_number||'?'}天`} color="text-pink-400"/>
-  </div>
+// 详情页历史字段别名（列表项字段名与详情页取值不完全一致，这里补齐）
+function withDetailAliases(c) {
+  return { ...c, avatar_level: c.level, constellation: c.actived_constellation_num }
 }
-function Box({icon:I,label:l,value:v,color:c}){return<div className="rounded-lg bg-surface-800/40 border border-surface-700/30 p-2 text-center"><I className={`w-4 h-4 ${c} mx-auto mb-0.5`}/><div className="text-sm font-bold text-surface-200">{v||'?'}</div><div className="text-[8px] text-surface-500">{l}</div></div>}
 
-// ─── 探索（按国家-子区域层级，基于 API world_exploration_display）───
-// 神瞳：字段名 → 图包文件名（materials 表 image 列）
-const OCULUS_META = [
-  { k:'anemoculus_number', n:'风', img:'UI_ItemIcon_107001.webp' },
-  { k:'geoculus_number', n:'岩', img:'UI_ItemIcon_107003.webp' },
-  { k:'electroculus_number', n:'雷', img:'UI_ItemIcon_107014.webp' },
-  { k:'dendroculus_number', n:'草', img:'UI_ItemIcon_107017.webp' },
-  { k:'hydroculus_number', n:'水', img:'UI_ItemIcon_107023.webp' },
-  { k:'pyroculus_number', n:'火', img:'UI_ItemIcon_107028.webp' },
-  { k:'moonoculus_number', n:'月', img:'UI_ItemIcon_107030.webp' },
-  { k:'iceculus_number', n:'冰', img:'UI_ItemIcon_107035.webp' },
-]
-function ExplorePanel({ stats, worlds, worldDisplay }) {
-  const [oculusImgs, setOculusImgs] = useState({})
-  useEffect(() => {
-    let mounted = true
-    ;(async () => {
+// ─── 角色头像（card_art）加载：网格与快捷条共用同一份，避免重复读图 ───
+function useCharArt(avatars, charDBMap) {
+  const [imgs, setImgs] = useState({})
+  useEffect(()=>{
+    let cancelled = false
+    const load = async () => {
       const m = {}
-      for (const o of OCULUS_META) {
-        if (stats[o.k] === undefined) continue
-        try {
-          const r = await window.electronAPI?.readImage?.(o.img)
-          if (r?.data) m[o.k] = r.data
-        } catch (_) {}
-      }
-      if (mounted) setOculusImgs(m)
-    })()
-    return () => { mounted = false }
-  }, [stats])
-  const chests = [{k:'common_chest_number',n:'普通',c:'text-surface-400'},{k:'exquisite_chest_number',n:'精致',c:'text-blue-400'},{k:'precious_chest_number',n:'珍贵',c:'text-purple-400'},{k:'luxurious_chest_number',n:'华丽',c:'text-amber-400'},{k:'magic_chest_number',n:'奇馈',c:'text-green-400'}]
-  const worldMap = {}; for (const w of worlds) worldMap[w.id] = w
-
-  // 用 world_exploration_display 构建层级
-  const regions = (worldDisplay||[]).map(g => {
-    const parent = worldMap[g.exploration_id]
-    if (!parent) return null
-    // 构建子地区分组（含预解析条目）
-    const groups = (g.group?.items||[]).map(item => {
-      const entries = (item.area_ids||[]).map(aid => worldMap[aid]).filter(Boolean)
-      return {
-        areaIds: item.area_ids||[],
-        pct: item.exploration_percentage,
-        entries,
-        groupName: entries[0]?.name||'区域',
-        subDetail: entries.flatMap(e => e.area_exploration_list||[]),
-      }
-    })
-    // 自己 area_exploration_list 中的详细区域
-    const detailAreas = parent.area_exploration_list || []
-    return { parent, groups, detailAreas }
-  }).filter(Boolean)
-
-  // 对父区域计算综合探索度
-  const calcPct = (parent, groups, detailAreas) => {
-    if (parent.exploration_percentage > 0 && groups.length === 0) return parent.exploration_percentage
-    const allPcts = [...detailAreas.map(a => a.exploration_percentage), ...groups.map(g => g.pct)]
-    if (allPcts.length === 0) return parent.exploration_percentage
-    return Math.round(allPcts.reduce((s,p) => s+p, 0) / allPcts.length)
-  }
-
-  return <div className="space-y-3">
-    {/* 地区探索 */}
-    {regions.length>0&&<div className="rounded-lg bg-surface-800/40 border border-surface-700/30 p-3">
-      <h4 className="text-[10px] font-semibold text-surface-400 mb-2">地区探索</h4>
-      <div className="space-y-2">
-        {regions.map(r => {
-          const pct = calcPct(r.parent, r.groups, r.detailAreas)
-          return <RegionCard key={r.parent.id} p={r.parent} groups={r.groups} detailAreas={r.detailAreas} pct={pct} worldMap={worldMap} />
-        })}
-      </div>
-    </div>}
-    {regions.length===0&&<div className="rounded-lg bg-surface-800/40 border border-surface-700/30 p-3 text-center text-[10px] text-surface-500">地区探索信息将在下次登录爬取后显示</div>}
-    {/* 宝箱 */}
-    <div className="rounded-lg bg-surface-800/40 border border-surface-700/30 p-3"><h4 className="text-[10px] font-semibold text-surface-400 mb-2">宝箱</h4><div className="grid grid-cols-5 gap-1 text-center">{chests.map((c,i)=><div key={i} className="p-1 rounded bg-surface-800/50"><div className={`text-xs font-bold ${c.c}`}>{stats[c.k]||0}</div><div className="text-[8px] text-surface-500">{c.n}</div></div>)}</div></div>
-    {/* 神瞳 */}
-    <div className="rounded-lg bg-surface-800/40 border border-surface-700/30 p-3"><h4 className="text-[10px] font-semibold text-surface-400 mb-2">神瞳</h4><div className="grid grid-cols-4 gap-1 text-center">{OCULUS_META.map((o,i)=>{const v=stats[o.k];if(v===undefined)return null;const img=oculusImgs[o.k];return<div key={i} className="p-1 rounded bg-surface-800/50"><div className="flex items-center justify-center h-6">{img?<img src={img} className="w-5 h-5 object-contain" alt=""/>:<span className="text-xs opacity-70">{o.n}</span>}</div><div className="text-[9px] font-bold text-surface-300">{v}</div><div className="text-[7px] text-surface-500">{o.n}神瞳</div></div>})}</div></div>
-  </div>
-}
-
-function RegionCard({ p: parent, groups, detailAreas, pct, worldMap }) {
-  const [expanded, setExpanded] = useState(false)
-  const hasDetail = groups.length > 0 || detailAreas.length > 0
-  const displayPct = Math.round(pct/10)
-  const isNordkalei = parent.name === '挪德卡莱'
-  const isNatlan = parent.name === '纳塔'
-
-  // 收集所有供奉：父区域 + 所有分组条目，但挪德卡莱的供奉移入展开区
-  const allOfferings = []
-  const collOfferings = []
-  // 父区域的供奉
-  for (const o of (parent.offerings||[])) {
-    allOfferings.push(o)
-    if (!isNordkalei) collOfferings.push(o)
-  }
-  for (const g of groups) {
-    for (const e of g.entries) {
-      for (const o of (e.offerings||[])) {
-        if (!allOfferings.find(x => x.name === o.name)) {
-          allOfferings.push(o)
-          if (!isNordkalei) collOfferings.push(o)
+      for (const c of avatars) {
+        const art = charDBMap?.[c.id]?.card_art
+        if (art) {
+          const r = await window.electronAPI?.readImage?.(art.replace('.png',''))
+          if (r?.data) { m[c.id] = r.data; continue }
         }
+        m[c.id] = null
       }
+      if (!cancelled) setImgs(m)
     }
-  }
-  // 纳塔部族声望
-  const tribes = parent.natan_reputation?.tribal_list || []
-  // 挪德卡莱的聚所（就是它自己的供奉）
-  const nordkaleiOfferings = isNordkalei ? (parent.offerings||[]) : []
-
-  const toggle = () => setExpanded(!expanded)
-
-  return <div className="rounded-lg bg-surface-800/30 border border-surface-700/20 p-2">
-    {/* 标题行：点击切换展开 */}
-    <div className="cursor-pointer" onClick={hasDetail ? toggle : undefined}>
-      <div className="flex items-center justify-between text-[10px] mb-1">
-        <div className="flex items-center gap-1.5">
-          {hasDetail && <span className="text-surface-500">{expanded ? <ChevronDown className="w-2.5 h-2.5" /> : <ChevronRight className="w-2.5 h-2.5" />}</span>}
-          <span className="font-semibold text-surface-200">{parent.name}</span>
-          {parent.seven_statue_level > 0 && <span className="text-[8px] text-cyan-400">七天神像 Lv.{parent.seven_statue_level}</span>}
-          {parent.type==='Reputation' && parent.level > 0 && <span className="text-[8px] text-amber-400">声望 Lv.{parent.level}</span>}
-          {collOfferings.map((o,oi) => <span key={oi} className="text-[8px] text-purple-400">{o.name} Lv.{o.level}</span>)}
-        </div>
-        <span className="text-surface-400 font-mono">{displayPct}%</span>
-      </div>
-      <div className="h-1 rounded-full bg-surface-700 overflow-hidden mb-1"><div className="h-full rounded-full bg-gradient-to-r from-green-500/40 to-green-400/70" style={{width:`${Math.min(displayPct,100)}%`}}/></div>
-    </div>
-
-    {/* 折叠：一行显示各分组探索度 */}
-    {!expanded && hasDetail && <div className="flex flex-wrap gap-x-3 gap-y-0.5 text-[9px] text-surface-400">
-      {detailAreas.length > 0 && <span>主要区域 <span className="text-surface-500">{Math.round(detailAreas.reduce((s,a)=>s+a.exploration_percentage,0)/detailAreas.length/10)}%</span></span>}
-      {groups.map((g, gi) => <span key={gi}>{g.groupName} <span className="text-surface-500">{Math.round(g.pct/10)}%</span></span>)}
-    </div>}
-
-    {/* 展开：各分组详细区域 + 聚所/部族 */}
-    {expanded && <div className="mt-1.5 space-y-2">
-      {detailAreas.length > 0 && <div>
-        <div className="text-[8px] text-surface-500 mb-0.5">主要区域</div>
-        <div className="grid grid-cols-2 gap-x-3 gap-y-0.5">
-          {detailAreas.map((a, ai) => <SubArea key={ai} name={a.name} pct={a.exploration_percentage} compact />)}
-        </div>
-      </div>}
-      {groups.map((g, gi) => {
-        if (g.entries.length === 0) return null
-        const hasOwnDetail = g.subDetail.length > 0 || g.entries.some(e => (e.area_exploration_list||[]).length > 0)
-        return <div key={gi}>
-          <div className="text-[8px] text-surface-500 mb-0.5">{g.groupName}
-            {g.entries[0].seven_statue_level > 0 && <span className="ml-2 text-cyan-400">七天神像 Lv.{g.entries[0].seven_statue_level}</span>}
-          </div>
-          {hasOwnDetail ? (
-            <div className="grid grid-cols-2 gap-x-3 gap-y-0.5">
-              {g.subDetail.length > 0 ? g.subDetail.map((a, ai) => <SubArea key={ai} name={a.name} pct={a.exploration_percentage} compact />)
-                : g.entries.map((e, ei) => (e.area_exploration_list||[]).map((a, ai) =>
-                    <SubArea key={`${ei}-${ai}`} name={a.name} pct={a.exploration_percentage} compact />
-                ))}
-            </div>
-          ) : (
-            <div className="grid grid-cols-2 gap-x-3 gap-y-0.5">
-              {g.entries.map((e, ei) => <SubArea key={ei} name={e.name} pct={e.exploration_percentage||g.pct} compact />)}
-            </div>
-          )}
-        </div>
-      })}
-      {/* 挪德卡莱聚所：纯文字显示等级 */}
-      {nordkaleiOfferings.length > 0 && <div>
-        <div className="text-[8px] text-surface-500 mb-0.5">聚所</div>
-        <div className="flex flex-wrap gap-x-3 gap-y-0.5 text-[9px] text-surface-400">
-          {nordkaleiOfferings.map((o, oi) => <span key={oi}>{o.name} <span className="text-surface-500">Lv.{o.level}</span></span>)}
-        </div>
-      </div>}
-      {/* 纳塔部族声望：纯文字显示等级 */}
-      {tribes.length > 0 && <div>
-        <div className="text-[8px] text-surface-500 mb-0.5">部族声望</div>
-        <div className="flex flex-wrap gap-x-3 gap-y-0.5 text-[9px] text-surface-400">
-          {tribes.map((t, ti) => <span key={ti}>{t.name} <span className="text-surface-500">Lv.{t.level}</span></span>)}
-        </div>
-      </div>}
-    </div>}
-  </div>
-}
-
-// 紧凑子区域进度条
-function SubArea({ name, pct, compact }) {
-  const display = Math.round((pct||0)/10)
-  return <div className="flex items-center gap-1">
-    {compact ? (
-      <>
-        <span className="text-[9px] text-surface-400 truncate flex-1">{name}</span>
-        <div className="w-16 h-1 bg-surface-700 rounded-full overflow-hidden shrink-0">
-          <div className="h-full rounded-full bg-green-500/50" style={{width:`${Math.min(display,100)}%`}}/>
-        </div>
-        <span className="text-[8px] text-surface-500 w-6 text-right shrink-0">{display}%</span>
-      </>
-    ) : (
-      <div className="flex-1">
-        <div className="flex justify-between text-[9px]"><span className="text-surface-400">{name}</span><span className="text-surface-500">{display}%</span></div>
-        <div className="h-1 rounded-full bg-surface-700 overflow-hidden"><div className="h-full rounded-full bg-green-500/40" style={{width:`${Math.min(display,100)}%`}}/></div>
-      </div>
-    )}
-  </div>
+    load()
+    return () => { cancelled = true }
+  },[avatars, charDBMap])
+  return imgs
 }
 
 // ─── 角色网格 ───
-function CharacterGrid({ avatars, charsList, charDBMap, onSelect, selectedId, cdMap }) {
+function CharacterGrid({ avatars, imgs, charDBMap, onSelect, selectedId, cdMap }) {
   const { query, devMode } = useDb()
-  const [search,setSearch]=useState('');const[elemFilter,setElemFilter]=useState('');const[sortBy,setSortBy]=useState('default');const[imgs,setImgs]=useState({})
+  const [search,setSearch]=useState('');const[elemFilter,setElemFilter]=useState('');const[sortBy,setSortBy]=useState('default')
   const [ratingsMap, setRatingsMap] = useState(null) // { id: { score, rating } } — 练度评级缓存
   const [ratingsLoading, setRatingsLoading] = useState(false)
   const [restoreAllState, setRestoreAllState] = useState(null) // { loading: bool, msg: string }
-  useEffect(()=>{const load=async()=>{const m={};for(const c of avatars){const dbc=charDBMap[c.id];const art=dbc?.card_art;if(art){const r=await window.electronAPI?.readImage?.(art.replace('.png',''));if(r?.data){m[c.id]=r.data;continue}}m[c.id]=null}setImgs(m)};load()},[avatars,charDBMap])
+  // 列数跟着「本容器实际宽度」走，而不是浏览器视口断点。
+  // 小程序窗口可以拖得很窄，视口断点不会变，固定列数会把图标压到 20px 以下。
+  const [gridRef, gridW] = useElementWidth(0)
+  const cols = columnsForWidth(gridW, { min: 52, gap: 4, max: 11 })
 
   // 计算全部角色的练度评级（配置来自 user.db + 基准库默认/评级标准）
   const ensureRatings = async () => {
@@ -838,7 +1191,7 @@ function CharacterGrid({ avatars, charsList, charDBMap, onSelect, selectedId, cd
   }
   const ratingLabel = { SSS: 'SSS', S: 'S', A: 'A', B: 'B', C: 'C' }
   return <div className="space-y-2">
-    <div className="flex gap-1.5 sticky top-0 z-10 items-center"><input value={search} onChange={e=>setSearch(e.target.value)} placeholder="搜索..." className="flex-1 min-w-0 px-2 py-1 rounded bg-surface-800 border border-surface-600 text-[10px] text-surface-100 placeholder-surface-500 focus:outline-none focus:border-green-500"/>
+    <div className="flex flex-wrap gap-1.5 sticky top-0 z-10 items-center"><input value={search} onChange={e=>setSearch(e.target.value)} placeholder="搜索..." className="flex-1 min-w-0 px-2 py-1 rounded bg-surface-800 border border-surface-600 text-[10px] text-surface-100 placeholder-surface-500 focus:outline-none focus:border-green-500"/>
     <select value={elemFilter} onChange={e=>setElemFilter(e.target.value)} className="shrink-0 px-1.5 py-1 rounded bg-surface-800 border border-surface-600 text-[10px] text-surface-300 max-w-[70px]"><option value="">元素</option>{[...new Set(avatars.map(c=>c.element).filter(Boolean))].map(e=><option key={e} value={e}>{EN[e]}</option>)}</select>
     <button onClick={cycleSort} className={`shrink-0 whitespace-nowrap px-1.5 py-1 rounded border text-[10px] flex items-center gap-0.5 transition-colors ${sortBy!=='default'?'bg-green-500/20 border-green-500/50 text-green-400':'bg-surface-800 border-surface-600 text-surface-300 hover:text-surface-200'}`} title="点击切换排序：默认 → ID → 练度评级">
       <ArrowUpDown className="w-2.5 h-2.5" />{sortBy==='default'?'默认':sortBy==='id'?'ID':(ratingsLoading?'评级…':'评级')}
@@ -851,9 +1204,9 @@ function CharacterGrid({ avatars, charsList, charDBMap, onSelect, selectedId, cd
       </button>
     )}</div>
     {restoreAllState?.msg && <div className={`px-2 py-1 rounded text-[9px] ${restoreAllState.loading ? 'text-amber-400 bg-amber-500/10' : 'text-green-400 bg-green-500/10'}`}>{restoreAllState.msg}</div>}
-    <div className="grid grid-cols-5 sm:grid-cols-7 md:grid-cols-9 lg:grid-cols-11 gap-1">{fil.map(c=>{const img=imgs[c.id]
+    <div ref={gridRef} className="grid gap-1" style={{gridTemplateColumns:`repeat(${cols}, minmax(0, 1fr))`}}>{fil.map(c=>{const img=imgs?.[c.id]
       const rating = ratingsMap?.[c.id]?.rating
-      return <div key={c.id} onClick={()=>{const f=charsList.find(ch=>ch.id===c.id)||c;onSelect({...f,element:c.element,avatar_level:c.level,constellation:c.actived_constellation_num})}}
+      return <div key={c.id} onClick={()=>onSelect(withDetailAliases(c))}
         className={`relative rounded-lg border overflow-hidden cursor-pointer group ${selectedId===c.id?'border-green-500/60 bg-surface-700/50':'border-surface-700/30 bg-surface-800/40 hover:border-green-500/40 hover:bg-surface-700/40'}`}>
         <div className="aspect-square bg-surface-900/50 flex items-center justify-center overflow-hidden">{img?<img src={img} className="w-full h-full object-cover" loading="lazy"/>:<span className="text-xl font-bold text-surface-600">{c.name[0]}</span>}</div>
         <div className="px-1 py-1 text-center bg-surface-800/60"><div className="text-[9px] font-medium truncate">{c.name}</div><div className="flex items-center justify-center gap-0.5 text-[7px] text-surface-400"><span>Lv.{c.level}</span>{c.actived_constellation_num>0&&<span className="text-purple-400">C{c.actived_constellation_num}</span>}</div></div>
@@ -864,9 +1217,42 @@ function CharacterGrid({ avatars, charsList, charDBMap, onSelect, selectedId, cd
   </div>
 }
 
+// ─── 窄窗角色快捷条 ───
+// 窗口很窄时不再并排摆「网格 + 详情」（那会把图标压到看不清），改成：
+// 顶部一条横向滚动的头像快捷条（固定 44px，永远看得清），下方全宽显示角色详情。
+function CharStrip({ avatars, imgs, selectedId, onSelect, onBack }) {
+  const scRef = useRef(null)
+  useEffect(() => {
+    const el = scRef.current?.querySelector('[data-active="1"]')
+    if (el?.scrollIntoView) el.scrollIntoView({ block: 'nearest', inline: 'center' })
+  }, [selectedId])
+  return <div className="flex items-center gap-1.5">
+    <button onClick={onBack} title="返回角色列表"
+      className="shrink-0 flex items-center gap-0.5 px-1.5 py-1 rounded text-[10px] bg-surface-800 border border-surface-600 text-surface-300 hover:text-white hover:border-green-500/50 transition-colors">
+      <ArrowLeft className="w-3 h-3"/>列表
+    </button>
+    <div ref={scRef} className="flex-1 min-w-0 flex gap-1 overflow-x-auto py-0.5">
+      {avatars.map(c=>{
+        const img = imgs?.[c.id]
+        const active = selectedId === c.id
+        return <button key={c.id} onClick={()=>onSelect(withDetailAliases(c))} title={c.name}
+          data-active={active?'1':'0'}
+          className={`shrink-0 w-11 h-11 rounded-lg overflow-hidden border transition-colors ${active?'border-green-500 ring-2 ring-green-500/40':'border-surface-700/40 hover:border-green-500/50'}`}>
+          {img
+            ? <img src={img} className="w-full h-full object-cover" loading="lazy" alt={c.name}/>
+            : <span className="flex items-center justify-center w-full h-full text-sm font-bold text-surface-600 bg-surface-900/50">{(c.name||'?')[0]}</span>}
+        </button>
+      })}
+    </div>
+  </div>
+}
+
 // ─── 角色详情（横向排版优化）───
 // ─── 角色详情（修复头像、武器紧凑、圣遗物排版、命座行内）───
-function CharacterDetail({ char, charDetail, charDBMap, onBack, sidePanel, onOpenBuildSettings }) {
+function CharacterDetail({
+  char, charDetail, charDBMap, good, uid, onBack, sidePanel, onOpenBuildSettings,
+  autoOpenOptimizer = false, onAutoOpenHandled, initialCombatConfig = null, initialLoadout = null,
+}) {
   const navigate = useNavigate()
   const dbc = charDBMap[char.id]
   const w = charDetail?.weapon||char.weapon
@@ -876,6 +1262,13 @@ function CharacterDetail({ char, charDetail, charDBMap, onBack, sidePanel, onOpe
   const props = charDetail?.selected_properties||[]
   const [avatarImg, setAvatarImg] = useState(null)
   const [showAllProps, setShowAllProps] = useState(false)
+  const [showArtifactOptimizer, setShowArtifactOptimizer] = useState(false)
+  // 从实战分析局跳转时自动打开圣遗物分配建议（只消费一次）
+  useEffect(() => {
+    if (!autoOpenOptimizer) return
+    setShowArtifactOptimizer(true)
+    onAutoOpenHandled?.()
+  }, [autoOpenOptimizer, onAutoOpenHandled])
   const [hoverSkill, setHoverSkill] = useState(null)
   const [hoverCon, setHoverCon] = useState(null)
   const [tipPos, setTipPos] = useState(null) // {top, left} for fixed-position tooltip
@@ -995,6 +1388,7 @@ function CharacterDetail({ char, charDetail, charDBMap, onBack, sidePanel, onOpe
 
   const elemColor = EC[char.element] || 'text-surface-400'
   const elemBg = EB[char.element] || 'bg-surface-800/60'
+  const elemConsBg = ECONS[char.element] || 'bg-surface-700/60 ring-1 ring-surface-400/60'
 
   // 格式化颜色描述文字（识别 <color=#XXX>...</color> 格式符）
   const formatDesc = (desc) => {
@@ -1103,11 +1497,11 @@ function CharacterDetail({ char, charDetail, charDBMap, onBack, sidePanel, onOpe
         {consts.map((con,i) => {
           const active = i < (char.actived_constellation_num||0)
           return <div key={i} className="relative">
-            <div ref={el=>iconRefs.current['c'+i]=el} className={`w-7 h-7 lg:w-8 lg:h-8 rounded flex items-center justify-center cursor-pointer transition-colors ${active ? elemBg : 'bg-surface-800/40 opacity-40'}`}
+            <div ref={el=>iconRefs.current['c'+i]=el} className={`w-7 h-7 lg:w-8 lg:h-8 rounded-lg flex items-center justify-center cursor-pointer transition-colors ${active ? elemConsBg : 'bg-surface-800/40 opacity-40'}`}
               onMouseEnter={() => setHoverCon(i)}
               onMouseLeave={() => setHoverCon(null)}>
-              {con.icon ? <img src={con.icon} className={`w-5 h-5 ${active ? '' : 'grayscale'}`} alt=""/>
-                : <span className={`text-[10px] ${active ? elemColor : 'text-surface-500'}`}>{i+1}</span>}
+              {con.icon ? <img src={con.icon} className={`w-5 h-5 ${active ? 'drop-shadow-[0_0_4px_rgba(255,255,255,0.35)]' : 'grayscale'}`} alt=""/>
+                : <span className={`text-[10px] ${active ? `${elemColor} font-semibold` : 'text-surface-500'}`}>{i+1}</span>}
             </div>
             {hoverCon === i && tipPos && tipPos.isCon && createPortal(<div style={{position:'fixed',top:tipPos.top,left:tipPos.left,width:tipPos.w,zIndex:9999,pointerEvents:'none'}}>
               <div className="bg-surface-800 border border-surface-600 rounded-lg p-3 shadow-xl" style={{maxHeight:'60vh',overflow:'auto'}}>
@@ -1151,6 +1545,16 @@ function CharacterDetail({ char, charDetail, charDBMap, onBack, sidePanel, onOpe
       </div>}
     </div>}
 
+    {/* 圣遗物分配建议 */}
+    {good?.artifacts?.length > 0 && <div className="rounded-lg bg-surface-800/40 border border-surface-700/30 p-2.5">
+      <button onClick={() => setShowArtifactOptimizer(true)}
+        className="w-full flex items-center justify-center gap-1.5 px-2 py-1.5 rounded-lg bg-amber-500/10 border border-amber-500/30 text-amber-300 hover:bg-amber-500/20 text-[9px] transition-colors">
+        <Gem className="w-3.5 h-3.5" />圣遗物分配建议
+        <span className="text-[8px] text-surface-500">从全仓库 {good.artifacts.length} 件中寻找最佳组合</span>
+        <ChevronRight className="w-3 h-3 ml-auto" />
+      </button>
+    </div>}
+
     {/* 圣遗物：5件并排 */}
     {relics.length>0&&<div className="rounded-lg bg-surface-800/40 border border-surface-700/30 p-2.5">
       <h4 className="text-[10px] lg:text-[11px] text-surface-500 uppercase mb-1.5">圣遗物</h4>
@@ -1186,6 +1590,12 @@ function CharacterDetail({ char, charDetail, charDBMap, onBack, sidePanel, onOpe
       buildConfig={buildConfig} updateBuildConfig={updateBuildConfig}
       defaultConfig={defaultConfig} restoreDefaultBuild={restoreDefaultBuild}
       ratingStandards={ratingStandards} onOpenBuildSettings={onOpenBuildSettings} />
+
+    {showArtifactOptimizer && (
+      <ArtifactOptimizerModal char={char} charDetail={charDetail} charDBMap={charDBMap} good={good} uid={uid}
+        buildConfig={buildConfig} initialCombatConfig={initialCombatConfig} initialLoadout={initialLoadout}
+        onClose={() => setShowArtifactOptimizer(false)} />
+    )}
   </div>
 }
 
@@ -1320,7 +1730,7 @@ function BuildAnalysis({ charId, charName, relics, buildConfig, updateBuildConfi
               <span className="text-[9px] text-green-400 w-14 shrink-0 truncate">{SUB_NAMES[type]}</span>
               <input type="range" min={0} max={1} step={0.05} value={weights[type] ?? 1}
                 onChange={e => setWeight(type, e.target.value)}
-                className="flex-1 accent-green-500 h-1" />
+                className="flex-1 min-w-0 accent-green-500 h-1" />
               <span className="text-[9px] text-surface-400 font-mono w-20 text-right shrink-0">
                 {(typeCounts[type] || 0) > 0 ? `${fmtCnt(typeCounts[type])} × ${(weights[type] ?? 1).toFixed(2)}` : '—'}
               </span>
@@ -1362,170 +1772,3 @@ function BuildAnalysis({ charId, charName, relics, buildConfig, updateBuildConfi
     </div>
   )
 }
-
-// ─── 挑战整合（深境 + 剧诗 + 危战） ───
-function ChallengePanel({ abyss, abyssPrev, rcDetail, hardChallengeDetail, stats, charDBMap }) {
-  const [period, setPeriod] = useState('current') // current / previous
-  const hc = stats.hard_challenge||{}
-  const prevIdx = rcDetail.length > 1 ? 1 : 0
-  const curRc = rcDetail[0]
-  const prevRc = rcDetail[prevIdx]
-
-  // 深渊上期数据
-  const hasPrevAbyss = abyssPrev && abyssPrev.floors?.length > 0
-
-  return <div className="space-y-3">
-    {/* 期次切换 */}
-    <div className="flex items-center gap-2">
-      <span className="text-[9px] text-surface-500">期次</span>
-      <div className="flex bg-surface-800/60 rounded-lg p-0.5 gap-0.5">
-        <button onClick={()=>setPeriod('current')} className={`px-2 py-0.5 rounded text-[9px] ${period==='current'?'bg-surface-700 text-white':'text-surface-400 hover:text-surface-300'}`}>本期</button>
-        <button onClick={()=>setPeriod('previous')} className={`px-2 py-0.5 rounded text-[9px] ${period==='previous'?'bg-surface-700 text-white':'text-surface-400 hover:text-surface-300'}`}>上期</button>
-      </div>
-    </div>
-
-    {/* 深境螺旋 */}
-    {period === 'current' && <SpiralPanel abyss={abyss} charDBMap={charDBMap} />}
-    {period === 'previous' && hasPrevAbyss && <SpiralPanel abyss={abyssPrev} charDBMap={charDBMap} />}
-    {period === 'previous' && !hasPrevAbyss && <div className="rounded-lg bg-surface-800/40 border border-surface-700/30 p-3 text-center text-[10px] text-surface-500">暂无上期深渊数据（需重新登录爬取）</div>}
-
-    {/* 幻想真境剧诗 */}
-    {period === 'current' && curRc && <RoleCombatCard rc={curRc} />}
-    {period === 'previous' && prevRc && prevIdx !== 0 && <RoleCombatCard rc={prevRc} />}
-
-    {/* 幽境危战 */}
-    {period === 'current' && <HardChallengeCard hc={hc} hcDetail={hardChallengeDetail} hcRaw={stats.hard_challenge} charDBMap={charDBMap} seasonIndex={0} />}
-    {period === 'previous' && hardChallengeDetail.length > 1 && <HardChallengeCard hc={hc} hcDetail={hardChallengeDetail} hcRaw={stats.hard_challenge} charDBMap={charDBMap} seasonIndex={1} />}
-  </div>
-}
-
-function RoleCombatCard({ rc }) {
-  const s = rc?.stat || {}
-  const schedule = rc?.schedule || {}
-  const rl = s.get_medal_round_list || []
-  if (!s.max_round_id) return null
-  const sd = schedule.start_date_time ? new Date(schedule.start_date_time.year, schedule.start_date_time.month-1, schedule.start_date_time.day) : null
-  const ed = schedule.end_date_time ? new Date(schedule.end_date_time.year, schedule.end_date_time.month-1, schedule.end_date_time.day) : null
-  const dateStr = sd&&ed ? `${sd.getMonth()+1}/${sd.getDate()} ~ ${ed.getMonth()+1}/${ed.getDate()}` : ''
-  return <div className="rounded-lg bg-surface-800/40 border border-surface-700/30 p-2.5">
-    <div className="flex items-center justify-between mb-1"><h4 className="text-[10px] font-semibold text-surface-400">幻想真境剧诗</h4>{dateStr&&<span className="text-[8px] text-surface-500">{dateStr}</span>}</div>
-    <div className="grid grid-cols-3 gap-1.5 text-[9px]">
-      <div className="rounded bg-surface-800/50 p-1 text-center"><div className="font-bold text-purple-400">{s.max_round_id||'?'}</div><div className="text-[7px] text-surface-500">演出</div></div>
-      <div className="rounded bg-surface-800/50 p-1 text-center"><div className="font-bold text-amber-400">{s.tarot_finished_cnt||'?'}</div><div className="text-[7px] text-surface-500">圣牌</div></div>
-      <div className="rounded bg-surface-800/50 p-1 text-center"><div className="font-bold text-green-400">{rl.length>0?`${rl.reduce((a,b)=>a+b,0)}/${rl.length}`:'?'}</div><div className="text-[7px] text-surface-500">星章</div></div>
-      <div className="rounded bg-surface-800/50 p-1 text-center"><div className="font-bold text-surface-200">{s.coin_num||'?'}</div><div className="text-[7px] text-surface-500">幻剧之花</div></div>
-      <div className="rounded bg-surface-800/50 p-1 text-center"><div className="font-bold text-surface-200">{s.avatar_bonus_num||'?'}</div><div className="text-[7px] text-surface-500">声援</div></div>
-      <div className="rounded bg-surface-800/50 p-1 text-center"><div className="font-bold text-surface-200">{s.rent_cnt||'?'}</div><div className="text-[7px] text-surface-500">助演</div></div>
-    </div>
-  </div>
-}
-
-function HardChallengeCard({ hc, hcDetail, hcRaw, charDBMap, seasonIndex = 0 }) {
-  const curSeason = hcDetail?.[seasonIndex]
-  const seasonName = curSeason?.schedule?.name || hcRaw?.name || hc?.name || ''
-  const difficulty = curSeason?.single?.best?.difficulty || hcRaw?.difficulty || hc?.difficulty || '?'
-  const seconds = curSeason?.single?.best?.second
-  const challenges = curSeason?.single?.challenge || []
-  const [showBlings, setShowBlings] = useState(false)
-  const blings = curSeason?.blings || []
-  const sd = curSeason?.schedule?.start_date_time ? new Date(curSeason.schedule.start_date_time.year, curSeason.schedule.start_date_time.month-1, curSeason.schedule.start_date_time.day) : null
-  const ed = curSeason?.schedule?.end_date_time ? new Date(curSeason.schedule.end_date_time.year, curSeason.schedule.end_date_time.month-1, curSeason.schedule.end_date_time.day) : null
-  const dateStr = sd&&ed ? `${sd.getMonth()+1}/${sd.getDate()}~${ed.getMonth()+1}/${ed.getDate()}` : ''
-
-  const bestAvatarInfo=(ch,type)=>{
-    const ba = (ch.best_avatar||[]).find(b=>b.type===type)
-    if(!ba) return null
-    const bling = blings.find(b=>b.avatar_id===ba.avatar_id)
-    const name = bling?.name || charDBMap[ba.avatar_id]?.name_zh || ''
-    return { name, dps: ba.dps, side_icon: ba.side_icon, avatar_id: ba.avatar_id }
-  }
-
-  return <div className="rounded-lg bg-surface-800/40 border border-surface-700/30 p-2.5">
-    <div className="flex items-center justify-between mb-1"><h4 className="text-[10px] font-semibold text-surface-400">幽境危战</h4>{dateStr&&<span className="text-[8px] text-surface-500">{dateStr}</span>}</div>
-    {curSeason ? <div className="text-[9px]">
-      <div className="flex items-center gap-2 mb-2"><span className="font-bold text-red-400">难度{difficulty}</span><span className="text-surface-400">|</span><span className="text-surface-300">{seasonName}</span>{seconds!=null&&<span className="text-surface-500 ml-auto">最佳 {seconds}s</span>}</div>
-      {challenges.length > 0 && <div className="space-y-1.5">{challenges.map((ch, ci) => {
-        const topDmg = bestAvatarInfo(ch, 1)
-        const totalDmg = bestAvatarInfo(ch, 2)
-        return <div key={ci} className="rounded bg-surface-800/50 p-1.5">
-          <div className="flex items-center gap-1.5 mb-0.5">{ch.monster?.icon&&<img src={ch.monster.icon} className="w-5 h-5 rounded" alt=""/>}<span className="text-surface-300 truncate text-[9px]">{ch.name}</span><span className="text-surface-500 ml-auto text-[8px]">{ch.second}s</span></div>
-          <div className="grid grid-cols-2 gap-x-3 text-[8px] text-surface-400 ml-1">
-            {topDmg&&<div className="flex items-center gap-1"><span>最强</span>{topDmg.side_icon?<img src={topDmg.side_icon} className="w-3.5 h-3.5 rounded-full" alt=""/>:null}<span className="text-surface-300">{topDmg.name}</span><span className="text-surface-500 ml-1">{Number(topDmg.dps).toLocaleString()}</span></div>}
-            {totalDmg&&<div className="flex items-center gap-1"><span>总伤</span>{totalDmg.side_icon?<img src={totalDmg.side_icon} className="w-3.5 h-3.5 rounded-full" alt=""/>:null}<span className="text-surface-300">{totalDmg.name}</span><span className="text-surface-500 ml-1">{Number(totalDmg.dps).toLocaleString()}</span></div>}
-          </div>
-        </div>
-      })}</div>}
-      {/* 赋光之人 */}
-      <button onClick={()=>setShowBlings(!showBlings)} className="mt-2 flex items-center gap-1 text-[8px] px-2 py-1 rounded bg-surface-700/50 text-surface-400 hover:text-surface-200 hover:bg-surface-600/50 w-full justify-center"><Eye className="w-3 h-3" />为以下角色赋予了「辉光」（{blings.length}位）{showBlings?'▲':'▼'}</button>
-      {showBlings && blings.length>0 && <div className="grid grid-cols-4 gap-1.5 mt-1.5">{blings.map((b,bi)=><div key={bi} className="rounded bg-surface-800/50 p-1 text-center">
-        {b.side_icon && <img src={b.side_icon} className="w-6 h-6 rounded-full mx-auto border border-surface-600" alt=""/>}
-        <div className={`text-[7px] truncate ${EC[b.element]||'text-surface-400'}`}>{b.name}</div>
-        <div className="text-[6px] text-amber-400">{'★'.repeat(b.rarity)}</div>
-      </div>)}</div>}
-    </div> : <div className="text-[9px] text-surface-500">{seasonName ? `难度${difficulty} · ${seasonName}` : '暂无数据'}</div>}
-  </div>
-}
-
-// ─── 深境螺旋（默认展开） ───
-function SpiralPanel({ abyss, charDBMap }) {
-  if(!abyss)return<div className="rounded-lg bg-surface-800/40 border border-surface-700/30 p-3 text-center text-[10px] text-surface-500">暂无深渊数据</div>
-  const s=abyss.start_time?new Date(Number(abyss.start_time)*1000):null;const e=abyss.end_time?new Date(Number(abyss.end_time)*1000):null
-  const totalStar = abyss.total_star || 0
-  const rankRow=(label,rank)=>{if(!rank||!rank.length)return null;const r=rank[0];const name=charDBMap[r.avatar_id]?.name_zh||r.avatar_id||'';return<div className="flex items-center gap-1.5 text-[9px]"><img src={r.avatar_icon} className="w-4 h-4 rounded-full border border-surface-600" alt=""/><span className="text-surface-400 min-w-[3em]">{label}</span><span className="text-surface-300">{name}</span><span className="text-surface-500 ml-auto">{r.value!=null?Number(r.value).toLocaleString():'-'}</span></div>}
-  return<div className="space-y-2">
-    <div className="rounded-lg bg-surface-800/40 border border-surface-700/30 p-2.5">
-      <div className="flex justify-between mb-1"><h4 className="text-xs font-semibold">深境螺旋</h4>{s&&<span className="text-[8px] text-surface-500">{s.toLocaleDateString()}~{e?.toLocaleDateString()}</span>}</div>
-      <div className="flex flex-col xl:flex-row gap-2">
-        <div className="min-w-0">
-          <div className="space-y-0.5 text-[9px]"><div className="rounded bg-surface-800/50 px-2 py-1"><span className="text-surface-400">最深 </span><span className="font-bold text-purple-400">{abyss.max_floor}</span></div><div className="rounded bg-surface-800/50 px-2 py-1"><span className="text-surface-400">星数 </span><span className="font-bold text-amber-400">{totalStar}</span></div><div className="rounded bg-surface-800/50 px-2 py-1"><span className="text-surface-400">战斗 </span><span className="font-bold text-surface-200">{abyss.total_battle_times}</span></div></div>
-        </div>
-        <div className="min-w-0 flex-[2]">
-          {rankRow('最多击破',abyss.defeat_rank)}
-          {rankRow('最强一击',abyss.damage_rank)}
-          {rankRow('最多承伤',abyss.take_damage_rank)}
-          {rankRow('E技能',abyss.normal_skill_rank)}
-          {rankRow('Q爆发',abyss.energy_skill_rank)}
-        </div>
-      </div>
-      <div className="mt-2">{(abyss.floors||[]).map(f=><FloorCard key={f.index} floor={f} defaultOpen={true}/>)}</div>
-    </div>
-  </div>
-}
-function FloorCard({ floor, defaultOpen }) {
-  const [o,setO]=useState(defaultOpen!==false);const st=floor.levels?.reduce((s,l)=>s+(l.stars||0),0)||0;const ms=floor.levels?.reduce((s,l)=>s+(l.max_stars||0),0)||0
-  return<div className="rounded-lg bg-surface-800/40 border border-surface-700/30 overflow-hidden">
-    <button onClick={()=>setO(!o)} className="w-full flex items-center justify-between px-3 py-1.5 hover:bg-surface-800/60"><div className="flex items-center gap-1.5"><Swords className="w-3 h-3 text-surface-400"/><span className="text-[11px] font-semibold">第{floor.index}层</span><span className="text-[9px] text-amber-400">{'★'.repeat(st)}{'☆'.repeat(Math.max(0,ms-st))}</span></div>{o?<ChevronUp className="w-3 h-3 text-surface-400"/>:<ChevronDown className="w-3 h-3 text-surface-400"/>}</button>
-    {o&&<div className="px-3 pb-2 space-y-1">
-      {floor.levels?.length > 1 ? (
-        <div className="grid grid-cols-3 gap-1.5">
-          {floor.levels.map((lv, li) => <LevelCard key={li} lv={lv} li={li} />)}
-        </div>
-      ) : (
-        floor.levels?.map((lv, li) => <LevelCard key={li} lv={lv} li={li} />)
-      )}
-    </div>}
-  </div>
-}
-
-function LevelCard({ lv, li }) {
-  return <div className="rounded bg-surface-800/60 p-1.5">
-    <div className="flex justify-between text-[9px]"><span className="text-surface-400">第{lv.index}间</span><span className="text-amber-400">{'★'.repeat(lv.stars)}{'☆'.repeat(Math.max(0,lv.max_stars-lv.stars))}</span></div>
-    {lv.battles?.map((b, bi) => <div key={bi} className="text-[8px] mt-0.5"><span className="text-surface-500">{bi===0?'上半':'下半'}</span><div className="flex gap-0.5 mt-0.5">{b.avatars?.map((av, ai) => <div key={ai} className="relative"><img src={av.icon} className="w-5 h-5 rounded-full border border-surface-600" alt=""/><span className="absolute -bottom-1 -right-0 text-[6px] text-surface-400">{av.level}</span></div>)}</div></div>)}
-  </div>
-}
-
-// ─── 便笺（不变） ───
-function DailyPanel({ daily }) {
-  if(!daily)return<div className="text-center py-8 text-[10px] text-surface-500">暂无数据</div>
-  const expDone=(daily.expeditions||[]).filter(e=>e.status==='Finished').length
-  return<div className="space-y-2">
-    <Bar label="原粹树脂" c="text-blue-400" bg="bg-blue-500" v={daily.current_resin} m={daily.max_resin} t={daily.resin_recovery_time?'回满 '+Math.floor(Number(daily.resin_recovery_time)/60)+'m':'已满'}/>
-    <div className="grid grid-cols-2 gap-2"><Mini label="委托" v={`${daily.finished_task_num}/${daily.total_task_num}`} s={daily.is_extra_task_reward_received?'已领':''}/><Mini label="周本减半" v={`${daily.remain_resin_discount_num}/${daily.resin_discount_num_limit}`} c="text-amber-400"/></div>
-    <Bar label="洞天宝钱" c="text-amber-400" bg="bg-amber-500" v={daily.current_home_coin} m={daily.max_home_coin} t={daily.home_coin_recovery_time?Math.floor(Number(daily.home_coin_recovery_time)/3600)+'h 回满':'已满'}/>
-    <div className="rounded-lg bg-surface-800/40 border border-surface-700/30 p-2.5"><div className="flex justify-between text-[9px] mb-1"><span className="text-surface-400">探索派遣</span><span className="text-surface-300">{expDone}/{daily.expeditions?.length||0}</span></div><div className="flex gap-1">{(daily.expeditions||[]).map((e,i)=><div key={i} className="relative"><img src={e.avatar_side_icon} className="w-5 h-5 rounded opacity-70" alt=""/>{e.status==='Finished'&&<div className="absolute -top-0.5 -right-0.5 w-1.5 h-1.5 rounded-full bg-green-400"/>}</div>)}</div></div>
-    {daily.transformer?.obtained&&<div className="rounded-lg bg-surface-800/40 border border-surface-700/30 p-2.5 flex justify-between text-[9px]"><span className="text-surface-400">参量质变仪</span><span className={daily.transformer.recovery_time?.reached?'text-green-400':'text-surface-500'}>{daily.transformer.recovery_time?.reached?'可用':`${daily.transformer.recovery_time?.Day||'?'}天后`}</span></div>}
-    <div className="text-[7px] text-surface-600 text-center">每 60s 自动刷新</div>
-  </div>
-}
-function Bar({label,c,bg,v,m,t}){const p=Math.min((v/m)*100,100);return<div className="rounded-lg bg-surface-800/40 border border-surface-700/30 p-3"><div className="flex justify-between text-[9px] mb-0.5"><span className="text-surface-400">{label}</span><span className="text-surface-500">{t}</span></div><div className="flex items-baseline gap-1 mb-0.5"><span className={`text-lg font-bold ${c}`}>{v}</span><span className="text-[9px] text-surface-500">/{m}</span></div><div className="h-1 rounded-full bg-surface-700 overflow-hidden"><div className={`h-full rounded-full ${bg}`} style={{width:p+'%'}}/></div></div>}
-function Mini({label,v,s,c}){return<div className="rounded-lg bg-surface-800/40 border border-surface-700/30 p-2.5"><div className="text-[8px] text-surface-500">{label}</div><div className={`text-sm font-bold ${c||'text-surface-200'}`}>{v}</div>{s&&<div className="text-[8px] text-green-400">{s}</div>}</div>}

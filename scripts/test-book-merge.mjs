@@ -431,7 +431,7 @@ test('matchBooks：精确匹配 + 前缀匹配，重复建页跳过，观测枢�
   assert.deepEqual(onlyMihoyo.map(o => o.mihoyo.name), ['残破的笔记'])
 })
 
-test('buildBookPayload：元数据取 wiki、正文取观测枢、国家多值、封面优先 wiki', () => {
+test('buildBookPayload：元数据取 wiki、正文取观测枢、国家多值、未传 HoYoLAB 封面时回退 wiki', () => {
   const wikiBooks = B.parseWikiAsk(ASK_FIXTURE)
   const wiki = wikiBooks.find(b => b.name_zh === '谁人的日志')
   const mlist = B.parseMihoyoList(MIHOYO_LIST_FIXTURE)
@@ -449,6 +449,24 @@ test('buildBookPayload：元数据取 wiki、正文取观测枢、国家多值�
   assert.equal(p.image_source, 'biligame')
   assert.equal(p.image_alt_url, mihoyo.icon === '' ? '' : mihoyo.icon)
   assert.ok(/^Book_[0-9a-f]{12}\.png$/.test(p.image), `封面文件名应是与来源无关的稳定哈希，实际 ${p.image}`)
+})
+
+test('buildBookPayload：HoYoLAB 封面优先，并用 BookHQ_<书籍ID> 命名', () => {
+  const wikiBooks = B.parseWikiAsk(ASK_FIXTURE)
+  const wiki = wikiBooks.find(b => b.name_zh === '谁人的日志')
+  const hoyolabCover = 'https://bbs.hoyolab.com/hoyowiki/picture/book/Heart of Clear Springs_icon.png'
+  const p = B.buildBookPayload({
+    wiki,
+    mihoyo: null,
+    wikiCoverUrl: 'https://patchwiki.biligame.com/xyz.png',
+    coverUrl: hoyolabCover,
+    coverSource: 'hoyolab',
+    bookId: 621,
+  })
+  assert.equal(p.image_source, 'hoyolab')
+  assert.equal(p.image, 'BookHQ_621.png')
+  assert.equal(p.image_url, hoyolabCover)
+  assert.equal(p.image_alt_url, 'https://patchwiki.biligame.com/xyz.png')
 })
 
 test('buildBookPayload：wiki 有正文时用 wiki；观测枢的假正文不能覆盖成空', () => {
@@ -514,6 +532,25 @@ test('bookImageKey：同名书永远得到同一个文件名（换源不会换�
   assert.equal(B.bookImageKey('清泉之心'), B.bookImageKey('清泉之心'))
   assert.notEqual(B.bookImageKey('清泉之心'), B.bookImageKey('野猪公主'))
   assert.ok(/^Book_[0-9a-f]{12}$/.test(B.bookImageKey('清泉之心')))
+})
+
+test('matchHoyolabCover：精确名优先，卷名可回退到系列前缀', () => {
+  const items = [
+    { id: '1', name: '野猪公主', url: 'u1' },
+    { id: '2', name: '石书辑录·卷一', url: 'u2' },
+    { id: '3', name: '古老的考察日志·其之一', url: 'u3' },
+    { id: '4', name: '古老的考察日志·其之二', url: 'u4' },
+  ]
+  assert.equal(B.matchHoyolabCover('野猪公主', items).url, 'u1')
+  assert.equal(B.matchHoyolabCover('石书辑录', items).url, 'u2')
+  // 多个卷名的系列取最短（最接近系列本体）的一项
+  assert.equal(B.matchHoyolabCover('古老的考察日志', items).url, 'u3')
+  assert.equal(B.matchHoyolabCover('残破的笔记', items), null)
+})
+
+test('bookCoverImageName：官方封面按本地书籍 ID 生成稳定文件名', () => {
+  assert.equal(B.bookCoverImageName(508), 'BookHQ_508')
+  assert.equal(B.bookCoverImageName('1158'), 'BookHQ_1158')
 })
 
 // ═══════════════════════════════════════════════════════════

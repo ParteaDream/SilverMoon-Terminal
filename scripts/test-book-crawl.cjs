@@ -11,7 +11,7 @@
  *   · 观测枢拿描述冒充缺失正文（白之公主与六侏儒）
  *   · 两站卷名写法不同（`·蒙德篇` / `——蒙德篇——` / `第一卷` / `第二卷·瑶光滩`）
  *   · wiki 只有卷描述/体裁/国家/实装版本，正文与作者在观测枢
- *   · 封面优先取 wiki（尺寸更稳定），失败回退观测枢
+ *   · 封面优先取 HoYoLAB wiki 官方原图，失败回退 bilibili wiki / 观测枢
  *
  * Run: npm run test:book:e2e
  *      （等价于 npm run build:book-save-bundle && env -u ELECTRON_RUN_AS_NODE electron scripts/test-book-crawl.cjs）
@@ -274,7 +274,7 @@ app.on('browser-window-created', (_e, win) => {
         results.push({ name: 'checkMissingBooks', pass: false, problems: [e.message] })
       }
 
-      // ── 4. 封面下载（wiki 优先，失败回退观测枢）──
+      // ── 4. 封面下载（HoYoLAB 优先，失败回退 wiki / 观测枢）──
       try {
         const crawl = await js(`window.electronAPI.crawlBook('清泉之心')`)
         const d = crawl.data
@@ -283,11 +283,12 @@ app.on('browser-window-created', (_e, win) => {
           { name: 'Book_test_fallback', url: 'https://example.invalid/nope.png', altUrl: d.image_alt_url },
         ])})`)
         const problems = []
+        if (d.image_source !== 'hoyolab') problems.push(`清泉之心封面来源 = ${d.image_source}，预期 hoyolab`)
         if (!dl || !dl.success) problems.push((dl && dl.error) || '接口失败')
         else {
           extra.downloaded = dl.files
-          if (!dl.files || !dl.files.Book_test_primary) problems.push('主地址下载失败（wiki 封面）')
-          if (!dl.files || !dl.files.Book_test_fallback) problems.push('主地址失败时未回退观测枢')
+          if (!dl.files || !dl.files.Book_test_primary) problems.push('主地址下载失败（HoYoLAB 封面）')
+          if (!dl.files || !dl.files.Book_test_fallback) problems.push('主地址失败时未回退备选封面')
           // 落盘文件名必须带真实扩展名（内容嗅探的结果，而非提示的 .png）
           const names = Object.values(dl.files || {})
           if (!names.every(n => /\.(png|jpe?g|webp|gif|bmp|svg|avif)$/i.test(n))) {

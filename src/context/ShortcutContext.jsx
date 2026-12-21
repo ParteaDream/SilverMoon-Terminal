@@ -43,7 +43,7 @@ export function ShortcutProvider({ children }) {
         const other = otherGetter()
         if (!other || !other.keys || !other.keys.length) continue
         const hit = current.keys.some(k1 => other.keys.some(k2 => conflicts(k1, k2)))
-        if (hit && typeof console !== 'undefined') {
+        if (hit && !current.allowConflict && !other.allowConflict && typeof console !== 'undefined') {
           console.warn('[Shortcuts] 键位冲突：', id, '↔', otherId, current.keys, other.keys)
         }
       }

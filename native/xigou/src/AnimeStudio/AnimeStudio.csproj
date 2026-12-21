@@ -1,0 +1,42 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+	<!--
+		析构万理 · 解包引擎核心 (macOS 移植分支)
+
+		来源：AnimeStudio by Escartem (MIT)，其上游为 Studio (Razmoth) 与
+		AssetStudio (Perfare)。完整署名见 native/xigou/README.md。
+
+		移植改动（相对上游）：
+		  * TargetFramework: net9.0;net10.0 + RuntimeIdentifier=win-x64
+		    → net10.0（框架依赖，由调用方指定 RID）
+		  * 移除 Kyaru.Texture2DDecoder.Windows（仅含 win-x64 原生库），
+		    改为在 Xigou.CLI 输出目录放置自建的 libTexture2DDecoderNative.dylib
+		  * OodleHelper 的 DllImport 名称与调用约定改为跨平台（见该文件注释）
+	-->
+	<PropertyGroup>
+		<TargetFramework>net10.0</TargetFramework>
+		<Copyright>Copyright © Escartem 2024-2026; Copyright © yarik0chka 2024-2025; Copyright © Hashblen 2024-2025; Copyright © Razmoth 2022-2024; Copyright © Perfare 2018-2022</Copyright>
+		<DebugType>embedded</DebugType>
+		<SelfContained>false</SelfContained>
+		<Nullable>disable</Nullable>
+		<!-- 上游源码存在大量 nullable 注解告警，这里关掉噪声以便移植期聚焦真实错误 -->
+		<NoWarn>$(NoWarn);CS8632;CS0168</NoWarn>
+	</PropertyGroup>
+
+	<ItemGroup>
+		<PackageReference Include="K4os.Hash.xxHash" Version="1.0.8" />
+		<PackageReference Include="Kyaru.Texture2DDecoder" Version="0.17.1" />
+		<PackageReference Include="MessagePack" Version="3.1.11" />
+		<PackageReference Include="Newtonsoft.Json" Version="13.0.4" />
+		<PackageReference Include="Portable.BouncyCastle" Version="1.9.0" />
+		<PackageReference Include="ZstdSharp.Port" Version="0.8.8" />
+		<PackageReference Include="SkiaSharp" Version="3.119.4" />
+	</ItemGroup>
+
+	<ItemGroup>
+		<Content Include="CNKeys.json">
+			<CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+		</Content>
+	</ItemGroup>
+
+</Project>

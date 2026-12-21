@@ -1,0 +1,13 @@
+[package]
+name = "ggcapture-poc"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "macOS packet-capture probe for Genshin Impact under CrossOver"
+
+[dependencies]
+pcap = "2.2"
+
+[profile.release]
+lto = true
+strip = true

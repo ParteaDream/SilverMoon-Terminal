@@ -1,18 +1,23 @@
 import { useState, useEffect, useRef, memo, useMemo, useCallback } from 'react'
+import { useLocation, useParams } from 'react-router-dom'
 import { useDb } from '../context/DbContext'
-import { useNav } from '../context/NavContext'
+import { useTerminal } from '../context/TerminalContext'
 import { loadPageStateSync } from '../utils/pageStateStore'
 import { useScrollMemory } from '../hooks/useScrollMemory'
-import { getScroller } from '../utils/scrollMemory.mjs'
+import useSplitDetail from '../hooks/useSplitDetail'
+import { gridCols, useListColumns, LIST_COLS_VAR } from '../hooks/useElementWidth'
+import useGallerySize from '../hooks/useGallerySize'
+import GallerySizeControl from '../components/GallerySizeControl'
+import SplitDetail from '../components/SplitDetail'
+import { BookDetailPanel } from './BookDetailPage'
 import { useLazyImage, bumpLazyRevision } from '../hooks/useLazyImage'
 import DataTable, { useSortFilter, SortBar, FilterBar } from '../components/DataTable'
 import SearchBar from '../components/SearchBar'
 import EditModal, { FormInput, FormSelect, ImagePicker } from '../components/EditModal'
 import ColoredText from '../components/ColoredText'
-import Reader from '../components/Reader'
 import {
   BOOK_GENRES, BOOK_COUNTRIES, BOOK_SOURCE_TYPES, splitMulti, collectBookOptions,
-  genreStyle, countryStyle, versionSortKey,
+  versionSortKey,
 } from '../utils/bookMeta'
 import { RARITY_BG_STYLES, RARITY_COLOR, rarityStars } from '../utils/rarity'
 import {
@@ -38,7 +43,10 @@ const VOLUMES_SQL = "SELECT book_id, LENGTH(COALESCE(content, '')) AS content_le
 
 export default function BooksPage() {
   const { query } = useDb()
-  const { push } = useNav()
+  const { launchReader } = useTerminal()
+  const location = useLocation()
+  // /books/:id 深链（跨板块跳转、"上一步"回来）时用它决定详情栏打开哪一条
+  const routeId = useParams().id
   const [books, setBooks] = useState([])
 
   // 上一次离开时保存的页面状态（同步可读）：视图模式、搜索词、排序、筛选
@@ -59,21 +67,21 @@ export default function BooksPage() {
   const [selectMode, setSelectMode] = useState(false)
   const [contextMenu, setContextMenu] = useState(null)
   // 右键「开始阅读」/ Alt+点击：直接在列表页弹出阅读器，不经过详情页
-  const [quickRead, setQuickRead] = useState(null)
   const [quickReadLoading, setQuickReadLoading] = useState(null)
 
   // ── 滚动位置记忆 ──
+  // 两栏布局后列表自成一栏滚动容器，快照必须落在它身上（<main> 不再滚动）。
+  const listScrollRef = useRef(null)
   const stateRef = useRef({ viewMode, search })
   const { restoring, readSaved, restore, saveNow, shouldRestore } = useScrollMemory('books', {
     getState: () => stateRef.current,
+    scrollerRef: listScrollRef,
   })
-  const pushRef = useRef(push)
-  pushRef.current = push
 
   useEffect(() => {
     if (!shouldRestore()) {
       // 从侧栏重新进入板块：回到干净状态（视图模式跟随全局默认，排序与筛选清空）
-      const main = getScroller()
+      const main = listScrollRef.current
       if (main) main.scrollTop = 0
       try {
         const defs = JSON.parse(localStorage.getItem('default_view_mode') || '{}')
@@ -135,9 +143,12 @@ export default function BooksPage() {
     await refreshFromDb()
   }
 
+  // 详情不再跳页：点卡片只把右侧详情栏切到这一条。
+  // saveNow 保留（离开列表前把滚动快照落盘），引用必须稳定，否则 memo 卡片全部重渲。
+  const splitRef = useRef(null)
   const navigateToDetail = useCallback((id) => {
     saveNow()
-    pushRef.current(`/books/${id}`)
+    splitRef.current?.setActiveId(id)
   }, [saveNow])
 
   /**
@@ -160,21 +171,25 @@ export default function BooksPage() {
         alert(`《${book.name_zh}》还没有卷数据，可在详情页手动补录，或用开发者工具栏的书籍爬虫补齐`)
         return
       }
-      setQuickRead({
-        book,
+      launchReader({
+        title: book.name_zh,
+        subtitle: `${splitMulti(book.genre)[0] || '书籍'} · 共 ${vols.length} 卷`,
+        progressKey: `book_${book.id}`,
+        emptyText: '本卷暂无正文（两站均未收录，可在详情页手动补录）',
+        icon: <BookOpen className="w-4 h-4 text-primary-400 flex-shrink-0" />,
         chapters: vols.map((v, i) => ({
           id: v.id != null ? v.id : i,
           title: v.title_zh || `卷${v.volume_no || i + 1}`,
           subtitle: v.source ? `获取：${String(v.source).split('\n')[0]}` : '',
           content: v.content || '',
         })),
-      })
+      }, location.pathname)
     } catch (e) {
       alert('打开阅读器失败：' + (e.message || '未知错误'))
     } finally {
       setQuickReadLoading(null)
     }
-  }, [books, query])
+  }, [books, query, launchReader, location.pathname])
 
   const handleCardContextMenu = useCallback((e, book) => {
     e.preventDefault()
@@ -308,6 +323,27 @@ export default function BooksPage() {
 
   stateRef.current = { viewMode, search, sortKeys, filters, showFilters }
 
+  // ── 两栏布局：左列表 + 右详情栏 ──
+  const split = useSplitDetail({
+    storageKey: 'books',
+    items: processed,
+    initialId: routeId,
+    enabled: !restoring,
+    listRef: listScrollRef,
+  })
+
+  // 画廊卡片大小：默认最小格宽 150px（基准库 settings.gallery_card_size 可调）× 本机缩放；
+  // Ctrl+滚轮绑在左列滚动容器上 —— 指针在列表里就能缩放（见 hooks/useGallerySize.js）
+  const gallery = useGallerySize('books', {
+    min: 150, gap: 8, max: 12, minCols: 2, wheelRef: split.listRef, imageBase: 256,
+  })
+
+  // 左列列数：写进左列滚动容器（--list-cols），画廊网格用 gridCols(cols, gallery.opts, LIST_COLS_VAR) 消费；
+  // 写入发生在 ResizeObserver 回调里（paint 之前），所以本页打开/详情栏开合时不会闪一帧
+  const cols = useListColumns({ ref: split.listRef, opts: gallery.opts })
+  splitRef.current = split
+  const activeBook = split.activeId != null ? books.find(b => b.id === split.activeId) : null
+
   // ── 增删改 ──
   function openAdd() {
     setEditing(null)
@@ -321,7 +357,8 @@ export default function BooksPage() {
   }
 
   async function handleSave() {
-    const keys = ['name_zh', 'name_en', 'genre', 'country', 'version', 'rarity', 'description_zh',
+    // 书籍级描述由各卷描述汇总而来，不在列表页单独维护（描述在每卷里编辑）
+    const keys = ['name_zh', 'name_en', 'genre', 'country', 'version', 'rarity',
       'author', 'source', 'source_type', 'image', 'illustrated', 'related_chars', 'sort_order']
     if (editing) {
       await query(`UPDATE books SET ${keys.map(k => `${k} = ?`).join(', ')} WHERE id = ?`,
@@ -363,8 +400,16 @@ export default function BooksPage() {
   const totalVolumes = books.reduce((s, b) => s + (b.volume_count || 0), 0)
 
   return (
-    <div className={`p-6 ${restoring ? 'opacity-0' : 'opacity-100'} transition-opacity duration-100`}>
-      <div className="flex items-center justify-between mb-4 flex-wrap gap-3">
+    <>
+    <SplitDetail
+      state={split}
+      storageKey="books"
+      className="gap-3 p-6"
+      detailTitle={activeBook?.name_zh || '书籍详情'}
+      detail={<BookDetailPanel id={split.activeId} />}
+      list={(listWidth) => (
+      <div className={restoring ? 'opacity-0' : 'opacity-100 transition-opacity duration-100'}>
+      <div className="flex flex-wrap items-center justify-between gap-y-2 mb-4">
         <div>
           <h1 className="text-lg font-semibold tracking-tight flex items-center gap-2">
             <BookMarked className="w-4 h-4 text-primary-400" />书籍
@@ -386,6 +431,8 @@ export default function BooksPage() {
               <LayoutGrid className="w-3.5 h-3.5" />
             </button>
           </div>
+
+          {viewMode === 'gallery' && <GallerySizeControl {...gallery} />}
 
           <SearchBar value={search} onChange={setSearch} placeholder="搜索书籍..." />
 
@@ -452,11 +499,12 @@ export default function BooksPage() {
           onRowContextMenu={handleCardContextMenu} itemIdKey="id"
         />
       ) : (
-        <div className="grid grid-cols-3 sm:grid-cols-4 md:grid-cols-6 lg:grid-cols-8 xl:grid-cols-10 2xl:grid-cols-12 gap-2">
+        <div className="grid gap-2" style={{ gridTemplateColumns: gridCols(cols, gallery.opts, LIST_COLS_VAR), '--gallery-card-h': `${gallery.cardHeight}px` }}>
           {processed.map(b => (
             <BookGalleryCard
               key={b.id}
               book={b}
+              imgWidth={gallery.imgWidth}
               selectMode={selectMode}
               checked={selected.has(b.id)}
               onToggleSelect={toggleSelect}
@@ -468,12 +516,16 @@ export default function BooksPage() {
           {processed.length === 0 && (
             <div className="col-span-full py-16 text-center text-surface-500 text-sm">
               {books.length === 0
-                ? '暂无书籍数据，可在开发者工具栏点「书籍爬虫 → 查漏补缺」从 wiki 拉取全部书籍'
+                ? '暂无书籍数据，可在开发者工具栏点「书籍爬虫 → 查漏补缺」从 bilibili wiki 拉取全部书籍'
                 : '没有匹配筛选条件的结果'}
             </div>
           )}
         </div>
       )}
+
+      </div>
+      )}
+    />
 
       {/* 多选浮动操作条 */}
       {selectMode && (
@@ -519,7 +571,6 @@ export default function BooksPage() {
             onChange={v => setForm({ ...form, illustrated: Number(v) })}
             options={[{ value: '0', label: '否' }, { value: '1', label: '是' }]} />
         </div>
-        <FormInput label="描述" value={form.description_zh} onChange={v => setForm({ ...form, description_zh: v })} multiline />
         <FormInput label="获取方式" value={form.source} onChange={v => setForm({ ...form, source: v })} multiline />
         <ImagePicker label="封面图片" currentImage={form.image} onSelect={v => setForm({ ...form, image: v })} onRemove={() => setForm({ ...form, image: null })} />
       </EditModal>
@@ -545,20 +596,7 @@ export default function BooksPage() {
       )}
       {contextMenu && <div className="fixed inset-0 z-[299]" onClick={() => setContextMenu(null)} onContextMenu={e => { e.preventDefault(); setContextMenu(null) }} />}
 
-      {/* 快捷阅读：列表页就地打开，不经过详情页 */}
-      {quickRead && (
-        <Reader
-          chapters={quickRead.chapters}
-          title={quickRead.book.name_zh}
-          subtitle={`${splitMulti(quickRead.book.genre)[0] || '书籍'} · 共 ${quickRead.chapters.length} 卷`}
-          progressKey={`book_${quickRead.book.id}`}
-          emptyText="本卷暂无正文（两站均未收录，可在详情页手动补录）"
-          icon={<BookOpen className="w-4 h-4 text-primary-400 flex-shrink-0" />}
-          onClose={() => setQuickRead(null)}
-        />
-      )}
-
-    </div>
+    </>
   )
 }
 
@@ -574,30 +612,6 @@ function MenuItem({ children, icon, onClick, danger }) {
   )
 }
 
-export function GenreBadge({ genre }) {
-  const list = splitMulti(genre)
-  if (list.length === 0) return null
-  return (
-    <span className="flex items-center gap-1 flex-wrap">
-      {list.map(g => (
-        <span key={g} className={`inline-block text-[10px] px-2 py-0.5 rounded-full border ${genreStyle(g)}`}>{g}</span>
-      ))}
-    </span>
-  )
-}
-
-export function CountryBadge({ country }) {
-  const list = splitMulti(country)
-  if (list.length === 0) return null
-  return (
-    <span className="flex items-center gap-1 flex-wrap">
-      {list.map(c => (
-        <span key={c} className={`inline-block text-[10px] px-2 py-0.5 rounded-full border ${countryStyle(c)}`}>{c}</span>
-      ))}
-    </span>
-  )
-}
-
 function BookThumb({ book }) {
   const { ref, src } = useLazyImage(book.image, 256)
   const bgStyle = RARITY_BG_STYLES[book.rarity || 0]
@@ -609,8 +623,8 @@ function BookThumb({ book }) {
   )
 }
 
-function BookGalleryImage({ filename }) {
-  const { ref, src } = useLazyImage(filename, 256)
+function BookGalleryImage({ filename, imgWidth = 256 }) {
+  const { ref, src } = useLazyImage(filename, imgWidth)
   // 必须用绝对定位给出确定的宽高：按百分比撑高的容器在 aspect-square 父级里
   // 会算成 0×0，而 useLazyImage 明确跳过 0×0 元素（图片永远不会加载）。
   return (
@@ -621,7 +635,7 @@ function BookGalleryImage({ filename }) {
 }
 
 export const BookGalleryCard = memo(function BookGalleryCard({
-  book, selectMode, checked, onToggleSelect, onNavigate, onRead, onContextMenu,
+  book, imgWidth, selectMode, checked, onToggleSelect, onNavigate, onRead, onContextMenu,
 }) {
   const bgStyle = RARITY_BG_STYLES[book.rarity || 0]
   const volumes = book.volume_count || 1
@@ -641,12 +655,12 @@ export const BookGalleryCard = memo(function BookGalleryCard({
       onContextMenu={(e) => onContextMenu(e, book)}
       className={`group relative rounded-xl overflow-hidden border bg-surface-800/50 transition-all duration-200 cursor-pointer
         ${checked ? 'border-primary-500 ring-2 ring-primary-500/40' : 'border-surface-700/50 hover:border-primary-500/50 hover:scale-[1.03]'}`}
-      style={{ contentVisibility: 'auto', containIntrinsicSize: 'auto 140px' }}
+      style={{ contentVisibility: 'auto', containIntrinsicSize: 'auto var(--gallery-card-h, 140px)' }}
       title={`${book.name_zh}${genres.length ? `（${genres.join('、')}）` : ''}${volumes > 1 ? ` · ${volumes} 卷` : ''}\nAlt+点击直接阅读`}
     >
       <div className="aspect-square relative flex items-center justify-center p-2" style={bgStyle}>
         {book.image
-          ? <BookGalleryImage filename={book.image} />
+          ? <BookGalleryImage filename={book.image} imgWidth={imgWidth} />
           : <ImageOff className="w-6 h-6 text-surface-500" />}
 
         {/* 卷数角标 */}
@@ -655,11 +669,6 @@ export const BookGalleryCard = memo(function BookGalleryCard({
             {volumes} 卷
           </div>
         )}
-
-        {/* 图鉴收录标识 */}
-        {book.illustrated ? (
-          <span className="absolute top-1 left-1 w-2 h-2 rounded-full bg-primary-400/90 shadow" title="收录进游戏内图鉴" />
-        ) : null}
 
         {/* 正文缺口提示 */}
         {missingBody && (

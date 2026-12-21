@@ -13,18 +13,24 @@ import {
   FolderOpen, RefreshCw, Database, AlertTriangle, CheckCircle2,
   Palette, Type, Image, Upload, Settings, ChevronRight, Sparkles, Paintbrush,
   Wrench, Download, Upload as UploadIcon, FileCode, ShieldAlert,
-  LayoutList, LayoutGrid, List, Info, Images, HardDrive, Save, Pencil, Trash2, Shirt, X, Shield, Plus
+  LayoutList, LayoutGrid, List, Info, Images, HardDrive, Save, Pencil, Trash2, Shirt, X, Shield, Plus,
+  ScrollText, Activity, Smartphone, Play, Square, Loader2, Package,
 } from 'lucide-react'
 import { PRESET_COLORS, getColorPresets, loadColorPresets, saveColorPresets, resetColorPresets, COLOR_PRESETS_CHANGED } from '../utils/colorMarkup'
 import ColorPicker from '../components/ColorPicker'
+import LiquidGlassSettings from '../components/LiquidGlassSettings'
+import CardOpenPanel from '../components/CardOpenPanel'
+import SoftwareChangelogModal from '../components/SoftwareChangelogModal'
+import CrawlSourceBadge from '../components/CrawlSourceBadge'
+import DataTrackingPanel from '../components/DataTrackingPanel'
 
 // ── Module definitions ──────────────────────────────────────────────
 const MODULES = [
   { key: 'general', label: '通用', icon: Settings, desc: '数据库位置、基准数据更新与图包管理' },
-  { key: 'appearance', label: '外观', icon: Sparkles, desc: '颜色主题与默认视图模式' },
+  { key: 'appearance', label: '外观', icon: Sparkles, desc: '颜色主题、全局液态玻璃、打开动画与默认视图' },
   { key: 'color-presets', label: '颜色', icon: Palette, desc: '自定义元素颜色与字体颜色忽略' },
-  { key: 'version', label: '版本信息', icon: Info, desc: '查看软件版本与检查更新' },
-  { key: 'advanced', label: '高级', icon: Wrench, desc: '开发者模式、备份导入与种子数据管理' },
+  { key: 'version', label: '版本信息', icon: Info, desc: '查看软件版本、更新日志与检查更新' },
+  { key: 'advanced', label: '高级', icon: Wrench, desc: '开发者模式、数据追踪、备份导入与种子数据管理' },
 ]
 
 // ── General Module ──────────────────────────────────────────────────
@@ -48,7 +54,7 @@ const PAGE_OPTIONS = [
   { path: '/characters', label: '角色' },
   { path: '/weapons', label: '武器' },
   { path: '/artifacts', label: '圣遗物' },
-  { path: '/materials', label: '材料' },
+  { path: '/materials', label: '背包' },
   { path: '/foods', label: '食物' },
   { path: '/wishes', label: '祈愿' },
   { path: '/challenges', label: '挑战' },
@@ -485,6 +491,7 @@ function GeneralModule() {
             <p className="text-xs text-surface-400 mt-0.5">
               更新基准数据，不会更改用户修改的数据
             </p>
+            <CrawlSourceBadge sources="bundledSeed" variant="plain" prefix="数据源" className="mt-1" />
           </div>
         </button>
       </div>
@@ -610,6 +617,7 @@ function GeneralModule() {
         {/* 下载完整图包 */}
         <div className="border-t border-surface-700 pt-4 space-y-2">
           <p className="text-xs text-surface-400">下载完整图包</p>
+          <CrawlSourceBadge sources="jsdelivr" variant="plain" prefix="数据源" />
           <div className="flex gap-2">
             <button onClick={() => handleDownloadFullPack('medium')} disabled={loading}
               className="flex-1 px-3 py-2 rounded-lg text-xs font-medium bg-surface-800/60 border border-surface-700 text-surface-300 hover:text-white hover:border-surface-500 disabled:opacity-50 transition-colors">
@@ -1078,7 +1086,7 @@ function AppIconSection() {
 function AppearanceModule() {
   const { theme, setTheme, themes, customColors, updateCustomColors, savedThemes, saveNewTheme, renameSavedTheme, editSavedThemeColors, deleteSavedTheme, applySavedTheme } = useTheme()
   const { dbPath, query } = useDb()
-  const DEFAULT_VIEWS = { characters: 'gallery', weapons: 'gallery', artifacts: 'gallery', materials: 'gallery', foods: 'gallery', wishes: 'images' }
+  const DEFAULT_VIEWS = { characters: 'gallery', weapons: 'gallery', artifacts: 'gallery', materials: 'gallery', foods: 'gallery', wishes: 'images', perilous: 'card' }
   const [viewDefaults, setViewDefaults] = useState(DEFAULT_VIEWS)
   const [message, setMessage] = useState(null)
   const [saveAsName, setSaveAsName] = useState('')       // 保存方案名称
@@ -1181,7 +1189,7 @@ function AppearanceModule() {
     { key: 'characters', label: '角色' },
     { key: 'weapons', label: '武器' },
     { key: 'artifacts', label: '圣遗物' },
-    { key: 'materials', label: '材料' },
+    { key: 'materials', label: '背包' },
     { key: 'foods', label: '食物' },
   ]
 
@@ -1370,6 +1378,9 @@ function AppearanceModule() {
         </div>
       )}
 
+      {/* ── 液态玻璃统一入口（界面 / 终端 / 角色卡） ── */}
+      <LiquidGlassSettings />
+
       {/* ── 应用图标 ── */}
       <AppIconSection />
 
@@ -1395,13 +1406,16 @@ function AppearanceModule() {
         {batchLoading && <p className="text-xs text-surface-400 text-center">处理中...</p>}
       </div>
 
+
+      <CardOpenPanel />
+
       {/* ── Default view mode ── */}
       <div className="bg-surface-900/60 border border-surface-800 rounded-xl p-5 space-y-4">
         <div className="flex items-center gap-3">
           <LayoutGrid className="w-5 h-5 text-primary-400 flex-shrink-0" />
           <div className="flex-1">
             <p className="text-sm font-medium">默认视图模式</p>
-            <p className="text-xs text-surface-400 mt-0.5">设置各板块进入时默认显示列表还是画廊</p>
+            <p className="text-xs text-surface-400 mt-0.5">设置各板块进入时默认显示列表、画廊或其他视图</p>
           </div>
         </div>
         <div className="space-y-3">
@@ -1435,6 +1449,24 @@ function AppearanceModule() {
               </div>
             </div>
           ))}
+          {/* 幽境危战：卡片 / 缩略图 / 索引（挑战板块自己的三视图） */}
+          <div className="flex items-center justify-between p-3 rounded-lg bg-surface-800/40 border border-surface-700">
+            <span className="text-sm text-surface-200">幽境危战</span>
+            <div className="flex items-center rounded-lg bg-surface-700 border border-surface-600 p-0.5">
+              {[['card', '卡片'], ['thumb', '缩略图'], ['index', '索引']].map(([value, label]) => (
+                <button
+                  key={value}
+                  type="button"
+                  aria-pressed={viewDefaults.perilous === value}
+                  onClick={() => setViewMode('perilous', value)}
+                  className={`px-3 py-1.5 rounded-md text-xs transition-colors
+                    ${viewDefaults.perilous === value ? 'bg-surface-600 text-white' : 'text-surface-400 hover:text-surface-200'}`}
+                >
+                  {label}
+                </button>
+              ))}
+            </div>
+          </div>
           {/* 祈愿板块：卡池图 vs 详情（独立于列表/画廊） */}
           <div className="flex items-center justify-between p-3 rounded-lg bg-surface-800/40 border border-surface-700">
             <span className="text-sm text-surface-200">祈愿</span>
@@ -1925,13 +1957,14 @@ function ColorPresetsModule() {
 function VersionInfoModule() {
   const { devMode } = useDb()
   const [appVersion, setAppVersion] = useState('1.0')
-  const [dataVersion, setDataVersion] = useState('6.7.0')
+  const [dataVersion, setDataVersion] = useState('')
   const [autoCheck, setAutoCheck] = useState(false)
   const [checkResult, setCheckResult] = useState('')
   const [versionTag, setVersionTag] = useState('')      // '' | 'beta' | 自定义
   const [customTag, setCustomTag] = useState('')
   const [tagMode, setTagMode] = useState('preset')      // 'preset' | 'custom'
   const [tagLoaded, setTagLoaded] = useState(false)      // 是否已从配置加载完毕
+  const [changelogOpen, setChangelogOpen] = useState(false)
 
   useEffect(() => {
     loadVersionInfo()
@@ -2074,10 +2107,28 @@ function VersionInfoModule() {
           <Database className="w-5 h-5 text-primary-400 flex-shrink-0" />
           <div>
             <p className="text-sm font-medium">数据版本</p>
-            <p className="text-xs text-surface-400 mt-0.5">当前数据库种子数据版本</p>
+            <p className="text-xs text-surface-400 mt-0.5">当前游戏数据源（nanoka）版本</p>
           </div>
-          <span className="ml-auto text-sm font-semibold text-surface-300">{dataVersion}</span>
+          <span className="ml-auto text-sm font-semibold text-surface-300">{dataVersion || '读取中…'}</span>
         </div>
+
+        {/* 软件更新 Changelog：内容来自仓库根目录 CHANGELOG.md，应用内不再维护第二份 */}
+        <button
+          type="button"
+          onClick={() => setChangelogOpen(true)}
+          className="group flex w-full items-center gap-3 rounded-xl border border-surface-700/70 bg-surface-800/35 p-3 text-left transition-colors hover:border-primary-500/40 hover:bg-primary-500/5"
+        >
+          <span className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg bg-primary-500/10 text-primary-300 group-hover:bg-primary-500/15">
+            <ScrollText className="h-5 w-5" />
+          </span>
+          <span className="min-w-0">
+            <span className="block text-sm font-medium text-surface-200">软件更新 Changelog</span>
+            <span className="mt-0.5 block text-xs text-surface-400">
+              从 initial commit 到 {displayVersion} 的全部用户可见改动
+            </span>
+          </span>
+          <ChevronRight className="ml-auto h-4 w-4 shrink-0 text-surface-500 transition-transform group-hover:translate-x-0.5 group-hover:text-primary-400" />
+        </button>
         <button onClick={() => window.electronAPI?.openExternal('https://github.com/ParteaDream/SilverMoon-Terminal')}
           className="inline-flex items-center gap-2 px-3 py-1.5 rounded-lg text-xs bg-surface-800/60 border border-surface-700 text-surface-300 hover:text-white hover:border-surface-500 transition-colors">
           <svg className="w-4 h-4" viewBox="0 0 24 24" fill="currentColor"><path d="M12 0c-6.626 0-12 5.373-12 12 0 5.302 3.438 9.8 8.207 11.387.599.111.793-.261.793-.577v-2.234c-3.338.726-4.033-1.416-4.033-1.416-.546-1.387-1.333-1.756-1.333-1.756-1.089-.745.083-.729.083-.729 1.205.084 1.839 1.237 1.839 1.237 1.07 1.834 2.807 1.304 3.492.997.107-.775.418-1.305.762-1.604-2.665-.305-5.467-1.334-5.467-5.931 0-1.311.469-2.381 1.236-3.221-.124-.303-.535-1.524.117-3.176 0 0 1.008-.322 3.301 1.23.957-.266 1.983-.399 3.003-.404 1.02.005 2.047.138 3.006.404 2.291-1.552 3.297-1.23 3.297-1.23.653 1.653.242 2.874.118 3.176.77.84 1.235 1.911 1.235 3.221 0 4.609-2.807 5.624-5.479 5.921.43.372.823 1.102.823 2.222v3.293c0 .319.192.694.801.576 4.765-1.589 8.199-6.086 8.199-11.386 0-6.627-5.373-12-12-12z"/></svg>
@@ -2143,6 +2194,12 @@ function VersionInfoModule() {
           </p>
         </div>
       </div>
+
+      <SoftwareChangelogModal
+        open={changelogOpen}
+        onClose={() => setChangelogOpen(false)}
+        currentVersion={displayVersion}
+      />
     </div>
   )
 }
@@ -2156,9 +2213,72 @@ function AdvancedModule() {
   const [seedVersionInput, setSeedVersionInput] = useState('')
   const [seedVersionTag, setSeedVersionTag] = useState('')            // '' | 'pre' | 'STD' | 'extra'
   const [isComposing, setIsComposing] = useState(false)
+  const [dataTrackingOpen, setDataTrackingOpen] = useState(false)
   // M2：版本导出弹窗焦点管理
   const seedOv = useOverlay({ open: seedVersionModal, onClose: () => setSeedVersionModal(false), label: '输入新的数据版本号' })
   const seedInputRef = useRef(null)
+
+  // M3：iOS 查询版 IPA 生成
+  const [ipaInfo, setIpaInfo] = useState(null)
+  const [ipaBusy, setIpaBusy] = useState(false)
+  const [ipaLog, setIpaLog] = useState([])
+  const [ipaMessage, setIpaMessage] = useState(null)
+  const ipaLogBoxRef = useRef(null)
+
+  const refreshIpaInfo = async () => {
+    try {
+      const result = await window.electronAPI?.ipaBuildInfo?.()
+      if (result?.success && result.info) {
+        setIpaInfo(result.info)
+        setIpaBusy(Boolean(result.info.busy))
+      }
+    } catch (e) {
+      setIpaMessage({ type: 'error', text: e.message })
+    }
+  }
+
+  useEffect(() => {
+    const api = window.electronAPI
+    if (!api?.ipaBuildInfo) return undefined
+    let disposed = false
+    refreshIpaInfo()
+    const off = api.onIpaBuildProgress?.(event => {
+      if (disposed || !event) return
+      if (event.type === 'start') {
+        setIpaBusy(true)
+        setIpaLog([])
+        setIpaMessage(null)
+        return
+      }
+      if (event.type === 'log') {
+        setIpaLog(prev => [...prev.slice(-199), event])
+        return
+      }
+      if (event.type === 'cancelling') {
+        setIpaMessage({ type: 'info', text: '正在取消构建…' })
+        return
+      }
+      if (event.type === 'done') {
+        setIpaBusy(false)
+        if (event.info) setIpaInfo(event.info)
+        if (event.success) {
+          setIpaMessage({ type: 'success', text: `IPA 已生成（${formatSize(event.info?.ipaSize)}），可在 Finder 中查看或导出。` })
+        } else if (event.cancelled) {
+          setIpaMessage({ type: 'info', text: '已取消构建。' })
+        } else {
+          setIpaMessage({ type: 'error', text: event.error || 'IPA 构建失败，请查看构建日志。' })
+        }
+      }
+    })
+    return () => {
+      disposed = true
+      off?.()
+    }
+  }, [])
+
+  useEffect(() => {
+    if (ipaLogBoxRef.current) ipaLogBoxRef.current.scrollTop = ipaLogBoxRef.current.scrollHeight
+  }, [ipaLog.length])
 
   // Focus input when modal opens (more reliable than autoFocus on Windows)
   useEffect(() => {
@@ -2167,6 +2287,54 @@ function AdvancedModule() {
       return () => clearTimeout(timer)
     }
   }, [seedVersionModal])
+
+  async function handleIpaBuild() {
+    if (ipaBusy) return
+    setIpaLog([])
+    setIpaMessage(null)
+    setIpaBusy(true)
+    try {
+      const result = await window.electronAPI?.ipaBuild?.()
+      if (!result?.success) {
+        setIpaBusy(false)
+        setIpaMessage({ type: 'error', text: result?.error || '无法启动 IPA 构建。' })
+      }
+    } catch (e) {
+      setIpaBusy(false)
+      setIpaMessage({ type: 'error', text: e.message })
+    }
+  }
+
+  async function handleIpaCancel() {
+    try {
+      const result = await window.electronAPI?.ipaBuildCancel?.()
+      if (!result?.success) setIpaMessage({ type: 'error', text: result?.error || '取消失败。' })
+    } catch (e) {
+      setIpaMessage({ type: 'error', text: e.message })
+    }
+  }
+
+  async function handleIpaExport() {
+    try {
+      const result = await window.electronAPI?.ipaExport?.()
+      if (result?.success) {
+        setIpaMessage({ type: 'success', text: `已导出到 ${result.path}` })
+      } else if (result?.message !== '已取消') {
+        setIpaMessage({ type: 'error', text: result?.error || '导出失败。' })
+      }
+    } catch (e) {
+      setIpaMessage({ type: 'error', text: e.message })
+    }
+  }
+
+  async function handleIpaReveal() {
+    try {
+      const result = await window.electronAPI?.ipaReveal?.()
+      if (!result?.success) setIpaMessage({ type: 'error', text: result?.error || '无法打开 Finder。' })
+    } catch (e) {
+      setIpaMessage({ type: 'error', text: e.message })
+    }
+  }
 
   async function handleBackup() {
     setLoading(true)
@@ -2197,7 +2365,8 @@ function AdvancedModule() {
       const result = await importDatabase()
       if (result.success) {
         const typeLabel = result.dbType === 'user' ? '用户数据库(user.db)' : '基准数据库(silvermoon_terminal.db)'
-        setMessage({ type: 'success', text: `${typeLabel}已导入，即将刷新...` })
+        const backupNote = result.backup ? `；导入前数据已自动备份为 ${result.backup}` : ''
+        setMessage({ type: 'success', text: `${typeLabel}已导入${backupNote}，即将刷新...` })
         setTimeout(() => window.location.reload(), 800)
       } else if (result.message === '已取消') {
         // 用户取消
@@ -2256,6 +2425,14 @@ function AdvancedModule() {
       setLoading(false)
     }
   }
+
+  const ipaStatus = ipaBusy
+    ? { label: '构建中', cls: 'border-primary-500/40 bg-primary-500/10 text-primary-300' }
+    : ipaInfo?.ipaExists
+      ? { label: '已有产物', cls: 'border-green-500/30 bg-green-500/10 text-green-400' }
+      : ipaInfo?.canBuild
+        ? { label: '可构建', cls: 'border-surface-600 bg-surface-800 text-surface-300' }
+        : { label: '不可用', cls: 'border-amber-500/30 bg-amber-500/10 text-amber-400' }
 
   return (
     <div className="space-y-6">
@@ -2326,6 +2503,142 @@ function AdvancedModule() {
           </label>
         </div>
       </div>
+
+      {/* 数据追踪 */}
+      <div className="bg-surface-900/60 border border-surface-800 rounded-xl p-5">
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+          <div className="flex items-center gap-3">
+            <Activity className="w-5 h-5 text-primary-400 flex-shrink-0" />
+            <div>
+              <p className="text-sm font-medium">数据追踪</p>
+              <p className="text-xs text-surface-400 mt-0.5">
+                一键检查角色、武器、剧情、卡池等数据源是否有新内容；只读检测，不修改数据
+              </p>
+            </div>
+          </div>
+          <button
+            onClick={() => setDataTrackingOpen(true)}
+            className="flex items-center justify-center gap-2 px-4 py-2 rounded-lg bg-primary-600
+              hover:bg-primary-500 text-white text-sm font-medium transition-colors flex-shrink-0"
+          >
+            <Activity className="w-4 h-4" />
+            打开数据追踪
+          </button>
+        </div>
+      </div>
+
+      <DataTrackingPanel isOpen={dataTrackingOpen} onClose={() => setDataTrackingOpen(false)} />
+
+      {/* iOS 查询版 IPA */}
+      {window.electronAPI?.ipaBuildInfo && (
+        <div className="bg-surface-900/60 border border-surface-800 rounded-xl p-5 space-y-4">
+          <div className="flex items-start gap-3">
+            <div className="w-10 h-10 rounded-lg bg-primary-500/10 flex items-center justify-center flex-shrink-0">
+              <Smartphone className="w-5 h-5 text-primary-400" />
+            </div>
+            <div className="flex-1 min-w-0">
+              <div className="flex items-center gap-2 flex-wrap">
+                <p className="text-sm font-medium">iOS 查询版 IPA</p>
+                <span className={`text-[10px] px-2 py-0.5 rounded-full border ${ipaStatus.cls}`}>
+                  {ipaStatus.label}
+                </span>
+              </div>
+              <p className="text-xs text-surface-400 mt-0.5">
+                将移动端查询版打包为未签名 IPA，包含全部查询板块与本地图包。需要 macOS + Xcode，通常 1–3 分钟。
+              </p>
+              {ipaInfo?.ipaExists ? (
+                <p className="text-[11px] text-surface-500 mt-1">
+                  当前产物 {formatSize(ipaInfo.ipaSize)}
+                  {ipaInfo.ipaModified ? ` · ${new Date(ipaInfo.ipaModified).toLocaleString('zh-CN')}` : ''}
+                </p>
+              ) : null}
+            </div>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              onClick={handleIpaBuild}
+              disabled={ipaBusy || !ipaInfo?.canBuild}
+              className="flex items-center gap-2 px-4 py-2 rounded-lg bg-primary-600 hover:bg-primary-500
+                text-white text-sm font-medium transition-colors disabled:opacity-40 disabled:cursor-not-allowed"
+            >
+              {ipaBusy ? <Loader2 className="w-4 h-4 animate-spin" /> : <Play className="w-4 h-4" />}
+              {ipaBusy ? '生成中…' : '生成 IPA'}
+            </button>
+            {ipaBusy && (
+              <button
+                onClick={handleIpaCancel}
+                className="flex items-center gap-2 px-4 py-2 rounded-lg bg-surface-800 border border-surface-600
+                  hover:bg-red-500/10 hover:border-red-500/30 text-surface-200 text-sm transition-colors"
+              >
+                <Square className="w-4 h-4" />
+                取消
+              </button>
+            )}
+            <button
+              onClick={handleIpaExport}
+              disabled={ipaBusy || !ipaInfo?.ipaExists}
+              className="flex items-center gap-2 px-4 py-2 rounded-lg bg-surface-800 border border-surface-600
+                hover:bg-surface-700 text-surface-200 text-sm transition-colors disabled:opacity-40 disabled:cursor-not-allowed"
+            >
+              <Package className="w-4 h-4" />
+              导出 IPA…
+            </button>
+            <button
+              onClick={handleIpaReveal}
+              disabled={!ipaInfo?.ipaExists}
+              className="flex items-center gap-2 px-4 py-2 rounded-lg bg-surface-800 border border-surface-600
+                hover:bg-surface-700 text-surface-200 text-sm transition-colors disabled:opacity-40 disabled:cursor-not-allowed"
+            >
+              <FolderOpen className="w-4 h-4" />
+              在 Finder 中显示
+            </button>
+            <button
+              onClick={refreshIpaInfo}
+              disabled={ipaBusy}
+              title="刷新状态"
+              className="flex items-center justify-center w-9 h-9 rounded-lg bg-surface-800 border border-surface-600
+                hover:bg-surface-700 text-surface-300 transition-colors disabled:opacity-40"
+            >
+              <RefreshCw className="w-4 h-4" />
+            </button>
+          </div>
+
+          {ipaInfo?.reason && (
+            <p className="text-xs text-amber-400/90 bg-amber-500/5 border border-amber-500/20 rounded-lg px-3 py-2">
+              {ipaInfo.reason}
+            </p>
+          )}
+
+          {ipaMessage && (
+            <p className={`text-xs rounded-lg px-3 py-2 border ${
+              ipaMessage.type === 'success'
+                ? 'text-green-400 bg-green-500/5 border-green-500/20'
+                : ipaMessage.type === 'info'
+                  ? 'text-primary-300 bg-primary-500/5 border-primary-500/20'
+                  : 'text-red-400 bg-red-500/5 border-red-500/20'
+            }`}>
+              {ipaMessage.text}
+            </p>
+          )}
+
+          {ipaLog.length > 0 && (
+            <pre
+              ref={ipaLogBoxRef}
+              className="max-h-44 overflow-auto rounded-lg bg-surface-950/70 border border-surface-800 p-3
+                text-[11px] leading-relaxed text-surface-300 whitespace-pre-wrap font-mono"
+            >
+              {ipaLog.map((line, index) => (
+                <div key={index} className={line.stream === 'err' ? 'text-red-400' : ''}>{line.text}</div>
+              ))}
+            </pre>
+          )}
+
+          <p className="text-[11px] text-surface-500">
+            生成的 IPA 使用 ad-hoc 签名，不能直接安装到 iPhone；请用 Sideloadly / AltStore 重签，或在 Xcode 中选择自己的 Team 运行。
+          </p>
+        </div>
+      )}
 
       {/* Database Operations */}
       <div className="bg-surface-900/60 border border-surface-800 rounded-xl p-5 space-y-3">
@@ -2529,6 +2842,18 @@ export default function SettingsPage() {
   // 持久化当前模块选择（会话内记住，重启时不读取）
   useEffect(() => { try { localStorage.setItem('settings_active_module', activeModule) } catch (_) {} }, [activeModule])
 
+  // 已经在设置页时从全局搜索跳到另一个模块（只改 query，不重新挂载）：
+  // 上面的 useState 只读一次初始值，这里跟随 module 参数变化。
+  const moduleParam = searchParams.get('module')
+  useEffect(() => {
+    if (!moduleParam) return
+    if (!MODULES.some(m => m.key === moduleParam)) return
+    setActiveModule(moduleParam)
+    // 从全局搜索跳到另一个模块时回到页顶，避免落在上一模块的滚动位置中间
+    const main = getScroller()
+    if (main) main.scrollTop = 0
+  }, [moduleParam])
+
   // ── 挂载：返回则恢复滚动位置，从侧栏进入则置顶 ──
   useEffect(() => {
     if (!shouldRestore()) {
@@ -2559,7 +2884,7 @@ export default function SettingsPage() {
   return (
     <div className="flex h-full animate-fade-in">
       {/* ── Left: Module List ── */}
-      <aside className="w-56 flex-shrink-0 border-r border-surface-800 bg-surface-950/50 p-4 space-y-1">
+      <aside data-help-target="settings-modules" className="w-56 flex-shrink-0 border-r border-surface-800 bg-surface-950/50 p-4 space-y-1">
         <h2 className="text-xs font-semibold text-surface-500 uppercase tracking-wider mb-3 px-2">
           设置
         </h2>

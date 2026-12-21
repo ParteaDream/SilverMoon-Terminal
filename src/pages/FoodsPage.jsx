@@ -1,9 +1,14 @@
 import { useState, useEffect, useRef, memo, useMemo, useCallback } from 'react'
+import { useParams } from 'react-router-dom'
 import { useDb } from '../context/DbContext'
-import { useNav } from '../context/NavContext'
 import { loadPageStateSync } from '../utils/pageStateStore'
 import { useScrollMemory } from '../hooks/useScrollMemory'
-import { getScroller } from '../utils/scrollMemory.mjs'
+import useSplitDetail from '../hooks/useSplitDetail'
+import { gridCols, useListColumns, LIST_COLS_VAR } from '../hooks/useElementWidth'
+import useGallerySize from '../hooks/useGallerySize'
+import GallerySizeControl from '../components/GallerySizeControl'
+import SplitDetail from '../components/SplitDetail'
+import { FoodDetailPanel } from './FoodDetailPage'
 import { useLazyImage, bumpLazyRevision } from '../hooks/useLazyImage'
 import DataTable, { useSortFilter, SortBar, FilterBar } from '../components/DataTable'
 import SearchBar from '../components/SearchBar'
@@ -68,7 +73,8 @@ function countByFoodId(rows) {
 
 export default function FoodsPage() {
   const { query } = useDb()
-  const { push } = useNav()
+  // /foods/:id 深链（跨板块跳转、"上一步"回来）时用它决定详情栏打开哪一条
+  const routeId = useParams().id
   const [foods, setFoods] = useState([])
 
   // 上一次离开时保存的页面状态（同步可读）：视图模式、搜索词、排序、筛选
@@ -92,17 +98,18 @@ export default function FoodsPage() {
   // ── 滚动位置记忆 ──
   // stateRef 里的字段会随滚动快照一起落盘；sortKeys/filters/showFilters 由下面
   // 每次渲染赋值（useSortFilter 之后），保证「点开条目 → 返回」时排序与筛选不丢。
+  // 两栏布局后列表自成一栏滚动容器，快照必须落在它身上（<main> 不再滚动）。
+  const listScrollRef = useRef(null)
   const stateRef = useRef({ viewMode, search })
   const { restoring, readSaved, restore, saveNow, shouldRestore } = useScrollMemory('foods', {
     getState: () => stateRef.current,
+    scrollerRef: listScrollRef,
   })
-  const pushRef = useRef(push)
-  pushRef.current = push
 
   useEffect(() => {
     if (!shouldRestore()) {
       // 从侧栏重新进入板块：回到干净状态（视图模式跟随全局默认，排序与筛选清空）
-      const main = getScroller()
+      const main = listScrollRef.current
       if (main) main.scrollTop = 0
       try {
         const defs = JSON.parse(localStorage.getItem('default_view_mode') || '{}')
@@ -164,9 +171,12 @@ export default function FoodsPage() {
     await refreshFromDb()
   }
 
+  // 详情不再跳页：点卡片只把右侧详情栏切到这一条。
+  // saveNow 保留（离开列表前把滚动快照落盘），引用必须稳定，否则 memo 卡片全部重渲。
+  const splitRef = useRef(null)
   const navigateToDetail = useCallback((id) => {
     saveNow()
-    pushRef.current(`/foods/${id}`)
+    splitRef.current?.setActiveId(id)
   }, [saveNow])
 
   const handleCardContextMenu = useCallback((e, food) => {
@@ -306,6 +316,29 @@ export default function FoodsPage() {
 
   stateRef.current = { viewMode, search, sortKeys, filters, showFilters }
 
+  // ── 两栏布局：左列表 + 右详情栏 ──
+  const split = useSplitDetail({
+    storageKey: 'foods',
+    items: processed,
+    initialId: routeId,
+    enabled: !restoring,
+    listRef: listScrollRef,
+  })
+
+  // 画廊卡片大小：默认最小格宽 150px（基准库 settings.gallery_card_size 可调）× 本机缩放；
+  // Ctrl+滚轮绑在左列滚动容器上 —— 指针在列表里就能缩放（见 hooks/useGallerySize.js）
+  const gallery = useGallerySize('foods', {
+    min: 150, gap: 8, max: 12, minCols: 2, wheelRef: split.listRef, imageBase: 256,
+  })
+
+  // 左列列数：写进左列滚动容器（--list-cols），画廊网格用 gridCols(cols, gallery.opts, LIST_COLS_VAR) 消费；
+  // 写入发生在 ResizeObserver 回调里（paint 之前），所以本页打开/详情栏开合时不会闪一帧
+  const cols = useListColumns({ ref: split.listRef, opts: gallery.opts })
+  splitRef.current = split
+
+  // 标题取全量数据里的那条：被筛掉时详情栏标题不该跟着消失
+  const activeFood = split.activeId != null ? foods.find(f => f.id === split.activeId) : null
+
   // ── 增删改 ──
   function openAdd() {
     setEditing(null)
@@ -363,8 +396,16 @@ export default function FoodsPage() {
   const allSelected = processed.length > 0 && processed.every(r => selected.has(r.id))
 
   return (
-    <div className={`p-6 ${restoring ? 'opacity-0' : 'opacity-100'} transition-opacity duration-100`}>
-      <div className="flex items-center justify-between mb-4 flex-wrap gap-3">
+    <>
+    <SplitDetail
+      state={split}
+      storageKey="foods"
+      className="gap-3 p-6"
+      detailTitle={activeFood?.name_zh || '食物详情'}
+      detail={<FoodDetailPanel id={split.activeId} />}
+      list={(listWidth) => (
+      <div className={restoring ? 'opacity-0' : 'opacity-100 transition-opacity duration-100'}>
+      <div className="flex flex-wrap items-center justify-between gap-y-2 mb-4">
         <div>
           <h1 className="text-lg font-semibold tracking-tight flex items-center gap-2">
             <UtensilsCrossed className="w-4 h-4 text-primary-400" />食物
@@ -385,6 +426,8 @@ export default function FoodsPage() {
               <LayoutGrid className="w-3.5 h-3.5" />
             </button>
           </div>
+
+          {viewMode === 'gallery' && <GallerySizeControl {...gallery} />}
 
           <SearchBar value={search} onChange={setSearch} placeholder="搜索食物、角色..." />
 
@@ -451,11 +494,14 @@ export default function FoodsPage() {
           onRowContextMenu={handleRowContextMenu} itemIdKey="id"
         />
       ) : (
-        <div className="grid grid-cols-3 sm:grid-cols-4 md:grid-cols-6 lg:grid-cols-8 xl:grid-cols-10 2xl:grid-cols-12 gap-2">
+        // 画廊列数按左列实测宽度算：两栏布局后视口断点（sm:/md:/lg:）会对不上列表实际宽度
+        // 列数走 CSS 变量（gridCols）：详情栏开合改变列表宽度的同一帧就重排列数，不会先闪一帧
+        <div className="grid gap-2" style={{ gridTemplateColumns: gridCols(cols, gallery.opts, LIST_COLS_VAR), '--gallery-card-h': `${gallery.cardHeight}px` }}>
           {processed.map(f => (
             <FoodGalleryCard
               key={f.id}
               food={f}
+              imgWidth={gallery.imgWidth}
               showCharTag={searchActive}
               selectMode={selectMode}
               checked={selected.has(f.id)}
@@ -467,12 +513,16 @@ export default function FoodsPage() {
           {processed.length === 0 && (
             <div className="col-span-full py-16 text-center text-surface-500 text-sm">
               {foods.length === 0
-                ? '暂无食物数据，点击右上角「查漏补缺」从 nanoka 拉取全部食物'
+                ? '暂无食物数据，点击右上角「查漏补缺」从 nanoka / bilibili wiki 拉取全部食物'
                 : '没有匹配筛选条件的结果'}
             </div>
           )}
         </div>
       )}
+
+      </div>
+      )}
+    />
 
       {/* 多选浮动操作条 */}
       {selectMode && (
@@ -540,7 +590,7 @@ export default function FoodsPage() {
       )}
       {contextMenu && <div className="fixed inset-0 z-[299]" onClick={() => setContextMenu(null)} onContextMenu={e => { e.preventDefault(); setContextMenu(null) }} />}
 
-    </div>
+    </>
   )
 }
 
@@ -607,8 +657,8 @@ function FoodThumb({ food }) {
   )
 }
 
-function FoodGalleryThumb({ filename, filter }) {
-  const { ref, src } = useLazyImage(filename, 256)
+function FoodGalleryThumb({ filename, filter, imgWidth = 256 }) {
+  const { ref, src } = useLazyImage(filename, imgWidth)
   // 必须用绝对定位给出确定的宽高：按百分比撑高的容器在 aspect-square 父级里
   // 会算成 0×0，而 useLazyImage 明确跳过 0×0 元素（图片永远不会加载）。
   return (
@@ -619,7 +669,7 @@ function FoodGalleryThumb({ filename, filter }) {
 }
 
 export const FoodGalleryCard = memo(function FoodGalleryCard({
-  food, showCharTag, selectMode, checked, onToggleSelect, onNavigate, onContextMenu,
+  food, imgWidth, showCharTag, selectMode, checked, onToggleSelect, onNavigate, onContextMenu,
 }) {
   const bgStyle = RARITY_BG_STYLES[food.rarity || 1]
   const hasVariants = (food.variant_count || 1) >= 3
@@ -639,12 +689,12 @@ export const FoodGalleryCard = memo(function FoodGalleryCard({
       onContextMenu={(e) => onContextMenu(e, food)}
       className={`group relative rounded-xl overflow-hidden border bg-surface-800/50 transition-all duration-200 cursor-pointer
         ${checked ? 'border-primary-500 ring-2 ring-primary-500/40' : 'border-surface-700/50 hover:border-primary-500/50 hover:scale-[1.03]'}`}
-      style={{ contentVisibility: 'auto', containIntrinsicSize: 'auto 140px' }}
+      style={{ contentVisibility: 'auto', containIntrinsicSize: 'auto var(--gallery-card-h, 140px)' }}
       title={`${food.name_zh}${hasVariants ? '（三形态）' : ''}`}
     >
       <div className="aspect-square relative flex items-center justify-center p-1.5" style={bgStyle}>
         {food.image
-          ? <FoodGalleryThumb filename={food.image} filter={meta.filter} />
+          ? <FoodGalleryThumb filename={food.image} filter={meta.filter} imgWidth={imgWidth} />
           : <ImageOff className="w-6 h-6 text-surface-500" />}
 
         {/* 三形态标识 */}

@@ -10,7 +10,7 @@
 //     帮助改 F1；标点键绑定一律附 e.code 物理匹配（兼容中英文输入法）
 //   · 无修饰单键：[/] 后退前进、/ 搜索、F1 帮助、Home/End/PageUp/PageDown 滚动
 // ═════════════════════════════════════════════════════════════════
-import { useState } from 'react'
+import { useEffect, useState } from 'react'
 import { useNav } from '../context/NavContext'
 import { useShortcut } from '../context/ShortcutContext'
 import { scrollMainByKey, focusPageSearch, focusSidebarControl } from '../utils/pageKeyboard'
@@ -23,6 +23,14 @@ const SCROLL_KEYS = ['home', 'end', 'pageup', 'pagedown']
 export default function AppShortcuts() {
   const { goBack, goForward, canGoBack, canGoForward } = useNav()
   const [helpOpen, setHelpOpen] = useState(false)
+
+  // 设置快捷轮盘里的「快捷键」入口：轮盘在 Sidebar 里，浮层状态在这里，
+  // 用一个轻量事件把两边接起来，避免把两棵子树都提升到 App 级 context。
+  useEffect(() => {
+    const open = () => setHelpOpen(true)
+    window.addEventListener('open-keyboard-help', open)
+    return () => window.removeEventListener('open-keyboard-help', open)
+  }, [])
 
   // 后退 / 前进：物理键 [ ]（中文输入法下 e.key 可能变化，e.code 稳定）
   useShortcut('app.back', {
@@ -68,6 +76,7 @@ export default function AppShortcuts() {
       const el = document.activeElement
       if (!el || el.nodeType !== 1) return true
       if (el.closest && el.closest('aside')) return false
+      if (el.closest && el.closest('[data-reader-root]')) return false
       const tag = String(el.tagName || '').toUpperCase()
       if (tag === 'TEXTAREA' || tag === 'SELECT') return false
       if (el.isContentEditable) return false

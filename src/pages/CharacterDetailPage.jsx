@@ -9,17 +9,34 @@ import { useImageDrag } from '../hooks/useImageDrag'
 import { useDetailScroll } from '../hooks/useDetailState'
 import {
   ArrowLeft, Star, Edit3, Plus, Trash2, Image, ChevronDown, ChevronRight, X,
-  Zap, BookOpen, Crown, Sparkles, User, Info, MapPin, Calendar, Sword, Shirt, UtensilsCrossed, FileText, FlaskConical, Upload, CheckCircle2, Copy, GripVertical, ChefHat
+  Zap, BookOpen, Crown, Sparkles, User, Info, MapPin, Calendar, Sword, Shirt, UtensilsCrossed, FileText, FlaskConical, Upload, CheckCircle2, Copy, GripVertical, ChefHat, Download, Mic2, Quote, ExternalLink, Headphones,
+  Play, Pause, Loader2, SkipBack, SkipForward, HardDriveDownload
 } from 'lucide-react'
+import AutoGrid from '../components/AutoGrid'
 import EditModal, { FormInput, FormSelect, SearchSelect, ImagePicker } from '../components/EditModal'
 import ColoredText from '../components/ColoredText'
-import Reader from '../components/Reader'
+import { VoiceExpandButton } from '../components/VoiceExpandButton'
+import AudioProgressBar from '../components/AudioProgressBar'
+import VoiceVolumeControl from '../components/VoiceVolumeControl'
+import useVoiceVolume from '../hooks/useVoiceVolume'
 import Lightbox from '../components/Lightbox'
 import GalleryDropConfirm from '../components/GalleryDropConfirm'
 import ColorTextInput from '../components/ColorTextInput'
+import CrawlSourceBadge from '../components/CrawlSourceBadge'
+import MaterialPhaseInfo from '../components/MaterialPhaseInfo'
 import { ELEM_ID_TO_SETTINGS_INDEX, stripFormatting } from '../utils/colorMarkup'
 import { findCharacterDish, findCharacterDishPrototype } from '../utils/dishLinks'
+import { ShareButton, useShareCard } from '../components/ShareCard'
+import SkillExportModal from '../components/SkillExportModal'
+import { buildCharacterShareSpec } from '../utils/shareCardSpecs.mjs'
+import { buildSkillExportItems } from '../utils/tableExport.mjs'
 import { FOOD_TYPES, FOOD_TYPE_STYLE } from '../utils/foodMeta'
+import { plainText } from '../utils/globalSearch.mjs'
+import { buildVoiceAudioIndex, cleanVoiceText, findVoiceAudio, formatAudioTime, makeVoiceDownloadKey, normalizeVoiceTitle, VOICE_LANGUAGES } from '../utils/voiceAudio.mjs'
+import { voiceToDownloadEntry, entryAudioCount } from '../utils/voiceDownload.mjs'
+import { textMatchesHighlight, useSearchHighlightPending } from '../utils/searchHighlight.mjs'
+import { formatBirthday, parseBirthday } from '../utils/birthdayCalendar.mjs'
+import { buildCharacterMaterialGroups } from '../utils/materialPhases.js'
 
 const ELEMENT_COLORS = {
   1: { bg: 'bg-red-500/10', text: 'text-red-400', border: 'border-red-500/20', glow: 'shadow-red-500/10' },
@@ -31,12 +48,14 @@ const ELEMENT_COLORS = {
   7: { bg: 'bg-yellow-500/10', text: 'text-yellow-400', border: 'border-yellow-500/20', glow: 'shadow-yellow-500/10' },
 }
 
+
 const SECTION_LABELS = {
   info: '基本信息',
   talents: '天赋技能',
   constellations: '命之座',
   materials: '培养素材',
   lore: '角色故事',
+  voices: '角色语音',
   outfits: '衣装',
   dish: '特殊料理',
   namecard: '名片',
@@ -82,7 +101,8 @@ function CharacterDetailContent() {
   const { query, importImage } = useDb()
   const { backToList, consumeBackToList, push } = useNav()
   const { saveNow } = usePageMemory()
-  const { launchTrainCalc } = useTerminal()
+  const { launchTrainCalc, launchBirthday, launchReader, launchYouyi } = useTerminal()
+  const share = useShareCard()
   const [character, setCharacter] = useState(null)
   const [elements, setElements] = useState([])
   const [weaponTypes, setWeaponTypes] = useState([])
@@ -91,15 +111,17 @@ function CharacterDetailContent() {
   const [constellations, setConstellations] = useState([])
   const [outfits, setOutfits] = useState([])
   const [stories, setStories] = useState([])
+  const [voices, setVoices] = useState([])
+  const [voiceCategory, setVoiceCategory] = useState(null)
   const [ascMats, setAscMats] = useState([])
   const [talentMats, setTalentMats] = useState([])
   const [allMaterials, setAllMaterials] = useState([])
   const [loading, setLoading] = useState(true)
-  const defaultSections = { info: true, talents: true, constellations: true, materials: true, lore: true, outfits: true, dish: true, namecard: true, gallery: true }
+  const defaultSections = { info: true, talents: true, constellations: true, materials: true, lore: true, voices: true, outfits: true, dish: true, namecard: true, gallery: true }
   const [visible, setVisible] = useDetailState('sections', defaultSections)
   // 合并默认值：旧存档中缺失的 key 使用默认值（如新增的 namecard 默认为 true）
   const effectiveVisible = { ...defaultSections, ...visible }
-  const toggle = (key) => setVisible(prev => ({ ...prev, [key]: !prev[key] }))
+  const toggle = (key) => setVisible(prev => ({ ...prev, [key]: !(prev[key] ?? defaultSections[key]) }))
 
   // Edit modals
   const [editCharacter, setEditCharacter] = useState(false)
@@ -127,16 +149,158 @@ function CharacterDetailContent() {
   const [activeOutfitId, setActiveOutfitId] = useState(null)  // 当前激活的衣装 ID
   const [outfitDragOver, setOutfitDragOver] = useState({})   // { [outfitId]: true } — 衣装卡片的拖放高亮
   const [storyPreview, setStoryPreview] = useState(null)       // 衣装故事预览
-  const [readerOpen, setReaderOpen] = useState(false)           // 角色故事阅读器
+  const [voiceAudio, setVoiceAudio] = useState(null)             // 米游社观测枢音频表（单角色）
+  const [voiceAudioStatus, setVoiceAudioStatus] = useState('idle') // idle | loading | ready | missing | error
+  const [downloadedKeys, setDownloadedKeys] = useState(() => new Set())
+  const [miniLang, setMiniLang] = useState(() => {
+    try { return localStorage.getItem('voiceAudioLang') || 'zh' } catch (_) { return 'zh' }
+  })
+  const [miniCurrentId, setMiniCurrentId] = useState(null)
+  const [miniPlaying, setMiniPlaying] = useState(false)
+  const [miniLoading, setMiniLoading] = useState(false)
+  const [miniTime, setMiniTime] = useState(0)
+  const [miniDuration, setMiniDuration] = useState(0)
+  const [miniError, setMiniError] = useState('')
+  const [miniNotice, setMiniNotice] = useState('')
+  const [miniDownloadingId, setMiniDownloadingId] = useState(null)
+  const [miniRemovingId, setMiniRemovingId] = useState(null)
+  const miniAudioRef = useRef(null)
+  const miniLoadedUrlRef = useRef('')
+  const miniSuppressErrorRef = useRef(false)
+  const miniVolume = useVoiceVolume(miniAudioRef)
+  const [skillExportOpen, setSkillExportOpen] = useState(false) // 技能倍率多选导出界面
   const [statLevel, setStatLevel] = useDetailState('statLevel', 90) // 属性查看等级: 80/90/95/100
   const [travelerElement, setTravelerElement] = useDetailState('travelerElement', null) // 旅行者当前选中的元素
+  const highlightPending = useSearchHighlightPending()
+  const highlightOutfitRef = useRef(null)
   useDetailScroll('character', id)  // 保存/恢复详情页滚动位置
 
-  // 角色故事 → 通用阅读器的章节结构（书籍板块共用同一套阅读器）
+  // 衣装故事只在「故事」预览弹窗里渲染。全局搜索命中衣装故事时先把它打开，
+  // 否则正文在页面上不存在，高亮/取景框自然找不到目标。
+  useEffect(() => {
+    if (!outfits.length || !highlightPending || highlightPending.category !== 'characters') return
+    if (highlightPending.route.split(/[?#]/)[0] !== `/characters/${id}`) return
+    if (highlightOutfitRef.current === highlightPending.token) return
+    const hit = outfits.find(o => textMatchesHighlight(plainText(o.story_zh), highlightPending.query))
+    if (!hit) return
+    highlightOutfitRef.current = highlightPending.token
+    setStoryPreview(hit)
+  }, [outfits, highlightPending, id])
+
+  // 全局搜索命中语音正文时，先切到对应分类，保证目标文字已经渲染出来
+  const highlightVoiceRef = useRef(0)
+  useEffect(() => {
+    if (!voices.length || !highlightPending || highlightPending.category !== 'characters') return
+    if (highlightPending.route.split(/[?#]/)[0] !== `/characters/${id}`) return
+    if (highlightVoiceRef.current === highlightPending.token) return
+    const hit = voices.find(v => textMatchesHighlight(plainText(`${v.title || ''} ${v.content || ''}`), highlightPending.query))
+    if (!hit) return
+    highlightVoiceRef.current = highlightPending.token
+    setVoiceCategory(hit.category)
+    setVisible(prev => ({ ...prev, voices: true }))
+  }, [voices, highlightPending, id, setVisible])
+
+  // 角色故事 → 阅览小程序的章节结构
   const storyChapters = useMemo(
     () => stories.map(s => ({ id: s.id, title: s.title_zh, content: s.content })),
     [stories]
   )
+
+  function openStoryReader() {
+    if (!storyChapters.length) return
+    launchReader({
+      title: character?.name_zh || '角色故事',
+      subtitle: `角色故事 · 共 ${storyChapters.length} 篇`,
+      progressKey: `character_${id}_story`,
+      emptyText: '暂无内容',
+      icon: <BookOpen className="w-4 h-4 text-primary-400 flex-shrink-0" />,
+      chapters: storyChapters,
+    }, location.pathname)
+  }
+
+  // 语音音频表按角色名从主进程的构建期种子读取；失败时不影响文字展示。
+  useEffect(() => {
+    const name = character?.name_zh
+    if (!name || voices.length === 0) {
+      setVoiceAudio(null)
+      setVoiceAudioStatus('idle')
+      return undefined
+    }
+    let cancelled = false
+    setVoiceAudio(null)
+    setVoiceAudioStatus('loading')
+    const api = window.electronAPI?.getCharacterVoiceAudio
+    if (typeof api !== 'function') {
+      setVoiceAudio(null)
+      setVoiceAudioStatus('missing')
+      return undefined
+    }
+    Promise.resolve(api(name))
+      .then(result => {
+        if (cancelled) return
+        if (result?.success && result.data) {
+          setVoiceAudio(result.data)
+          setVoiceAudioStatus('ready')
+        } else {
+          setVoiceAudio(null)
+          setVoiceAudioStatus('missing')
+        }
+      })
+      .catch(err => {
+        if (cancelled) return
+        console.warn('getCharacterVoiceAudio failed:', err?.message || err)
+        setVoiceAudio(null)
+        setVoiceAudioStatus('error')
+      })
+    return () => { cancelled = true }
+  }, [character?.name_zh, voices.length])
+
+  // 把音频按「归一化标题」合并到现有文字语音上，不改数据库结构。
+  // 同标题可能对应多段不同音频（菈乌玛两个「早上好…」），按出现序号取。
+  const voicesWithAudio = useMemo(() => {
+    const index = voiceAudio ? buildVoiceAudioIndex(voiceAudio) : new Map()
+    const seen = new Map()
+    return voices.map(voice => {
+      const key = normalizeVoiceTitle(voice.title)
+      const occurrence = seen.get(key) || 0
+      seen.set(key, occurrence + 1)
+      const audio = index.size ? findVoiceAudio(index, voice.title, occurrence) : null
+      return {
+        ...voice,
+        ...(audio ? { audio } : {}),
+        occurrence,
+        downloadKey: makeVoiceDownloadKey(character?.id, voice.category, voice.title, occurrence),
+      }
+    })
+  }, [voices, voiceAudio, character?.id])
+
+  const refreshDownloadedKeys = useCallback(async () => {
+    const api = window.electronAPI?.getVoiceDownloads
+    if (typeof api !== 'function') return
+    try {
+      const result = await api()
+      if (result?.success) {
+        setDownloadedKeys(new Set((result.data?.entries || []).map(entry => entry.key)))
+      }
+    } catch (err) {
+      console.warn('getVoiceDownloads failed:', err?.message || err)
+    }
+  }, [])
+
+  useEffect(() => { refreshDownloadedKeys() }, [refreshDownloadedKeys])
+
+  // 当前语言没有音频时自动落到第一个可用语言。
+  useEffect(() => {
+    if (voicesWithAudio.some(v => v.audio?.[miniLang])) return
+    const first = VOICE_LANGUAGES.find(item => voicesWithAudio.some(v => v.audio?.[item.key]))
+    if (first) setMiniLang(first.key)
+  }, [voicesWithAudio, miniLang])
+
+  useEffect(() => {
+    if (!miniNotice) return undefined
+    const timer = setTimeout(() => setMiniNotice(''), 4000)
+    return () => clearTimeout(timer)
+  }, [miniNotice])
 
   // 挂载时加载数据（状态恢复由 useDetailState 的懒初始化自动处理）
   useEffect(() => {
@@ -166,6 +330,12 @@ function CharacterDetailContent() {
         strs = await query('SELECT * FROM character_stories WHERE character_id = ? ORDER BY sort_order', [id])
       } catch (e) {
         console.warn('character_stories table not available yet:', e.message)
+      }
+      let voiceRows = { data: [] }
+      try {
+        voiceRows = await query('SELECT * FROM character_voices WHERE character_id = ? ORDER BY sort_order, id', [id])
+      } catch (e) {
+        console.warn('character_voices table not available yet:', e.message)
       }
       let am = { data: [] }
       let tm = { data: [] }
@@ -254,6 +424,8 @@ function CharacterDetailContent() {
         }, 300)
       }
       setStories(strs.data || [])
+      setVoices(voiceRows.data || [])
+      setVoiceCategory(null)
       setAscMats(am.data || [])
       setTalentMats(tm.data || [])
       setAllMaterials(mats.data || [])
@@ -281,6 +453,7 @@ function CharacterDetailContent() {
           await query('UPDATE character_talents SET character_id = ? WHERE character_id = ?', [newId, oldId])
           await query('UPDATE character_outfits SET character_id = ? WHERE character_id = ?', [newId, oldId])
           await query('UPDATE character_stories SET character_id = ? WHERE character_id = ?', [newId, oldId])
+          await query('UPDATE character_voices SET character_id = ? WHERE character_id = ?', [newId, oldId])
           await query('UPDATE character_ascension_materials SET character_id = ? WHERE character_id = ?', [newId, oldId])
           await query('UPDATE character_talent_materials SET character_id = ? WHERE character_id = ?', [newId, oldId])
           await query('UPDATE wish_rate_ups SET item_id = ? WHERE item_id = ? AND item_type = ?', [newId, oldId, 'character'])
@@ -737,14 +910,297 @@ function CharacterDetailContent() {
   const wt = weaponTypes.find(w => w.id === character.weapon_type_id)
   const reg = regions.find(r => r.id === character.region_id)
   const elementName = elements.find(e => e.id === character.element_id)?.name_zh
+  const birthdayInfo = parseBirthday(character.birthday)
 
   // 旅行者：按当前元素过滤
   const isTraveler = character.character_type === 'traveler'
   const activeElem = (isTraveler && travelerElement) ? travelerElement : null
   const filteredTalents = activeElem ? talents.filter(t => t.element_id == null || t.element_id === activeElem) : talents
+  // 这里不能用 useMemo：组件在这之后还有 early return，Hook 数量会前后不一致
+  // 导出选择界面的顺序跟页面分组一致（普攻 → 战技 → 特殊固有 → 爆发）
+  const skillExportItems = buildSkillExportItems(
+    [...filteredTalents].sort((a, b) => TALENT_TYPE_ORDER.indexOf(a.type) - TALENT_TYPE_ORDER.indexOf(b.type)),
+    TALENT_TYPES,
+  )
   const filteredCons = activeElem ? constellations.filter(c => c.element_id == null || c.element_id === activeElem) : constellations
   const filteredAscMats = activeElem ? ascMats.filter(m => m.element_id == null || m.element_id === activeElem) : ascMats
   const filteredTalentMats = activeElem ? talentMats.filter(m => m.element_id == null || m.element_id === activeElem) : talentMats
+  // 素材栏只保留一个信息按钮；这里按阶段表把材料反查成「节点 → 材料」。
+  const materialPhaseGroups = buildCharacterMaterialGroups({
+    ascensionMats: filteredAscMats,
+    talentMats: filteredTalentMats,
+    isTraveler,
+  })
+
+  // 角色语音：按 wiki 页签分组（角色语音 / 元素战技 / …），音频按标题从米游社合并
+  const voiceCategories = []
+  for (const v of voicesWithAudio) {
+    if (v.category && !voiceCategories.includes(v.category)) voiceCategories.push(v.category)
+  }
+  const activeVoiceCategory = voiceCategory && voiceCategories.includes(voiceCategory)
+    ? voiceCategory
+    : (voiceCategories[0] || null)
+  const filteredVoices = activeVoiceCategory
+    ? voicesWithAudio.filter(v => v.category === activeVoiceCategory)
+    : voicesWithAudio
+
+  // ── 小栏直接播放（不展开全屏页）──
+  const miniCurrent = voicesWithAudio.find(v => v.id === miniCurrentId) || null
+  const miniPlayable = filteredVoices.filter(v => Boolean(v.audio?.[miniLang]))
+  const miniLangLabel = VOICE_LANGUAGES.find(item => item.key === miniLang)?.label || miniLang
+
+  function stopMini(clearCurrent = false) {
+    const audio = miniAudioRef.current
+    miniSuppressErrorRef.current = true
+    miniLoadedUrlRef.current = ''
+    if (audio) {
+      audio.pause()
+      audio.removeAttribute('src')
+      audio.load()
+    }
+    setMiniPlaying(false)
+    setMiniLoading(false)
+    setMiniTime(0)
+    setMiniDuration(0)
+    if (clearCurrent) setMiniCurrentId(null)
+  }
+
+  function startMini(voice) {
+    const audio = miniAudioRef.current
+    const url = voice?.audio?.[miniLang]
+    miniSuppressErrorRef.current = false
+    if (!audio || !url) {
+      setMiniError(`「${voice?.title || '该语音'}」暂无${miniLangLabel}音频`)
+      return
+    }
+    setMiniError('')
+    if (voice.id === miniCurrentId && miniLoadedUrlRef.current === url) {
+      const result = audio.play()
+      if (result?.catch) result.catch(() => {
+        if (miniSuppressErrorRef.current) return
+        setMiniError('播放失败，请重试。')
+      })
+      return
+    }
+    setMiniCurrentId(voice.id)
+    setMiniTime(0)
+    setMiniDuration(0)
+    setMiniLoading(true)
+    setMiniPlaying(false)
+    miniLoadedUrlRef.current = url
+    audio.pause()
+    audio.src = url
+    audio.load()
+    const result = audio.play()
+    if (result?.catch) {
+      result.catch(() => {
+        if (miniSuppressErrorRef.current) return
+        setMiniError('播放失败，请检查网络。')
+        setMiniLoading(false)
+      })
+    }
+  }
+
+  function toggleMini(voice) {
+    const audio = miniAudioRef.current
+    if (!audio) return
+    if (voice.id === miniCurrentId && !audio.paused) {
+      audio.pause()
+      return
+    }
+    startMini(voice)
+  }
+
+  function miniAdjacent(direction) {
+    if (!miniPlayable.length) return
+    let index = miniPlayable.findIndex(v => v.id === miniCurrentId)
+    if (index < 0) index = direction > 0 ? -1 : 0
+    let next = index + direction
+    if (next < 0) next = miniPlayable.length - 1
+    if (next >= miniPlayable.length) next = 0
+    startMini(miniPlayable[next])
+  }
+
+  function handleMiniLang(nextLang) {
+    if (nextLang === miniLang) return
+    const audio = miniAudioRef.current
+    const wasPlaying = Boolean(audio && !audio.paused)
+    if (audio) audio.pause()
+    setMiniLang(nextLang)
+    try { localStorage.setItem('voiceAudioLang', nextLang) } catch (_) {}
+    setMiniError('')
+    if (!miniCurrent || !audio) return
+    const url = miniCurrent.audio?.[nextLang]
+    if (!url) {
+      stopMini(true)
+      setMiniError(`「${miniCurrent.title}」暂无${VOICE_LANGUAGES.find(l => l.key === nextLang)?.label || nextLang}音频`)
+      return
+    }
+    miniLoadedUrlRef.current = url
+    audio.src = url
+    audio.load()
+    setMiniTime(0)
+    setMiniDuration(0)
+    if (wasPlaying) {
+      setMiniLoading(true)
+      const result = audio.play()
+      if (result?.catch) result.catch(() => { setMiniError('播放失败，请重试。'); setMiniLoading(false) })
+    }
+  }
+
+  // 普通函数即可：AudioProgressBar 每帧通过 ref 调用最新引用，
+  // 这里不能用 useCallback —— 组件在这之后还有 early return，Hook 数量会前后不一致。
+  function readMiniTime() { return miniAudioRef.current?.currentTime ?? 0 }
+
+  function handleMiniSeek(seconds) {
+    const audio = miniAudioRef.current
+    const next = Number(seconds)
+    if (!audio || !Number.isFinite(next)) return
+    audio.currentTime = next
+    setMiniTime(next)
+  }
+
+  function handleMiniEnded() {
+    setMiniPlaying(false)
+    setMiniTime(miniDuration)
+    const index = miniPlayable.findIndex(v => v.id === miniCurrentId)
+    if (index >= 0 && index < miniPlayable.length - 1) startMini(miniPlayable[index + 1])
+  }
+
+  async function downloadSingleVoice(voice) {
+    if (!voice || miniDownloadingId) return
+    const entry = voiceToDownloadEntry(character, voice)
+    if (!entry || entryAudioCount(entry) === 0) {
+      setMiniError('这条语音暂时没有可下载的音频。')
+      return
+    }
+    const api = window.electronAPI?.downloadVoiceAudio
+    if (typeof api !== 'function') {
+      setMiniError('当前版本不支持离线下载。')
+      return
+    }
+    setMiniDownloadingId(voice.id)
+    setMiniError('')
+    setMiniNotice('')
+    try {
+      const result = await api({
+        id: `mini-${Date.now()}`,
+        kind: 'single',
+        label: `${character?.name_zh || '角色'} · ${voice.title}`,
+        entries: [entry],
+      })
+      if (!result?.success || result.data?.success === false) {
+        throw new Error(result?.error || result?.data?.failedDetails?.[0]?.error || '下载失败')
+      }
+      setDownloadedKeys(prev => new Set(prev).add(voice.downloadKey))
+      setMiniNotice(`已下载「${voice.title}」`)
+      refreshDownloadedKeys()
+    } catch (err) {
+      setMiniError(err?.message || '下载失败，请稍后重试。')
+    } finally {
+      setMiniDownloadingId(null)
+    }
+  }
+
+  async function downloadCategoryVoices() {
+    if (miniDownloadingId) return
+    const entries = filteredVoices
+      .map(voice => voiceToDownloadEntry(character, voice))
+      .filter(entry => entry && entryAudioCount(entry) > 0)
+    if (!entries.length) {
+      setMiniError('当前分类没有可下载的音频。')
+      return
+    }
+    const api = window.electronAPI?.downloadVoiceAudio
+    if (typeof api !== 'function') {
+      setMiniError('当前版本不支持离线下载。')
+      return
+    }
+    setMiniDownloadingId('__category__')
+    setMiniError('')
+    setMiniNotice('')
+    try {
+      const result = await api({
+        id: `category-${Date.now()}`,
+        kind: 'category',
+        label: `${character?.name_zh || '角色'} · ${activeVoiceCategory || '全部语音'}`,
+        entries,
+      })
+      if (!result?.success || result.data?.success === false) {
+        throw new Error(result?.error || result?.data?.failedDetails?.[0]?.error || '下载失败')
+      }
+      await refreshDownloadedKeys()
+      const data = result.data || {}
+      setMiniNotice(`已下载 ${data.downloaded || 0} 个音频${data.skipped ? `，跳过 ${data.skipped} 个已存在文件` : ''}`)
+    } catch (err) {
+      setMiniError(err?.message || '下载失败，请稍后重试。')
+    } finally {
+      setMiniDownloadingId(null)
+    }
+  }
+
+  async function removeSingleVoice(voice) {
+    if (!voice || miniDownloadingId || miniRemovingId) return
+    const key = voice.downloadKey
+    const api = window.electronAPI?.removeVoiceDownloads
+    if (typeof api !== 'function') {
+      setMiniError('当前版本不支持移除离线下载。')
+      return
+    }
+    if (!key) {
+      setMiniError('没有找到这条语音的离线记录。')
+      return
+    }
+    if (miniCurrentId === voice.id && miniLoadedUrlRef.current.startsWith('voice-media://')) stopMini(true)
+    setMiniRemovingId(voice.id)
+    setMiniError('')
+    setMiniNotice('')
+    try {
+      const result = await api([key])
+      if (!result?.success || result.data?.success === false) {
+        throw new Error(result?.error || result.data?.failed?.[0]?.error || '移除失败')
+      }
+      setDownloadedKeys(prev => {
+        const next = new Set(prev)
+        next.delete(key)
+        return next
+      })
+      await refreshDownloadedKeys()
+      setMiniNotice(`已移除「${voice.title}」的离线下载`)
+    } catch (err) {
+      setMiniError(err?.message || '移除失败，请稍后重试。')
+    } finally {
+      setMiniRemovingId(null)
+    }
+  }
+
+  function openVoiceReader() {
+    const audio = miniAudioRef.current
+    if (audio && !audio.paused) audio.pause()
+    launchYouyi({ characterId: character?.id ?? id }, location.pathname)
+  }
+
+  // ── 分享为图片：使用当前衣装头像与当前元素下的天赋/命座 ──
+  function openShareCharacter() {
+    const activeOutfit = outfits.find(o => o.id === activeOutfitId)
+    const shareCharacter = activeOutfit?.avatar_image
+      ? { ...character, card_art: activeOutfit.avatar_image }
+      : character
+    share.open({
+      title: '分享角色',
+      subtitle: [character.name_zh, character.title_zh].filter(Boolean).join(' · '),
+      buildSpec: () => buildCharacterShareSpec({
+        character: shareCharacter,
+        elements, weaponTypes, regions,
+        talents: filteredTalents,
+        constellations: filteredCons,
+        ascMats: filteredAscMats,
+        talentMats: filteredTalentMats,
+        relatedEffects,
+        outfits,
+      }),
+    })
+  }
 
   // ── Render ──
   return (
@@ -775,11 +1231,11 @@ function CharacterDetailContent() {
               }}
             >
               {(outfits.find(o => o.id === activeOutfitId)?.avatar_image) ? (
-                <LocalImage filename={outfits.find(o => o.id === activeOutfitId).avatar_image} className="w-full h-full object-cover" />
+                <LocalImage filename={outfits.find(o => o.id === activeOutfitId).avatar_image} className="w-full h-full object-cover" critical />
               ) : character.card_art ? (
-                <LocalImage filename={character.card_art} className="w-full h-full object-cover" />
+                <LocalImage filename={character.card_art} className="w-full h-full object-cover" critical />
               ) : character.splash_art ? (
-                <LocalImage filename={character.splash_art} className="w-full h-full object-cover" />
+                <LocalImage filename={character.splash_art} className="w-full h-full object-cover" critical />
               ) : (
                 <span className={`text-5xl font-bold ${elemColor.text}`}>{character.name_zh[0]}</span>
               )}
@@ -796,18 +1252,35 @@ function CharacterDetailContent() {
                 {elementName && <span className="flex items-center gap-1"><Zap className="w-3 h-3" />{elementName}</span>}
                 {wt && <span className="flex items-center gap-1"><Sword className="w-3 h-3" />{wt.name_zh}</span>}
                 {reg && <span className="flex items-center gap-1"><MapPin className="w-3 h-3" />{reg.name_zh}</span>}
-                {character.birthday && <span className="flex items-center gap-1"><Calendar className="w-3 h-3" />{character.birthday}</span>}
+                {character.birthday && (birthdayInfo ? (
+                  <button
+                    type="button"
+                    data-help-target="character-birthday"
+                    onClick={() => launchBirthday({ month: birthdayInfo.month, focus: character.id }, location.pathname)}
+                    title={`打开角色生日日历，查看 ${birthdayInfo.month} 月的寿星`}
+                    aria-label={`打开角色生日日历，定位到 ${birthdayInfo.month} 月`}
+                    className="-mx-1 flex cursor-pointer items-center gap-1 rounded-md px-1 py-0.5 text-surface-300 underline decoration-white/30 decoration-dotted underline-offset-4 transition-all hover:scale-105 hover:bg-accent-gold/10 hover:text-accent-gold hover:decoration-accent-gold/70 focus-visible:ring-1 focus-visible:ring-accent-gold/60"
+                  >
+                    <Calendar className="w-3 h-3" />
+                    {formatBirthday(birthdayInfo)}
+                  </button>
+                ) : (
+                  <span className="flex items-center gap-1"><Calendar className="w-3 h-3" />{character.birthday}</span>
+                ))}
                 {character.affiliation && <span className="flex items-center gap-1"><User className="w-3 h-3" />{character.affiliation}</span>}
               </div>
             </div>
           </div>
-          <button
-            onClick={() => setEditCharacter(true)}
-            className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs bg-[rgb(var(--color-1))] text-[rgb(var(--btn-text-1)_/_0.8)] hover:bg-[rgb(var(--scrollbar-thumb))] hover:text-[rgb(var(--btn-text-4th))] hover:scale-105 transition-all"
-          >
-            <Edit3 className="w-3.5 h-3.5" />
-            编辑资料
-          </button>
+          <div className="flex items-center gap-2 flex-shrink-0 relative z-10">
+            <ShareButton onClick={openShareCharacter} />
+            <button
+              onClick={() => setEditCharacter(true)}
+              className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs whitespace-nowrap bg-[rgb(var(--color-1))] text-[rgb(var(--btn-text-1)_/_0.8)] hover:bg-[rgb(var(--scrollbar-thumb))] hover:text-[rgb(var(--btn-text-4th))] hover:scale-105 transition-all"
+            >
+              <Edit3 className="w-3.5 h-3.5" />
+              编辑资料
+            </button>
+          </div>
         </div>
       </div>
 
@@ -819,7 +1292,7 @@ function CharacterDetailContent() {
             key={key}
             onClick={() => toggle(key)}
             className={`px-2.5 py-1 rounded-md text-[11px] transition-colors ${
-              visible[key]
+              effectiveVisible[key]
                 ? 'bg-primary-500/15 text-primary-400 border border-primary-500/20'
                 : 'bg-surface-800 text-surface-500 border border-transparent hover:text-surface-300'
             }`}
@@ -831,7 +1304,7 @@ function CharacterDetailContent() {
 
       
 {/* ─── Content Sections ─── */}
-      <div className="px-8 py-6">
+      <div className="px-8 py-6" data-ui-glass-read="">
         <div className="flex flex-col xl:flex-row xl:gap-8 space-y-8 xl:space-y-0">
           <div className="xl:w-1/2 flex flex-col space-y-8">
 {/* Basic Info */}
@@ -935,6 +1408,20 @@ function CharacterDetailContent() {
             title="天赋技能"
             onAdd={() => setEditTalent({ name_zh: '', description_zh: '', type: 'normal_attack', icon: null, sort_order: filteredTalents.length + 1, skill_table: defaultSkillTable() })}
             count={filteredTalents.length}
+            extra={skillExportItems.length > 0 ? (
+              <button
+                type="button"
+                onClick={() => setSkillExportOpen(true)}
+                data-help-target="skill-export-open"
+                title="选择要导出的技能倍率，可多选"
+                className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-medium
+                           text-surface-300 border border-surface-700 bg-surface-800/60
+                           hover:text-primary-300 hover:border-primary-500/40 hover:bg-primary-500/10 transition-colors"
+              >
+                <Download className="w-3.5 h-3.5" aria-hidden="true" />
+                导出倍率
+              </button>
+            ) : null}
           >
             <div className="space-y-4">
               {TALENT_TYPE_ORDER.map(typeKey => {
@@ -1017,10 +1504,13 @@ function CharacterDetailContent() {
 {/* 培养素材 */}
         {effectiveVisible.materials && (
           <SectionCard icon={<FlaskConical className="w-4 h-4" />} title="培养素材" extra={
-            <button onClick={() => launchTrainCalc(parseInt(id), location.pathname)}
-              className="px-2.5 py-1 rounded-lg text-xs bg-primary-500/10 text-primary-400 hover:bg-primary-500/20 border border-primary-500/20 transition-colors">
-              养成计算
-            </button>
+            <>
+              <MaterialPhaseInfo groups={materialPhaseGroups} />
+              <button onClick={() => launchTrainCalc(parseInt(id), location.pathname)}
+                className="px-2.5 py-1 rounded-lg text-xs bg-primary-500/10 text-primary-400 hover:bg-primary-500/20 border border-primary-500/20 transition-colors">
+                养成计算
+              </button>
+            </>
           }>
             <div className="space-y-4">
               {/* 角色培养素材 */}
@@ -1035,11 +1525,11 @@ function CharacterDetailContent() {
                   </button>
                 </div>
                 {ascMats.length > 0 ? (
-                  <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-2">
+                  <AutoGrid min={190} gap={8} minCols={1}>
                     {filteredAscMats.map(m => (
                       <MaterialBadge key={m.id} material={m} onEdit={() => setEditAscMat({ ...m })} onDelete={() => deleteAscMat(m.id)} />
                     ))}
-                  </div>
+                  </AutoGrid>
                 ) : (
                   <Empty text="暂无角色培养素材数据" />
                 )}
@@ -1056,11 +1546,11 @@ function CharacterDetailContent() {
                   </button>
                 </div>
                 {talentMats.length > 0 ? (
-                  <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-2">
+                  <AutoGrid min={190} gap={8} minCols={1}>
                     {filteredTalentMats.map(m => (
                       <MaterialBadge key={m.id} material={m} onEdit={() => setEditTalentMat({ ...m })} onDelete={() => deleteTalentMat(m.id)} />
                     ))}
-                  </div>
+                  </AutoGrid>
                 ) : (
                   <Empty text="暂无天赋培养素材数据" />
                 )}
@@ -1080,7 +1570,7 @@ function CharacterDetailContent() {
             onAdd={() => setEditOutfit({ name_zh: '', description_zh: '', story_zh: '', image: null })}
             count={outfits.length}
           >
-            <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+            <AutoGrid min={230} gap={16} minCols={1}>
               {outfits.map(o => {
                 const isSelected = o.id === activeOutfitId
                 const isDragOver = !!outfitDragOver[o.id]
@@ -1226,7 +1716,7 @@ function CharacterDetailContent() {
                 </div>
                 )
               })}
-            </div>
+            </AutoGrid>
             {outfits.length === 0 && <Empty text="暂无衣装数据" />}
           </SectionCard>
         )}
@@ -1390,11 +1880,12 @@ function CharacterDetailContent() {
           <SectionCard
             icon={<Sparkles className="w-4 h-4" />}
             title="角色故事"
+            helpTarget="character-story"
             onAdd={() => setEditStory({ title_zh: '', content: '', sort_order: stories.length + 1 })}
             count={stories.length}
             defaultCollapsed
             extra={stories.length > 0 ? (
-              <button onClick={() => setReaderOpen(true)} className="px-2.5 py-1 rounded-lg text-xs bg-primary-500/10 text-primary-400 hover:bg-primary-500/20 border border-primary-500/20 transition-colors">
+              <button onClick={openStoryReader} className="px-2.5 py-1 rounded-lg text-xs bg-primary-500/10 text-primary-400 hover:bg-primary-500/20 border border-primary-500/20 transition-colors">
                 <BookOpen className="w-3 h-3 inline mr-1" />阅读
               </button>
             ) : null}
@@ -1425,6 +1916,327 @@ function CharacterDetailContent() {
         )}
 
         
+{/* 角色语音 — 小栏可直接播放/下载，展开为全屏阅读器 */}
+        {effectiveVisible.voices && (
+          <SectionCard
+            icon={<Mic2 className="w-4 h-4" />}
+            title="角色语音"
+            count={voices.length}
+            extra={(
+              <div className="flex items-center gap-2">
+                <CrawlSourceBadge sources={['biligame', 'mihoyoWiki']} variant="plain" prefix="源" className="shrink-0" />
+                {voiceCategories.length > 1 && (
+                  <span className="text-[10px] text-surface-500 hidden sm:inline">{voiceCategories.length} 类</span>
+                )}
+                <VoiceExpandButton onClick={openVoiceReader} count={voices.length} />
+              </div>
+            )}
+          >
+            {voices.length === 0 ? (
+              <Empty text="暂无角色语音。开发者模式可在开发者工具栏勾选「角色语音」后重新爬取。" />
+            ) : (
+              <>
+                <div className="flex flex-wrap items-center gap-1.5 pb-1 mb-1 -mx-0.5 px-0.5">
+                  {voiceCategories.map(cat => (
+                    <button
+                      key={cat}
+                      type="button"
+                      onClick={() => setVoiceCategory(cat)}
+                      className={`px-2.5 py-1 rounded-full text-[11px] whitespace-nowrap border transition-colors ${
+                        activeVoiceCategory === cat
+                          ? 'bg-primary-500/15 text-primary-300 border-primary-500/30'
+                          : 'bg-surface-800/60 text-surface-400 border-surface-700 hover:text-surface-200 hover:border-surface-500'
+                      }`}
+                    >
+                      {cat}
+                      <span className="ml-1 text-[10px] opacity-60">
+                        {voicesWithAudio.filter(v => v.category === cat).length}
+                      </span>
+                    </button>
+                  ))}
+                  <div className="ml-auto flex items-center gap-1.5">
+                    <label className="text-[10px] text-surface-500" htmlFor="mini-voice-lang">播放语言</label>
+                    <select
+                      id="mini-voice-lang"
+                      value={miniLang}
+                      onChange={event => handleMiniLang(event.target.value)}
+                      className="rounded-md border border-surface-700 bg-surface-800/80 px-1.5 py-1 text-[10px] text-surface-300 outline-none focus:border-primary-500/50"
+                    >
+                      {VOICE_LANGUAGES.map(item => {
+                        const count = voicesWithAudio.filter(v => v.audio?.[item.key]).length
+                        return (
+                          <option key={item.key} value={item.key} disabled={count === 0}>
+                            {item.label}{count ? ` ${count}` : ''}
+                          </option>
+                        )
+                      })}
+                    </select>
+                    <button
+                      type="button"
+                      onClick={downloadCategoryVoices}
+                      disabled={Boolean(miniDownloadingId) || !filteredVoices.some(v => entryAudioCount(voiceToDownloadEntry(character, v)) > 0)}
+                      className="inline-flex items-center gap-1 rounded-md border border-surface-700 bg-surface-800/60 px-2 py-1 text-[10px] text-surface-300 transition-colors hover:border-primary-500/40 hover:text-primary-300 disabled:cursor-not-allowed disabled:opacity-40"
+                      title={`下载「${activeVoiceCategory || '全部语音'}」分类下所有可播放音频`}
+                      aria-label={`下载「${activeVoiceCategory || '全部语音'}」分类`}
+                    >
+                      {miniDownloadingId === '__category__' ? (
+                        <Loader2 className="w-3 h-3 animate-spin" aria-hidden="true" />
+                      ) : (
+                        <HardDriveDownload className="w-3 h-3" aria-hidden="true" />
+                      )}
+                      下载本类
+                    </button>
+                  </div>
+                </div>
+                <div className="space-y-2 max-h-[26rem] overflow-y-auto pr-1" data-search-voice-list="">
+                  {filteredVoices.map(v => {
+                    const canPlay = Boolean(v.audio?.[miniLang])
+                    const isCurrent = miniCurrentId === v.id
+                    const hasAnyAudio = Object.values(v.audio || {}).some(Boolean)
+                    const isDownloaded = downloadedKeys.has(v.downloadKey)
+                    const downloading = miniDownloadingId === v.id
+                    const removing = miniRemovingId === v.id
+                    return (
+                      <div
+                        key={v.id}
+                        className={`rounded-lg border px-3 py-3 transition-colors ${
+                          isCurrent
+                            ? 'bg-primary-500/5 border-primary-500/30'
+                            : 'bg-surface-800/40 border-surface-700/50'
+                        }`}
+                      >
+                        <div className="flex items-start gap-2.5">
+                          <button
+                            type="button"
+                            onClick={() => toggleMini(v)}
+                            disabled={!canPlay}
+                            className={`mt-0.5 flex h-8 w-8 shrink-0 items-center justify-center rounded-full border transition-colors ${
+                              canPlay
+                                ? 'border-primary-500/30 bg-primary-500/10 text-primary-300 hover:bg-primary-500/20'
+                                : 'border-surface-700/60 bg-surface-800/40 text-surface-600 cursor-not-allowed'
+                            }`}
+                            aria-label={isCurrent && miniPlaying ? `暂停「${v.title}」` : `播放「${v.title}」`}
+                            title={canPlay ? '在线播放' : `暂无${miniLangLabel}音频`}
+                          >
+                            {isCurrent && miniLoading ? (
+                              <Loader2 className="w-3.5 h-3.5 animate-spin" aria-hidden="true" />
+                            ) : isCurrent && miniPlaying ? (
+                              <Pause className="w-3.5 h-3.5" aria-hidden="true" />
+                            ) : (
+                              <Play className="w-3.5 h-3.5 ml-0.5" aria-hidden="true" />
+                            )}
+                          </button>
+                          <div className="min-w-0 flex-1">
+                            <div className="flex flex-wrap items-center gap-1.5 text-[11px] text-surface-500">
+                              <Quote className="w-3 h-3 shrink-0 text-primary-400/70" aria-hidden="true" />
+                              <span className="leading-relaxed">{v.title}</span>
+                              {isCurrent && miniPlaying && (
+                                <span className="inline-flex items-center gap-1 rounded bg-primary-500/10 px-1.5 py-0.5 text-[9px] text-primary-300">
+                                  <Headphones className="w-2.5 h-2.5" aria-hidden="true" />
+                                  正在播放
+                                </span>
+                              )}
+                              {hasAnyAudio && (
+                                <span
+                                  className="inline-flex shrink-0 items-center gap-1 rounded bg-surface-700/40 px-1.5 py-0.5 text-[9px] text-surface-400"
+                                  title="米游社观测枢提供在线音频"
+                                >
+                                  <Headphones className="w-2.5 h-2.5" aria-hidden="true" />
+                                  可播放
+                                </span>
+                              )}
+                            </div>
+                            <p className="mt-1.5 text-sm text-surface-200 leading-relaxed whitespace-pre-wrap break-words">
+                              {cleanVoiceText(v.content)}
+                            </p>
+                          </div>
+                          <button
+                            type="button"
+                            onClick={() => (isDownloaded ? removeSingleVoice(v) : downloadSingleVoice(v))}
+                            disabled={!hasAnyAudio || Boolean(miniDownloadingId) || Boolean(miniRemovingId)}
+                            className={`mt-0.5 flex h-7 w-7 shrink-0 items-center justify-center rounded-md border transition-colors ${
+                              isDownloaded
+                                ? 'border-rose-500/30 bg-rose-500/10 text-rose-400 hover:bg-rose-500/20'
+                                : hasAnyAudio
+                                  ? 'border-surface-700/60 bg-surface-800/50 text-surface-400 hover:border-primary-500/40 hover:text-primary-300'
+                                  : 'border-surface-800/60 bg-surface-850/40 text-surface-700 cursor-not-allowed'
+                            }`}
+                            aria-label={isDownloaded ? `移除「${v.title}」的离线下载` : `下载「${v.title}」`}
+                            title={isDownloaded ? '移除离线下载' : '下载到本地（全部可用语言）'}
+                          >
+                            {(downloading || removing) ? (
+                              <Loader2 className="w-3 h-3 animate-spin" aria-hidden="true" />
+                            ) : isDownloaded ? (
+                              <Trash2 className="w-3 h-3" aria-hidden="true" />
+                            ) : (
+                              <Download className="w-3 h-3" aria-hidden="true" />
+                            )}
+                          </button>
+                        </div>
+                      </div>
+                    )
+                  })}
+                </div>
+                <div className="mt-3 rounded-xl border border-surface-700/60 bg-surface-850/60 px-3 py-2.5">
+                  <div className="flex flex-wrap items-center gap-x-3 gap-y-2">
+                    <button
+                      type="button"
+                      onClick={() => miniCurrent && toggleMini(miniCurrent)}
+                      disabled={!miniCurrent?.audio?.[miniLang]}
+                      className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full bg-primary-500 text-surface-950 transition-colors hover:bg-primary-400 disabled:cursor-not-allowed disabled:bg-surface-700 disabled:text-surface-500"
+                      aria-label={miniPlaying ? '暂停' : '播放'}
+                    >
+                      {miniLoading ? (
+                        <Loader2 className="w-4 h-4 animate-spin" aria-hidden="true" />
+                      ) : miniPlaying ? (
+                        <Pause className="w-4 h-4" aria-hidden="true" />
+                      ) : (
+                        <Play className="w-4 h-4 ml-0.5" aria-hidden="true" />
+                      )}
+                    </button>
+                    <div className="min-w-[13rem] flex-1">
+                      <div className="flex items-center gap-2">
+                        <span className="truncate text-xs font-medium text-surface-200">
+                          {miniCurrent?.title || '选择一条语音播放'}
+                        </span>
+                        <span className="shrink-0 rounded bg-surface-700/50 px-1.5 py-0.5 text-[9px] text-surface-400">
+                          {miniLangLabel}
+                        </span>
+                        {miniCurrent && downloadedKeys.has(miniCurrent.downloadKey) && (
+                          <span className="shrink-0 text-[9px] text-emerald-400">已下载</span>
+                        )}
+                      </div>
+                      <div className="mt-1 flex items-center gap-2">
+                        <span className="w-8 shrink-0 text-right text-[9px] tabular-nums text-surface-500">{formatAudioTime(miniTime)}</span>
+                        <AudioProgressBar
+                          playing={miniPlaying}
+                          time={miniTime}
+                          duration={miniDuration}
+                          getTime={readMiniTime}
+                          onSeek={handleMiniSeek}
+                          accent="rgb(var(--primary-500))"
+                          label="语音播放进度"
+                          className="h-4 min-w-0 flex-1"
+                        />
+                        <span className="w-8 shrink-0 text-[9px] tabular-nums text-surface-500">{formatAudioTime(miniDuration)}</span>
+                      </div>
+                    </div>
+                    <div className="flex items-center gap-1">
+                      <button
+                        type="button"
+                        onClick={() => miniAdjacent(-1)}
+                        disabled={!miniPlayable.length}
+                        className="flex h-7 w-7 items-center justify-center rounded-md text-surface-400 transition-colors hover:bg-surface-700/50 hover:text-surface-200 disabled:cursor-not-allowed disabled:opacity-30"
+                        aria-label="上一句"
+                        title="上一句"
+                      >
+                        <SkipBack className="w-3.5 h-3.5" aria-hidden="true" />
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => miniAdjacent(1)}
+                        disabled={!miniPlayable.length}
+                        className="flex h-7 w-7 items-center justify-center rounded-md text-surface-400 transition-colors hover:bg-surface-700/50 hover:text-surface-200 disabled:cursor-not-allowed disabled:opacity-30"
+                        aria-label="下一句"
+                        title="下一句"
+                      >
+                        <SkipForward className="w-3.5 h-3.5" aria-hidden="true" />
+                      </button>
+                      <VoiceVolumeControl
+                        volume={miniVolume.volume}
+                        muted={miniVolume.muted}
+                        onChange={miniVolume.setVolume}
+                        onToggleMute={miniVolume.toggleMute}
+                        accent="rgb(var(--primary-400))"
+                        compact
+                        panelZIndex={10020}
+                        buttonClassName="text-surface-400 hover:bg-surface-700/50 hover:text-surface-200"
+                      />
+                      <button
+                        type="button"
+                        onClick={() => {
+                          if (!miniCurrent) return
+                          if (downloadedKeys.has(miniCurrent.downloadKey)) removeSingleVoice(miniCurrent)
+                          else downloadSingleVoice(miniCurrent)
+                        }}
+                        disabled={!miniCurrent || !Object.values(miniCurrent.audio || {}).some(Boolean) || Boolean(miniDownloadingId) || Boolean(miniRemovingId)}
+                        className={`flex h-7 w-7 items-center justify-center rounded-md transition-colors disabled:cursor-not-allowed disabled:opacity-30 ${
+                          miniCurrent && downloadedKeys.has(miniCurrent.downloadKey)
+                            ? 'text-rose-400 hover:bg-rose-500/10'
+                            : 'text-surface-400 hover:bg-surface-700/50 hover:text-primary-300'
+                        }`}
+                        aria-label={miniCurrent
+                          ? (downloadedKeys.has(miniCurrent.downloadKey) ? `移除「${miniCurrent.title}」的离线下载` : `下载「${miniCurrent.title}」`)
+                          : '下载当前语音'}
+                        title={miniCurrent && downloadedKeys.has(miniCurrent.downloadKey) ? '移除离线下载' : '下载当前语音（全部可用语言）'}
+                      >
+                        {miniCurrent && miniRemovingId === miniCurrent.id ? (
+                          <Loader2 className="w-3.5 h-3.5 animate-spin" aria-hidden="true" />
+                        ) : miniCurrent && downloadedKeys.has(miniCurrent.downloadKey) ? (
+                          <Trash2 className="w-3.5 h-3.5" aria-hidden="true" />
+                        ) : (
+                          <Download className="w-3.5 h-3.5" aria-hidden="true" />
+                        )}
+                      </button>
+                    </div>
+                  </div>
+                  {(miniError || miniNotice) && (
+                    <div className={`mt-2 text-[10px] leading-relaxed ${miniError ? 'text-red-400' : 'text-emerald-400'}`}>
+                      {miniError || miniNotice}
+                    </div>
+                  )}
+                </div>
+                <audio
+                  ref={miniAudioRef}
+                  preload="metadata"
+                  className="hidden"
+                  onPlay={() => { setMiniPlaying(true); setMiniLoading(false) }}
+                  onPlaying={() => { setMiniPlaying(true); setMiniLoading(false) }}
+                  onPause={() => setMiniPlaying(false)}
+                  onWaiting={() => setMiniLoading(true)}
+                  onCanPlay={() => setMiniLoading(false)}
+                  onLoadedMetadata={event => {
+                    setMiniDuration(Number(event.currentTarget.duration) || 0)
+                    miniVolume.applyTo(event.currentTarget)
+                  }}
+                  onTimeUpdate={event => setMiniTime(Number(event.currentTarget.currentTime) || 0)}
+                  onEnded={handleMiniEnded}
+                  onError={() => {
+                    if (miniSuppressErrorRef.current || !miniLoadedUrlRef.current) return
+                    setMiniError('音频加载失败，请检查网络。')
+                    setMiniLoading(false)
+                    setMiniPlaying(false)
+                  }}
+                />
+                <div className="mt-3 flex flex-wrap items-center gap-x-4 gap-y-1">
+                  {voices[0]?.source_url && (
+                    <button
+                      type="button"
+                      onClick={() => window.electronAPI?.openExternal(voices[0].source_url)}
+                      className="inline-flex items-center gap-1 text-[10px] text-surface-500 hover:text-primary-400 transition-colors"
+                      title="在浏览器中打开原神 WIKI 语音页"
+                    >
+                      <ExternalLink className="w-3 h-3" aria-hidden="true" />
+                      文本来源：原神 WIKI · {character.name_zh}语音
+                    </button>
+                  )}
+                  {voiceAudio?.source_url && (
+                    <button
+                      type="button"
+                      onClick={() => window.electronAPI?.openExternal(voiceAudio.source_url)}
+                      className="inline-flex items-center gap-1 text-[10px] text-surface-500 hover:text-primary-400 transition-colors"
+                      title="在浏览器中打开米游社观测枢角色页"
+                    >
+                      <Headphones className="w-3 h-3" aria-hidden="true" />
+                      音频来源：米游社观测枢
+                    </button>
+                  )}
+                </div>
+              </>
+            )}
+          </SectionCard>
+        )}
+
 {/* Image Gallery */}
         {effectiveVisible.gallery && (
           <SectionCard icon={<Image className="w-4 h-4" />} title="图库">
@@ -1500,19 +2312,6 @@ function CharacterDetailContent() {
 
 
       
-      {/* ═══ Story Reader（通用阅读器，与书籍板块共用） ═══ */}
-      {readerOpen && (
-        <Reader
-          key="story-reader"
-          chapters={storyChapters}
-          title={character?.name_zh}
-          subtitle={`角色故事 · 共 ${storyChapters.length} 篇`}
-          progressKey={`character_${id}_story`}
-          emptyText="暂无内容"
-          onClose={() => setReaderOpen(false)}
-        />
-      )}
-
       {/* ═══ Modals ═══ */}
 
       {/* Character edit */}
@@ -1753,6 +2552,14 @@ function CharacterDetailContent() {
         </EditModal>
       )}
 
+      {skillExportOpen && (
+        <SkillExportModal
+          items={skillExportItems}
+          characterName={character?.name_zh || ''}
+          onClose={() => setSkillExportOpen(false)}
+        />
+      )}
+
       {lightbox && (
         <Lightbox filename={lightbox.filename} label={lightbox.label} onClose={() => setLightbox(null)} />
       )}
@@ -1770,12 +2577,18 @@ function CharacterDetailContent() {
 
 // ── Sub-components ──
 
-function SectionCard({ icon, title, children, onAdd, onEdit, count, defaultCollapsed, extra }) {
+function SectionCard({ icon, title, children, onAdd, onEdit, count, defaultCollapsed, extra, helpTarget }) {
   const [collapsed, setCollapsed] = useState(defaultCollapsed || false)
 
   return (
-    <div className="rounded-xl border border-surface-800 bg-surface-900/50 overflow-hidden">
+    <div
+      className="rounded-xl border border-surface-800 bg-surface-900/50 overflow-hidden"
+      data-help-target={helpTarget}
+    >
       <div
+        data-search-expandable
+        data-collapsed={collapsed ? '1' : '0'}
+        aria-expanded={!collapsed}
         className="flex items-center justify-between px-5 py-3 border-b border-surface-800 cursor-pointer select-none hover:bg-surface-800/30 transition-colors"
         onClick={() => setCollapsed(!collapsed)}
       >
@@ -2224,23 +3037,23 @@ function ImageTile({ label, filename, large, onClick, elementColor, namecardBg, 
   )
 }
 
-function LocalImage({ filename, className = '' }) {
+function LocalImage({ filename, className = '', critical = false }) {
   const [src, setSrc] = useState(null)
   const { readImage } = useDb()
   const handleDrag = useImageDrag(filename)
   useEffect(() => {
     let cancelled = false
-    async function load() {
-      if (filename) {
-        const data = await readImage(filename)
-        if (!cancelled && data) setSrc(data)
-      }
-    }
-    load()
+    // 切换条目时先清掉旧图；否则新条目没有图片（或读取失败）会继续显示上一条的图。
+    setSrc(null)
+    if (!filename) return () => { cancelled = true }
+    ;(async () => {
+      const data = await readImage(filename)
+      if (!cancelled && data) setSrc(data)
+    })()
     return () => { cancelled = true }
   }, [filename, readImage])
   if (!src) return <span className="text-surface-500 text-xs">-</span>
-  return <img src={src} alt="" className={className} draggable onDragStart={handleDrag} />
+  return <img src={src} alt="" className={className} draggable onDragStart={handleDrag} {...(critical ? { 'data-co-critical': '1' } : {})} />
 }
 
 function BannerBg({ filename }) {
@@ -2249,17 +3062,17 @@ function BannerBg({ filename }) {
   const handleDrag = useImageDrag(filename)
   useEffect(() => {
     let cancelled = false
-    async function load() {
-      if (filename) {
-        const data = await readImage(filename)
-        if (!cancelled && data) setSrc(data)
-      }
-    }
-    load()
+    // 切换条目时先清掉旧图；否则新条目没有图片（或读取失败）会继续显示上一条的图。
+    setSrc(null)
+    if (!filename) return () => { cancelled = true }
+    ;(async () => {
+      const data = await readImage(filename)
+      if (!cancelled && data) setSrc(data)
+    })()
     return () => { cancelled = true }
   }, [filename, readImage])
   if (!src) return null
-  return <img src={src} alt="" className="absolute inset-0 w-full h-full object-cover" draggable onDragStart={handleDrag} />
+  return <img src={src} alt="" className="absolute inset-0 w-full h-full object-cover" draggable onDragStart={handleDrag} data-co-critical="1" />
 }
 
 function SplashImage({ filename, className = '' }) {
@@ -2268,13 +3081,13 @@ function SplashImage({ filename, className = '' }) {
   const handleDrag = useImageDrag(filename)
   useEffect(() => {
     let cancelled = false
-    async function load() {
-      if (filename) {
-        const data = await readImage(filename)
-        if (!cancelled && data) setSrc(data)
-      }
-    }
-    load()
+    // 切换条目时先清掉旧图；否则新条目没有图片（或读取失败）会继续显示上一条的图。
+    setSrc(null)
+    if (!filename) return () => { cancelled = true }
+    ;(async () => {
+      const data = await readImage(filename)
+      if (!cancelled && data) setSrc(data)
+    })()
     return () => { cancelled = true }
   }, [filename, readImage])
   if (!src) return <div className="w-full h-full flex items-center justify-center text-surface-500 text-xs">无图</div>
@@ -2287,13 +3100,13 @@ function DishImage({ filename }) {
   const handleDrag = useImageDrag(filename)
   useEffect(() => {
     let cancelled = false
-    async function load() {
-      if (filename) {
-        const data = await readImage(filename)
-        if (!cancelled && data) setSrc(data)
-      }
-    }
-    load()
+    // 切换条目时先清掉旧图；否则新条目没有图片（或读取失败）会继续显示上一条的图。
+    setSrc(null)
+    if (!filename) return () => { cancelled = true }
+    ;(async () => {
+      const data = await readImage(filename)
+      if (!cancelled && data) setSrc(data)
+    })()
     return () => { cancelled = true }
   }, [filename, readImage])
   if (!src) return <div className="w-full h-full flex items-center justify-center"><UtensilsCrossed className="w-6 h-6 text-surface-500" /></div>

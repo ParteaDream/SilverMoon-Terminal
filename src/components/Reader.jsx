@@ -1,7 +1,7 @@
 /**
  * Reader.jsx — 通用全屏阅读器（书籍卷章 / 角色故事共用）
  *
- * 原本是 CharacterDetailPage.jsx 里的 StoryReader，只能读角色故事（固定三主题 +
+ * 原本是 CharacterDetailPage.jsx 里的 StoryReader，只能读角色故事（固定主题 +
  * 章节/滚动双模式）。书籍的正文是多卷结构，与角色故事的需求完全一致，因此抽到这里
  * 共用，并顺带补了三件原来没有的事：
  *   · 阅读进度记忆：按 progressKey 记住上次读到第几章，再次打开直接续读
@@ -10,10 +10,11 @@
  *
  * 快捷键：Esc 关闭，F 切换滚动/章节模式，章节模式下 A/D 或 ←/→ 翻章。
  * 章节内容交给 BookContent 渲染：段落文字（[color=…]/[b] 标记由 ColoredSpan 解析，
- * 不用 ColoredText 是因为后者强制 text-white、会盖掉三套主题的正文色）与
+ * 不用 ColoredText 是因为后者强制 text-white、会盖掉各套主题的正文色）与
  * `[img:文件名]` 插图块混排，插图点击后交给通用图片观看器（Lightbox）。
  */
 import { useState, useEffect, useCallback, useMemo, useRef } from 'react'
+import { createPortal } from 'react-dom'
 import { X, BookOpen, FileText, Type, List } from 'lucide-react'
 import BookContent, { ContentImageCount } from './BookContent'
 import Lightbox from './Lightbox'
@@ -21,43 +22,101 @@ import Lightbox from './Lightbox'
 // ═══════════════════════════════════════════════
 // 主题
 // ═══════════════════════════════════════════════
+/**
+ * 阅读器配色。五套由暗到亮，正文对比度按 WCAG AAA 校准（暗色主题正文 ≈ 10.7:1，
+ * 仿古/柔光 ≈ 8~10:1），页眉/侧栏都用同一色系，避免「正文暖、控件冷」的割裂。
+ *
+ *   brand   墨金：取软件当前主题（开拓金，黑金）的 #23222B 底 + #E4CBB0 香槟色，
+ *                 作为默认第一套；和侧栏、按钮的金色属于同一族
+ *   dark    暖夜：低蓝光的暖炭灰，替代原来的冷紫暗色，暗光下更耐看
+ *   sepiaDark 暗米：暗光版的米色（深棕底 + 米黄字），原仿古的低照度版本
+ *   sepia   仿古：保留米色纸感，只把底色调深一档、文字加深，降低亮光下的刺眼感
+ *   light   柔光：暖灰白纸面，替代近纯白的亮色
+ *
+ * 键名沿用原来的 dark / sepia / light，已保存的 readerTheme 不会失效；
+ * brand / sepiaDark 是新键。主题顺序即色块顺序，第一项是默认。
+ */
 export const READER_THEMES = {
+  brand: {
+    name: '墨金', isLight: false, accent: '#c8ac7d',
+    bg: 'bg-[#23222b]', card: 'bg-[#2c2b36]',
+    text: 'text-[#ded4c6]', textMuted: 'text-[#a49a8d]', heading: 'text-[#f0e5d5]',
+    chapterText: 'text-[#ded4c6]/75', chapterHover: 'hover:text-[#f0e5d5] hover:bg-[#e4cbb0]/10',
+    buttonBg: 'bg-[#e4cbb0]/10', buttonHover: 'hover:bg-[#e4cbb0]/15', buttonText: 'text-[#ded4c6]/70',
+    buttonActive: 'bg-[#e4cbb0]/20 text-[#f0e5d5]',
+    border: 'border-[#3a3844]', borderSubtle: 'border-[#e4cbb0]/10',
+    chapterActive: 'bg-[#c8ac7d]/15 text-[#e4cbb0] border-l-2 border-[#c8ac7d]',
+    chapterInactive: 'text-[#ded4c6]/75 border-l-2 border-transparent',
+    toggleBg: 'bg-[#e4cbb0]/10', toggleActive: 'bg-[#e4cbb0]/20 text-[#f0e5d5]',
+    toggleInactive: 'text-[#ded4c6]/40 hover:text-[#ded4c6]/60',
+    hint: 'rgba(228,203,176,0.28)',
+  },
   dark: {
-    name: '暗色', bg: 'bg-[#1a1a2e]', card: 'bg-[#1f1f35]',
-    text: 'text-[#c8c8d4]', textMuted: 'text-[#8888a0]', heading: 'text-[#e0e0f0]',
-    chapterText: 'text-white/70', chapterHover: 'hover:text-white/90 hover:bg-white/8',
-    buttonBg: 'bg-white/8', buttonHover: 'hover:bg-white/14', buttonText: 'text-white/70',
-    buttonActive: 'bg-white/14 text-white', border: 'border-[#2a2a45]', borderSubtle: 'border-white/8',
-    chapterActive: 'bg-primary-500/12 text-primary-400 border-l-2 border-primary-500',
-    chapterInactive: 'text-white/70 border-l-2 border-transparent',
-    toggleBg: 'bg-white/10', toggleActive: 'bg-white/18 text-white', toggleInactive: 'text-white/35 hover:text-white/60',
-    hint: 'rgba(255,255,255,0.3)',
+    name: '暖夜', isLight: false, accent: '#c0a06b',
+    bg: 'bg-[#1d1a17]', card: 'bg-[#26221e]',
+    text: 'text-[#d6cabb]', textMuted: 'text-[#9c8f80]', heading: 'text-[#eadcc9]',
+    chapterText: 'text-[#d6cabb]/75', chapterHover: 'hover:text-[#eadcc9] hover:bg-[#c0a06b]/10',
+    buttonBg: 'bg-[#c0a06b]/10', buttonHover: 'hover:bg-[#c0a06b]/15', buttonText: 'text-[#d6cabb]/70',
+    buttonActive: 'bg-[#c0a06b]/20 text-[#eadcc9]',
+    border: 'border-[#332d27]', borderSubtle: 'border-[#c0a06b]/10',
+    chapterActive: 'bg-[#c0a06b]/15 text-[#dcc08f] border-l-2 border-[#c0a06b]',
+    chapterInactive: 'text-[#d6cabb]/75 border-l-2 border-transparent',
+    toggleBg: 'bg-[#c0a06b]/10', toggleActive: 'bg-[#c0a06b]/20 text-[#eadcc9]',
+    toggleInactive: 'text-[#d6cabb]/40 hover:text-[#d6cabb]/60',
+    hint: 'rgba(214,202,187,0.28)',
+  },
+  sepiaDark: {
+    name: '暗米', isLight: false, accent: '#c9a468',
+    bg: 'bg-[#2a231b]', card: 'bg-[#342c22]',
+    text: 'text-[#e5d6c0]', textMuted: 'text-[#b3a189]', heading: 'text-[#f3e5cf]',
+    chapterText: 'text-[#e5d6c0]/75', chapterHover: 'hover:text-[#f3e5cf] hover:bg-[#c9a468]/15',
+    buttonBg: 'bg-[#c9a468]/10', buttonHover: 'hover:bg-[#c9a468]/15', buttonText: 'text-[#e5d6c0]/70',
+    buttonActive: 'bg-[#c9a468]/20 text-[#f3e5cf]',
+    border: 'border-[#45392b]', borderSubtle: 'border-[#c9a468]/10',
+    chapterActive: 'bg-[#c9a468]/15 text-[#e2c084] border-l-2 border-[#c9a468]',
+    chapterInactive: 'text-[#e5d6c0]/75 border-l-2 border-transparent',
+    toggleBg: 'bg-[#c9a468]/10', toggleActive: 'bg-[#c9a468]/20 text-[#f3e5cf]',
+    toggleInactive: 'text-[#e5d6c0]/40 hover:text-[#e5d6c0]/60',
+    hint: 'rgba(229,214,192,0.28)',
   },
   sepia: {
-    name: '仿古', bg: 'bg-[#f5ecd7]', card: 'bg-[#ede0c8]',
-    text: 'text-[#5c4b3a]', textMuted: 'text-[#8b7b6a]', heading: 'text-[#3d2b1a]',
-    chapterText: 'text-[#3d2b1a]/75', chapterHover: 'hover:text-[#2a1808] hover:bg-[#d4c4a8]/40',
-    buttonBg: 'bg-[#d4c4a8]/60', buttonHover: 'hover:bg-[#c8b490]/70', buttonText: 'text-[#5c4b3a]/70',
-    buttonActive: 'bg-[#c8b490]/70 text-[#3d2b1a]', border: 'border-[#d4c4a8]', borderSubtle: 'border-[#d4c4a8]/50',
-    chapterActive: 'bg-[#c8a060]/20 text-[#8b6020] border-l-2 border-[#c8a060]',
-    chapterInactive: 'text-[#3d2b1a]/75 border-l-2 border-transparent',
-    toggleBg: 'bg-[#d4c4a8]/50', toggleActive: 'bg-[#c8b490]/70 text-[#3d2b1a]', toggleInactive: 'text-[#5c4b3a]/40 hover:text-[#5c4b3a]/60',
-    hint: 'rgba(61,43,26,0.35)',
+    name: '仿古', isLight: true, accent: '#a9773d',
+    bg: 'bg-[#f1e6d1]', card: 'bg-[#e9dcc4]',
+    text: 'text-[#4f3e2d]', textMuted: 'text-[#75614a]', heading: 'text-[#37281a]',
+    chapterText: 'text-[#37281a]/75', chapterHover: 'hover:text-[#2a1a0c] hover:bg-[#d4c4a8]/45',
+    buttonBg: 'bg-[#d4c4a8]/60', buttonHover: 'hover:bg-[#c8b490]/70', buttonText: 'text-[#4f3e2d]/70',
+    buttonActive: 'bg-[#c8b490]/75 text-[#37281a]',
+    border: 'border-[#d7c5a9]', borderSubtle: 'border-[#4f3e2d]/10',
+    chapterActive: 'bg-[#b5854a]/20 text-[#7a5722] border-l-2 border-[#a9773d]',
+    chapterInactive: 'text-[#37281a]/75 border-l-2 border-transparent',
+    toggleBg: 'bg-[#d4c4a8]/55', toggleActive: 'bg-[#c8b490]/75 text-[#37281a]',
+    toggleInactive: 'text-[#4f3e2d]/40 hover:text-[#4f3e2d]/60',
+    hint: 'rgba(55,40,26,0.35)',
   },
   light: {
-    name: '亮色', bg: 'bg-[#fafaf9]', card: 'bg-[#f2f1ef]',
-    text: 'text-[#2d2d2d]', textMuted: 'text-[#7a7a7a]', heading: 'text-[#1a1a1a]',
-    chapterText: 'text-[#1a1a1a]/75', chapterHover: 'hover:text-[#0a0a0a] hover:bg-[#e8e8e6]/70',
-    buttonBg: 'bg-[#e8e8e6]', buttonHover: 'hover:bg-[#dddcd8]', buttonText: 'text-[#2d2d2d]/70',
-    buttonActive: 'bg-[#e0e0de] text-[#1a1a1a]', border: 'border-[#e0e0de]', borderSubtle: 'border-[#e8e8e6]',
-    chapterActive: 'bg-primary-500/8 text-primary-600 border-l-2 border-primary-500',
-    chapterInactive: 'text-[#1a1a1a]/75 border-l-2 border-transparent',
-    toggleBg: 'bg-[#e8e8e6]', toggleActive: 'bg-[#e0e0de] text-[#1a1a1a]', toggleInactive: 'text-[#2d2d2d]/35 hover:text-[#2d2d2d]/55',
-    hint: 'rgba(10,10,10,0.3)',
+    name: '柔光', isLight: true, accent: '#806538',
+    bg: 'bg-[#e9e6e0]', card: 'bg-[#e0dcd4]',
+    text: 'text-[#35312c]', textMuted: 'text-[#686258]', heading: 'text-[#201d19]',
+    chapterText: 'text-[#201d19]/75', chapterHover: 'hover:text-[#201d19] hover:bg-[#d2ccc2]/70',
+    buttonBg: 'bg-[#d2ccc2]/70', buttonHover: 'hover:bg-[#c7c0b5]/80', buttonText: 'text-[#35312c]/70',
+    buttonActive: 'bg-[#c7c0b5] text-[#201d19]',
+    border: 'border-[#d2ccc2]', borderSubtle: 'border-[#35312c]/10',
+    chapterActive: 'bg-[#806538]/10 text-[#785f36] border-l-2 border-[#806538]',
+    chapterInactive: 'text-[#201d19]/75 border-l-2 border-transparent',
+    toggleBg: 'bg-[#d2ccc2]/80', toggleActive: 'bg-[#c7c0b5] text-[#201d19]',
+    toggleInactive: 'text-[#35312c]/35 hover:text-[#35312c]/55',
+    hint: 'rgba(32,29,25,0.32)',
   },
 }
 
-export const READER_THEME_SWATCHES = { dark: '#1a1a2e', sepia: '#d4b896', light: '#fafaf9' }
+/** 色块用「阅读背景色」表示；第一个墨金用黑金双色，和软件的香槟金按钮对应 */
+export const READER_THEME_SWATCHES = {
+  brand: 'linear-gradient(135deg, #23222b 0 58%, #c8ac7d 58% 100%)',
+  dark: '#1d1a17',
+  sepiaDark: '#2a231b',
+  sepia: '#f1e6d1',
+  light: '#e9e6e0',
+}
 
 /** 正文字号档位（px），与主题/模式一起记进 user.json */
 export const READER_FONT_SIZES = [
@@ -70,7 +129,7 @@ export const READER_FONT_SIZES = [
 // ═══════════════════════════════════════════════
 // 阅读偏好（主题 / 模式 / 字号）—— 模块级缓存，全局共用一份
 // ═══════════════════════════════════════════════
-const DEFAULT_PREFS = { theme: 'dark', mode: 'scroll', fontSize: 'md' }
+const DEFAULT_PREFS = { theme: 'brand', mode: 'scroll', fontSize: 'md' }
 let _prefs = { ...DEFAULT_PREFS }
 let _prefsLoaded = false
 let _prefsPromise = null
@@ -106,8 +165,8 @@ export function setReaderPref(key, value) {
   try { window.electronAPI?.setUserConfig(cfgKey, value) } catch (_) {}
 }
 
-/** 订阅偏好变化（Reader 内部用；偏好是模块级单例，跨实例同步） */
-function useReaderPrefs() {
+/** 订阅偏好变化（Reader / 角色语音页共用；偏好是模块级单例，跨实例同步） */
+export function useReaderPrefs() {
   const [prefs, setPrefs] = useState({ ..._prefs })
   useEffect(() => {
     _prefsListeners.add(setPrefs)
@@ -181,15 +240,28 @@ export default function Reader({
   const viewerOpen = !!viewingImage
   const contentRef = useRef(null)
   const scrollJumping = useRef(false)  // 侧栏点击跳转中，暂停 Observer 更新
+  const ioFrame = useRef(null)         // Observer → setActiveIdx 的合帧句柄
+  const pendingIdx = useRef(null)
 
   const chapter = list[activeIdx]
   const hasPrev = activeIdx > 0
   const hasNext = activeIdx < list.length - 1
 
-  // 章节变化即记进度
+  // 章节变化即记进度：滚动模式下换章可能一帧内连着触发，写盘会卡在滚动帧里，
+  // 所以延后 300ms 合批；关闭阅读器 / 换书时再补写一次最新进度。
+  const progressRef = useRef({ key: progressKey, idx: activeIdx })
   useEffect(() => {
-    if (list.length > 0) writeReaderProgress(progressKey, activeIdx)
+    progressRef.current = { key: progressKey, idx: activeIdx }
+  }, [progressKey, activeIdx])
+  useEffect(() => {
+    if (list.length === 0) return undefined
+    const timer = setTimeout(() => writeReaderProgress(progressKey, activeIdx), 300)
+    return () => clearTimeout(timer)
   }, [activeIdx, progressKey, list.length])
+  useEffect(() => () => {
+    const { key, idx } = progressRef.current
+    writeReaderProgress(key, idx)
+  }, [])
 
   const goToChapter = useCallback((idx) => {
     if (idx < 0 || idx >= list.length || animating) return
@@ -214,13 +286,27 @@ export default function Reader({
         if (visible.size > 0) {
           let best = Infinity
           for (const idx of visible.keys()) if (idx < best) best = idx
-          setActiveIdx(best)
+          // 滚动中 observer 会连着触发；合到下一帧只提交一次，避免整本重渲占住滚动帧。
+          if (pendingIdx.current !== best) {
+            pendingIdx.current = best
+            if (ioFrame.current == null) {
+              ioFrame.current = requestAnimationFrame(() => {
+                ioFrame.current = null
+                const next = pendingIdx.current
+                if (next != null) setActiveIdx(next)
+              })
+            }
+          }
         }
       },
       { root: contentRef.current, threshold: [0, 0.1, 0.3, 0.5, 0.7] }
     )
     contentRef.current.querySelectorAll('[data-chapter-idx]').forEach(el => observer.observe(el))
-    return () => observer.disconnect()
+    return () => {
+      observer.disconnect()
+      if (ioFrame.current != null) { cancelAnimationFrame(ioFrame.current); ioFrame.current = null }
+      pendingIdx.current = null
+    }
   }, [mode, list])
 
   // ── 滚动模式：点击目录 → 滚到该章 ──
@@ -276,9 +362,18 @@ export default function Reader({
 
   const total = list.length
 
-  return (
-    <div className="fixed inset-0 z-[250] flex no-drag">
-      <div className="fixed inset-0 bg-black/60 backdrop-blur-sm" />
+  // 阅读器必须是**真正的全屏浮层**。
+  // 书籍板块把它渲染在 SplitDetail 的详情栏里，而详情栏带 `backdrop-filter`
+  // （液态玻璃）和入场 `transform`：这两者都会给 fixed 后代造一个新的包含块，
+  // 于是 `fixed inset-0` 只盖住详情栏那一块。统一 portal 到 body，任何容器里打开
+  // 都是整屏；标题栏 / 正文 / 插图的层级关系不变。
+  if (typeof document === 'undefined') return null
+
+  return createPortal(
+    <div className="fixed inset-0 z-[250] flex no-drag" data-active-theme={theme} data-help-target="reader">
+      {/* 背景只做压暗，不加 backdrop-blur：整屏滤镜会让每一帧滚动都重算背后内容，
+          是滚动模式「文字迟迟才出来」的主要开销之一。 */}
+      <div className="fixed inset-0 bg-black/60" />
       <div className={`relative z-10 flex flex-1 m-3 sm:m-6 rounded-2xl overflow-hidden shadow-2xl border ${t.border} ${t.bg} animate-fade-in transition-colors duration-500`}>
         {/* ── 左侧目录 ── */}
         <div className={`w-52 lg:w-60 flex-shrink-0 border-r ${t.border} flex flex-col ${t.card} transition-colors duration-500`}>
@@ -300,14 +395,24 @@ export default function Reader({
           </div>
           <div className={`border-t ${t.borderSubtle} px-4 py-3 space-y-2.5 transition-colors duration-500`}>
             <div className="flex items-center gap-1.5">
-              {Object.keys(READER_THEMES).map(th => (
-                <div key={th} onClick={() => setReaderPref('theme', th)}
-                  className="w-6 h-6 rounded-full border-2 transition-[border-color,box-shadow] duration-300 cursor-pointer"
-                  style={{ backgroundColor: READER_THEME_SWATCHES[th], borderColor: theme === th ? 'rgb(129 140 248)' : 'rgba(255,255,255,0.15)' }}
-                  onMouseEnter={e => { if (theme !== th) e.currentTarget.style.borderColor = 'rgba(255,255,255,0.6)' }}
-                  onMouseLeave={e => { if (theme !== th) e.currentTarget.style.borderColor = 'rgba(255,255,255,0.15)' }}
-                  title={READER_THEMES[th].name} />
-              ))}
+              {Object.entries(READER_THEMES).map(([th, thm]) => {
+                // 浅色主题的色块放在浅色面板上，白色描边会看不见，改用深色细边
+                const idleBorder = thm.isLight ? 'rgba(84,71,52,0.28)' : 'rgba(255,255,255,0.16)'
+                const label = th === 'brand' ? `${thm.name}（默认）` : thm.name
+                return (
+                  <div key={th} data-reader-theme={th} role="button" tabIndex={-1}
+                    aria-label={`切换到${label}主题`} title={label}
+                    onClick={() => setReaderPref('theme', th)}
+                    className="w-6 h-6 rounded-full border-2 transition-[border-color,box-shadow] duration-300 cursor-pointer"
+                    style={{
+                      background: READER_THEME_SWATCHES[th],
+                      borderColor: theme === th ? thm.accent : idleBorder,
+                      boxShadow: theme === th ? `0 0 0 2px ${thm.accent}33` : undefined,
+                    }}
+                    onMouseEnter={e => { if (theme !== th) e.currentTarget.style.borderColor = thm.accent }}
+                    onMouseLeave={e => { if (theme !== th) e.currentTarget.style.borderColor = idleBorder }} />
+                )
+              })}
             </div>
             <div className={`flex items-center rounded-lg ${t.toggleBg} p-0.5 transition-colors duration-300`}>
               <button onMouseDown={e => e.preventDefault()} onClick={() => setReaderPref('mode', 'scroll')}
@@ -346,7 +451,7 @@ export default function Reader({
           </div>
 
           {mode === 'scroll' ? (
-            <div ref={contentRef} className={`flex-1 overflow-y-auto px-6 sm:px-12 lg:px-20 py-8 ${t.text} leading-relaxed transition-colors duration-500`}
+            <div ref={contentRef} data-search-highlight-scope className={`flex-1 overflow-y-auto px-6 sm:px-12 lg:px-20 py-8 ${t.text} leading-relaxed transition-colors duration-500`}
               style={{ fontSize: `${fontPx}px` }}>
               <div className="max-w-2xl mx-auto space-y-12">
                 {list.map((c, i) => (
@@ -363,7 +468,7 @@ export default function Reader({
             </div>
           ) : (
             <div className="flex-1 flex flex-col min-h-0 overflow-hidden">
-              <div ref={contentRef} className={`flex-1 overflow-y-auto px-6 sm:px-12 lg:px-20 py-8 ${t.text} leading-relaxed transition-colors duration-500`}
+              <div ref={contentRef} data-search-highlight-scope className={`flex-1 overflow-y-auto px-6 sm:px-12 lg:px-20 py-8 ${t.text} leading-relaxed transition-colors duration-500`}
                 style={{ fontSize: `${fontPx}px` }}>
                 <div className={`max-w-2xl mx-auto transition-all duration-300 ${animating ? (animDir > 0 ? 'opacity-0 translate-x-8' : 'opacity-0 -translate-x-8') : 'opacity-100 translate-x-0'}`}>
                   <h2 className={`font-bold mb-2 ${t.heading}`} style={{ fontSize: `${fontPx + 4}px` }}>{chapter?.title}</h2>
@@ -405,7 +510,8 @@ export default function Reader({
           onClose={() => setViewingImage(null)}
         />
       )}
-    </div>
+    </div>,
+    document.body
   )
 }
 

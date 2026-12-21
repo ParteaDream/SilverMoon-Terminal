@@ -1,30 +1,53 @@
-import { useState, useEffect } from 'react'
+import { useState, useEffect, useRef } from 'react'
 import { useParams } from 'react-router-dom'
 import { useDb } from '../context/DbContext'
-import { useNav } from '../context/NavContext'
 import { PageMemoryProvider } from '../context/PageMemoryContext'
 import { useDetailScroll } from '../hooks/useDetailState'
 import { useImageDrag } from '../hooks/useImageDrag'
-import { ArrowLeft, Edit3, Gem, Info, Star, ChevronDown } from 'lucide-react'
+import { Edit3, Gem, Info, Star, ChevronDown } from 'lucide-react'
 import EditModal, { FormInput, ImagePicker } from '../components/EditModal'
 import ColoredText from '../components/ColoredText'
 import Lightbox from '../components/Lightbox'
 import DomainSourceChips from '../components/DomainSourceChips'
 import { useDomainSources } from '../utils/domainSources'
+import { plainText } from '../utils/globalSearch.mjs'
+import { textMatchesHighlight, useSearchHighlightPending } from '../utils/searchHighlight.mjs'
 
+/** 五个部位。key 直接用字段前缀，搜索定位时也是按这个 key 切页签。 */
+const ARTIFACT_PIECES = [
+  { key: 'flower', label: '生之花', nameKey: 'flower_name_zh', imgKey: 'flower_image', descKey: 'flower_description_zh', storyKey: 'flower_story_zh' },
+  { key: 'plume', label: '死之羽', nameKey: 'plume_name_zh', imgKey: 'plume_image', descKey: 'plume_description_zh', storyKey: 'plume_story_zh' },
+  { key: 'sands', label: '时之沙', nameKey: 'sands_name_zh', imgKey: 'sands_image', descKey: 'sands_description_zh', storyKey: 'sands_story_zh' },
+  { key: 'goblet', label: '空之杯', nameKey: 'goblet_name_zh', imgKey: 'goblet_image', descKey: 'goblet_description_zh', storyKey: 'goblet_story_zh' },
+  { key: 'circlet', label: '理之冠', nameKey: 'circlet_name_zh', imgKey: 'circlet_image', descKey: 'circlet_description_zh', storyKey: 'circlet_story_zh' },
+]
+import { ShareButton, useShareCard } from '../components/ShareCard'
+import { buildArtifactShareSpec } from '../utils/shareCardSpecs.mjs'
+
+/**
+ * 圣遗物详情 —— 现为「圣遗物」板块右侧详情栏的内容，不再是独立页面。
+ * 仍保留默认导出，供 /artifacts/:id 这种深链直接渲染（见 App.jsx 路由）。
+ */
 export default function ArtifactDetailPage() {
   const { id } = useParams()
+  return <ArtifactDetailPanel id={id} />
+}
+
+/**
+ * @param {object} props
+ * @param {string|number} props.id 圣遗物 id（详情栏当前选中项）
+ */
+export function ArtifactDetailPanel({ id }) {
   return (
     <PageMemoryProvider pageKey={`artifact_${id}`}>
-      <ArtifactDetailContent />
+      <ArtifactDetailContent id={id} />
     </PageMemoryProvider>
   )
 }
 
-function ArtifactDetailContent() {
-  const { id } = useParams()
+function ArtifactDetailContent({ id }) {
   const { query } = useDb()
-  const { backToList, consumeBackToList } = useNav()
+  const share = useShareCard()
   const [artifact, setArtifact] = useState(null)
   const [loading, setLoading] = useState(true)
   const [editOpen, setEditOpen] = useState(false)
@@ -34,9 +57,24 @@ function ArtifactDetailContent() {
   const [selectedPiece, setSelectedPiece] = useState('flower')
   // 炼武秘境关联标点（摹忆中枢变更时自动刷新）
   const domainIndex = useDomainSources()
+  const highlightPending = useSearchHighlightPending()
+  const highlightPieceRef = useRef(null)
   useDetailScroll('artifact', id)
 
-  useEffect(() => { consumeBackToList(); loadAll() }, [id])
+  useEffect(() => { loadAll() }, [id])
+
+  // 全局搜索命中「死之羽故事」这类不在当前部位页签里的正文：先把部位切过去，
+  // 否则 SearchHighlightHost 在页面上根本找不到这段文字。
+  useEffect(() => {
+    if (!artifact || !highlightPending || highlightPending.category !== 'artifacts') return
+    if (highlightPending.route.split(/[?#]/)[0] !== `/artifacts/${id}`) return
+    if (highlightPieceRef.current === highlightPending.token) return
+    const hit = ARTIFACT_PIECES.find(p => [artifact[p.descKey], artifact[p.storyKey]]
+      .some(text => textMatchesHighlight(plainText(text), highlightPending.query)))
+    if (!hit) return
+    highlightPieceRef.current = highlightPending.token
+    setSelectedPiece(hit.key)
+  }, [artifact, highlightPending, id])
 
   async function loadAll() {
     try {
@@ -75,10 +113,6 @@ function ArtifactDetailContent() {
     }
   }
 
-  function handleBack() {
-    backToList('/artifacts', artifact?.id)
-  }
-
   if (loading) {
     return (
       <div className="h-full flex items-center justify-center">
@@ -89,33 +123,28 @@ function ArtifactDetailContent() {
 
   if (!artifact) {
     return (
-      <div className="p-8 text-center text-surface-500">
-        圣遗物未找到
-        <button onClick={handleBack} className="ml-2 text-primary-400 hover:underline">返回列表</button>
-      </div>
+      <div className="p-8 text-center text-surface-500">圣遗物未找到</div>
     )
   }
 
-  const pieces = [
-    { key: 'flower_name_zh', label: '生之花', imgKey: 'flower_image', descKey: 'flower_description_zh', storyKey: 'flower_story_zh' },
-    { key: 'plume_name_zh', label: '死之羽', imgKey: 'plume_image', descKey: 'plume_description_zh', storyKey: 'plume_story_zh' },
-    { key: 'sands_name_zh', label: '时之沙', imgKey: 'sands_image', descKey: 'sands_description_zh', storyKey: 'sands_story_zh' },
-    { key: 'goblet_name_zh', label: '空之杯', imgKey: 'goblet_image', descKey: 'goblet_description_zh', storyKey: 'goblet_story_zh' },
-    { key: 'circlet_name_zh', label: '理之冠', imgKey: 'circlet_image', descKey: 'circlet_description_zh', storyKey: 'circlet_story_zh' },
-  ]
-  const selectedPieceData = pieces.find(p => p.key.startsWith(selectedPiece)) || pieces[0]
+  const pieces = ARTIFACT_PIECES
+  const selectedPieceData = pieces.find(p => p.key === selectedPiece) || pieces[0]
+
+  function openShareArtifact() {
+    share.open({
+      title: '分享圣遗物',
+      subtitle: artifact.name_zh,
+      buildSpec: () => buildArtifactShareSpec({ artifact }),
+    })
+  }
 
   return (
     <div className="animate-fade-in">
       {/* Banner */}
-      <div className="relative px-8 py-10 border-b border-surface-800 overflow-hidden">
+      <div className="relative px-5 py-6 border-b border-surface-800 overflow-hidden">
         <div className="absolute inset-0 bg-surface-900" />
-        <button onClick={handleBack} className="relative z-10 self-start inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs bg-[rgb(var(--color-1))] text-[rgb(var(--btn-text-1)_/_0.8)] hover:bg-[rgb(var(--scrollbar-thumb))] hover:text-[rgb(var(--btn-text-4th))] hover:scale-105 transition-all mb-6">
-          <ArrowLeft className="w-3.5 h-3.5" />
-          返回圣遗物列表
-        </button>
-        <div className="relative z-10 flex items-start justify-between">
-          <div className="flex items-start gap-6">
+        <div className="relative z-10 flex flex-wrap items-start justify-between gap-4">
+          <div className="flex items-start gap-4 min-w-0">
             <div
               className="w-28 h-28 rounded-2xl bg-surface-800/50 border border-surface-600 flex items-center justify-center flex-shrink-0 overflow-hidden shadow-lg cursor-pointer hover:scale-105 transition-transform"
               onClick={() => (artifact.image || artifact.flower_image || artifact.circlet_image) && setLightbox({ filename: artifact.image || artifact.flower_image || artifact.circlet_image, label: artifact.name_zh })}
@@ -128,9 +157,9 @@ function ArtifactDetailContent() {
                 <Gem className="w-10 h-10 text-surface-500" />
               )}
             </div>
-            <div>
-              <div className="flex items-center gap-3 mb-1">
-                <h1 className="text-2xl font-bold tracking-tight">{artifact.name_zh}</h1>
+            <div className="min-w-0">
+              <div className="flex flex-wrap items-center gap-x-3 gap-y-1 mb-1">
+                <h1 className="text-xl font-bold tracking-tight"><ColoredText text={artifact.name_zh} /></h1>
                 <span className="text-amber-400 text-sm">{'★'.repeat(artifact.max_rarity || 5)}</span>
               </div>
               {artifact.name_en && <p className="text-sm text-surface-400">{artifact.name_en}</p>}
@@ -145,13 +174,16 @@ function ArtifactDetailContent() {
               )}
             </div>
           </div>
-          <button onClick={() => setEditOpen(true)} className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs bg-[rgb(var(--color-1))] text-[rgb(var(--btn-text-1)_/_0.8)] hover:bg-[rgb(var(--scrollbar-thumb))] hover:text-[rgb(var(--btn-text-4th))] hover:scale-105 transition-all">
-            <Edit3 className="w-3.5 h-3.5" />编辑
-          </button>
+          <div className="flex items-center gap-2 flex-shrink-0">
+            <ShareButton onClick={openShareArtifact} />
+            <button onClick={() => setEditOpen(true)} className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs whitespace-nowrap bg-[rgb(var(--color-1))] text-[rgb(var(--btn-text-1)_/_0.8)] hover:bg-[rgb(var(--scrollbar-thumb))] hover:text-[rgb(var(--btn-text-4th))] hover:scale-105 transition-all">
+              <Edit3 className="w-3.5 h-3.5" />编辑
+            </button>
+          </div>
         </div>
       </div>
 
-      <div className="px-8 py-6 space-y-8 max-w-5xl">
+      <div className="px-5 py-5 space-y-6" data-ui-glass-read="">
         {/* Set Bonuses */}
         {(artifact.two_piece_bonus || artifact.four_piece_bonus) && (
           <SectionCard icon={<Star className="w-4 h-4" />} title="套装效果">
@@ -179,10 +211,10 @@ function ArtifactDetailContent() {
               <div key={p.key} className="text-center">
                 <div
                   className={`aspect-square bg-surface-800/50 rounded-xl border flex items-center justify-center mb-2 overflow-hidden cursor-pointer transition-colors ${
-                    selectedPiece === p.key.replace('_name_zh', '') ? 'border-primary-500 ring-1 ring-primary-500/30' : 'border-surface-700 hover:border-primary-500/50'
+                    selectedPiece === p.key ? 'border-primary-500 ring-1 ring-primary-500/30' : 'border-surface-700 hover:border-primary-500/50'
                   }`}
                   onClick={() => {
-                    setSelectedPiece(p.key.replace('_name_zh', ''))
+                    setSelectedPiece(p.key)
                     artifact[p.imgKey] && setLightbox({ filename: artifact[p.imgKey], label: artifact.name_zh + ' · ' + p.label })
                   }}
                 >
@@ -193,14 +225,14 @@ function ArtifactDetailContent() {
                   )}
                 </div>
                 <p className="text-xs text-surface-400">{p.label}</p>
-                <p className="text-[11px] text-surface-300 font-medium mt-0.5">{artifact[p.key] || '-'}</p>
+                <p className="text-[11px] text-surface-300 font-medium mt-0.5">{artifact[p.nameKey] || '-'}</p>
               </div>
             ))}
           </div>
           {/* 部件选择 Tab */}
           <div className="flex gap-1 bg-surface-800/50 rounded-lg p-0.5">
             {pieces.map(p => {
-              const pieceKey = p.key.replace('_name_zh', '')
+              const pieceKey = p.key
               return (
                 <button
                   key={pieceKey}
@@ -282,6 +314,9 @@ function SectionCard({ icon, title, children }) {
   return (
     <div className="rounded-xl border border-surface-800 bg-surface-900/50 overflow-hidden">
       <div
+        data-search-expandable
+        data-collapsed={collapsed ? '1' : '0'}
+        aria-expanded={!collapsed}
         className="flex items-center gap-2 px-5 py-3 border-b border-surface-800 cursor-pointer select-none hover:bg-surface-800/30 transition-colors"
         onClick={() => setCollapsed(!collapsed)}
       >
@@ -300,13 +335,13 @@ function LocalImage({ filename, className = '' }) {
   const handleDrag = useImageDrag(filename)
   useEffect(() => {
     let cancelled = false
-    async function load() {
-      if (filename) {
-        const data = await readImage(filename)
-        if (!cancelled && data) setSrc(data)
-      }
-    }
-    load()
+    // 切换条目时先清掉旧图；否则新条目没有图片（或读取失败）会继续显示上一条的图。
+    setSrc(null)
+    if (!filename) return () => { cancelled = true }
+    ;(async () => {
+      const data = await readImage(filename)
+      if (!cancelled && data) setSrc(data)
+    })()
     return () => { cancelled = true }
   }, [filename, readImage])
   if (!src) return <span className="text-surface-500 text-xs">-</span>

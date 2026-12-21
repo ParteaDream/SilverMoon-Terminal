@@ -6,12 +6,13 @@
  * 又最难在界面上复现的判断（书名跨站匹配、卷与正文的配对、观测枢的假正文），
  * 需要能用 node 直接跑单测（见 scripts/test-book-merge.mjs）。
  *
- * ── 数据源分工（依据两站实测字段能力）──
+ * ── 数据源分工（依据各源实测字段能力）──
  *   bilibili wiki  ：书籍清单与全部筛选维度（稀有度/体裁/国家/实装版本/图鉴）、
  *                    卷名/每卷获取地点/每卷描述。action=ask 一次请求即返回全部书籍。
  *   米游社观测枢   ：卷正文（HTML 段落，排版比 wikitext 干净）、作者、获取方式分类。
- *                    封面两者都有，wiki 的尺寸更稳定（195~220px，观测枢旧书仅 98px），
- *                    因此封面**优先取 wiki**，观测枢作为兜底。
+ *   HoYoLAB wiki   ：书籍封面（官方 icon，menu_id=12）。正文模块只有文字、
+ *                    画廊为空，因此插图仍以 bilibili wiki 为准；封面未收录时回退
+ *                    bilibili wiki 的 File:<书名>.png / 观测枢 icon。
  *
  * ── 两个必须挡住的坑 ──
  *   1. 观测枢的 modules[] 顺序**不等于**卷序（清泉之心是 一/四/二/三，极星舞剧集更乱），
@@ -779,9 +780,12 @@ function applyRawVolumeContent(wikiBooks, rawFieldsByTitle) {
  * @param {object} args
  * @param {object|null} args.wiki    parseWikiAsk 的一条
  * @param {object|null} args.mihoyo  { name, contentId, icon, categories, sourceTypes, volumes }
- * @param {string} [args.wikiCoverUrl]  wiki 的 File:<书名>.png 地址（优先）
+ * @param {string} [args.wikiCoverUrl]  wiki 的 File:<书名>.png 地址（兼容旧调用）
+ * @param {string} [args.coverUrl]      最终选用的封面地址（优先于 wikiCoverUrl）
+ * @param {string} [args.coverSource]   封面来源：hoyolab / biligame / mihoyo
+ * @param {number|string} [args.bookId] 本地书籍 ID（官方封面用 BookHQ_<id> 命名）
  */
-function buildBookPayload({ wiki, mihoyo, wikiCoverUrl }) {
+function buildBookPayload({ wiki, mihoyo, wikiCoverUrl, coverUrl, coverSource, bookId }) {
   const name = displayName((wiki && wiki.name_zh) || (mihoyo && mihoyo.name) || '');
   if (!name) return null;
 
@@ -845,8 +849,12 @@ function buildBookPayload({ wiki, mihoyo, wikiCoverUrl }) {
     }
   }
 
-  const imageUrl = wikiCoverUrl || (mihoyo && mihoyo.icon) || '';
-  const altUrl = wikiCoverUrl ? ((mihoyo && mihoyo.icon) || '') : '';
+  const imageUrl = coverUrl || wikiCoverUrl || (mihoyo && mihoyo.icon) || '';
+  const altUrl = [wikiCoverUrl, mihoyo && mihoyo.icon]
+    .find(url => url && url !== imageUrl) || '';
+  const imageName = coverSource === 'hoyolab' && bookId != null
+    ? bookCoverImageName(bookId)
+    : (imageUrl ? bookImageKey(name) : '');
 
   return {
     name_zh: name,
@@ -864,10 +872,10 @@ function buildBookPayload({ wiki, mihoyo, wikiCoverUrl }) {
     wiki_title: (wiki && wiki.title) || '',
     mihoyo_id: (mihoyo && mihoyo.contentId) || null,
     volume_count: volumes.length,
-    image: imageUrl ? `${bookImageKey(name)}.png` : '',
+    image: imageName ? `${imageName}.png` : '',
     image_url: imageUrl,
     image_alt_url: altUrl,
-    image_source: wikiCoverUrl ? 'biligame' : (mihoyo && mihoyo.icon ? 'mihoyo' : ''),
+    image_source: coverSource || (wikiCoverUrl ? 'biligame' : (mihoyo && mihoyo.icon ? 'mihoyo' : '')),
     volumes,
     images,
     debug: {
@@ -894,6 +902,36 @@ function summarizeMihoyoCategories(mihoyoBooks) {
     for (const c of m.categories || []) counter.set(c, (counter.get(c) || 0) + 1);
   }
   return [...counter.entries()].sort((a, b) => b[1] - a[1]);
+}
+
+
+/**
+ * HoYoLAB wiki 的书籍封面匹配。
+ *
+ * HoYoLAB 的书籍目录按「卷」收录（石书辑录·卷一、古老的考察日志·其之一），
+ * 而本地 books 表把同一系列合成一本；先精确匹配，再允许「一方是另一方前缀」
+ * 的系列匹配，取名字最短的那一项（最接近系列本体）。
+ * @param {string} name 本地书名
+ * @param {Array<{name:string,url:string,id?:string}>} items HoYoLAB 目录
+ */
+function matchHoyolabCover(name, items) {
+  const key = matchKey(name)
+  if (!key) return null
+  const normalized = (items || [])
+    .filter(item => item && item.url)
+    .map(item => ({ ...item, _key: matchKey(item.name) }))
+    .filter(item => item._key)
+  const exact = normalized.find(item => item._key === key)
+  if (exact) return exact
+  const prefixed = normalized
+    .filter(item => item._key.startsWith(key) || key.startsWith(item._key))
+    .sort((a, b) => a._key.length - b._key.length || String(a.id || '').localeCompare(String(b.id || '')))
+  return prefixed[0] || null
+}
+
+/** 官方封面文件名基名：用本地书籍 ID，迁移与爬虫共用同一套命名。 */
+function bookCoverImageName(bookId) {
+  return `BookHQ_${Number(bookId)}`
 }
 
 module.exports = {
@@ -926,6 +964,8 @@ module.exports = {
   matchVolumes,
   buildBookPayload,
   bookImageKey,
+  bookCoverImageName,
+  matchHoyolabCover,
   contentImageKey,
   CONTENT_IMAGE_RE,
   parseWikiBookTemplate,

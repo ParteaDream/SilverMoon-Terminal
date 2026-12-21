@@ -269,6 +269,21 @@ export async function saveFoodData(query, rawData, opts = {}) {
     await query(`UPDATE foods SET ${fields.join(', ')} WHERE id = ?`, [...values, foodId])
   }
 
+  // ── 特殊料理 → 料理原型 ──
+  // 关联锚点记在**基础菜**身上（foods.special_char = 角色名，foods.specialty = 特殊料理名），
+  // 不是记在特殊料理自己身上；只写自己的话 dishLinks.findDishPrototype 查不到原型。
+  // 爬特殊料理时观测枢会带出它所属的基础菜名（prototype_name），这里回填那一行。
+  // 只补空值：已有的人工关联优先级更高。
+  const prototypeName = String(data.prototype_name || '').trim()
+  const specialChar = String(data.special_char || '').trim()
+  if (prototypeName && specialChar && data.name_zh) {
+    await query(
+      `UPDATE foods SET special_char = ?, specialty = ?
+       WHERE name_zh = ? AND type <> 'special' AND (special_char IS NULL OR special_char = '')`,
+      [specialChar, String(data.name_zh).trim(), prototypeName]
+    )
+  }
+
   // ── 三形态 ──
   let variantCount = 0
   const variants = Array.isArray(data.variants) ? data.variants.filter(v => v && v.kind) : []

@@ -6,6 +6,8 @@ import { useNav } from '../context/NavContext'
 import { flushPageStates, saveScrollStateSync, loadScrollState } from '../utils/pageStateStore'
 import { applyScrollSnapshot, captureScrollSnapshot } from '../utils/scrollMemory.mjs'
 import DataTable from '../components/DataTable'
+import SplitDetail from '../components/SplitDetail'
+import useSplitDetail from '../hooks/useSplitDetail'
 import SearchBar from '../components/SearchBar'
 import EditModal, { FormInput } from '../components/EditModal'
 import { useImageDrag } from '../hooks/useImageDrag'
@@ -17,6 +19,10 @@ import useOverlay from '../hooks/useOverlay'
 import { stripFormatting } from '../utils/colorMarkup'
 import { stripMarkdown } from '../utils/markdown'
 import { useTypeColor } from '../hooks/useTypeColor'
+import { ShareIconButton, useShareCard } from '../components/ShareCard'
+import ExportXlsxButton from '../components/ExportXlsxButton'
+import { buildGameDataShareSpec } from '../utils/shareCardSpecs.mjs'
+import { buildDataTableSheets, buildGameDataListSheet } from '../utils/tableExport.mjs'
 
 const CATEGORIES = {
   damage_formula: '计算公式',
@@ -249,7 +255,7 @@ const LINK_TYPES = [
     query: (q) => q ? `SELECT id, name_zh AS label, simple_art AS image, category FROM weapons WHERE name_zh LIKE '%' || ? || '%' ORDER BY id LIMIT 500` : `SELECT id, name_zh AS label, simple_art AS image, category FROM weapons ORDER BY id LIMIT 9999` },
   { key: 'artifacts', label: '圣遗物', imageField: 'image',
     query: (q) => q ? `SELECT id, name_zh AS label, COALESCE(image, flower_image) AS image FROM artifacts WHERE name_zh LIKE '%' || ? || '%' ORDER BY id LIMIT 500` : `SELECT id, name_zh AS label, COALESCE(image, flower_image) AS image FROM artifacts ORDER BY id LIMIT 9999` },
-  { key: 'materials', label: '材料', imageField: 'image',
+  { key: 'materials', label: '物品', imageField: 'image',
     query: (q) => q ? `SELECT id, name_zh AS label, image FROM materials WHERE name_zh LIKE '%' || ? || '%' ORDER BY id LIMIT 500` : `SELECT id, name_zh AS label, image FROM materials ORDER BY id LIMIT 9999` },
 ]
 
@@ -510,6 +516,7 @@ function RelatedLinksDisplay({ sourceId, sourceType, onBeforeNavigate }) {
 
 export default function GameDataPage() {
   const { query, devMode } = useDb()
+  const share = useShareCard()
   const { consumeBackToList } = useNav()
   const restoringScroll = useRef(false)
   const listScrollRef = useRef(null)  // 左侧数据列表滚动容器
@@ -522,21 +529,31 @@ export default function GameDataPage() {
   const [selected, setSelected] = useState(new Set())
   const [saving, setSaving] = useState(false)
   const [multiSelect, setMultiSelect] = useState(false)      // 多选模式开关
-  const [activeDetailId, setActiveDetailId] = useState(null)  // 右侧详情面板当前条目 ID
   const [relatedLinksKey, setRelatedLinksKey] = useState(0)    // 相关链接刷新键
   const [lightbox, setLightbox] = useState(null)              // 图片预览
   const [searchParams] = useSearchParams()
 
-  // 从 URL 查询参数打开详情面板（支持从关联链接跳转到指定条目）
-  useEffect(() => {
-    const detailId = searchParams.get('detail_id')
-    if (detailId && data.length > 0) {
-      const id = parseInt(detailId, 10)
-      if (!isNaN(id) && data.some(d => d.id === id)) {
-        setActiveDetailId(id)
-      }
-    }
-  }, [searchParams, data])
+  // 右侧详情栏的选中项/宽度/展开收起统一由 useSplitDetail 管理
+  // （与武器/圣遗物等板块同一套行为：进入默认打开首条、宽度可拖拽自适应）
+  const requestedDetailId = searchParams.get('detail_id') || searchParams.get('detail')
+  const split = useSplitDetail({
+    storageKey: 'gamedata',
+    items: data,
+    initialId: requestedDetailId,
+    enabled: data.length > 0,
+    listRef: listScrollRef,
+  })
+  const { activeId: activeDetailId, setActiveId: setActiveDetailId } = split
+  const activeDetail = activeDetailId != null ? data.find(d => d.id === activeDetailId) : null
+
+  function openShareData(row) {
+    if (!row) return
+    share.open({
+      title: '分享数据',
+      subtitle: row.title_zh,
+      buildSpec: () => buildGameDataShareSpec({ row }),
+    })
+  }
 
   async function loadData() {
     const result = await query('SELECT * FROM game_data ORDER BY category DESC, title_zh DESC')
@@ -738,25 +755,6 @@ export default function GameDataPage() {
     })()
   }, [])
 
-  // 数据加载完成后，若保存的条目不存在则关闭详情
-  useEffect(() => {
-    if (activeDetailId != null && data.length > 0) {
-      const exists = data.some(d => d.id === activeDetailId)
-      if (!exists) setActiveDetailId(null)
-    }
-  }, [data, activeDetailId])
-
-  // Handle ?detail=ID query param for direct navigation
-  useEffect(() => {
-    const detailId = searchParams.get('detail')
-    if (detailId && data.length > 0) {
-      const id = Number(detailId)
-      if (!isNaN(id) && data.some(d => d.id === id)) {
-        setActiveDetailId(id)
-      }
-    }
-  }, [data, searchParams])
-
   // 保存滚动位置：直接读取左侧列表的 scrollTop
   useLayoutEffect(() => {
     const el = listScrollRef.current
@@ -787,9 +785,39 @@ export default function GameDataPage() {
   }, [activeDetailId, data])
 
   return (
-    <div className="pt-6 px-6 pb-0 flex gap-4 h-full min-h-0">
-      {/* ═══ 左侧：表格区 ═══ */}
-      <div ref={listScrollRef} className={`${activeDetailId ? 'w-[420px] flex-shrink-0' : 'flex-1'} overflow-auto`}>
+    <>
+    <SplitDetail
+      state={split}
+      storageKey="gamedata"
+      className="gap-3 pt-6 px-6 pb-6"
+      detailTitle={activeDetail ? `${CATEGORIES[activeDetail.category] || activeDetail.category || ''} · ${activeDetail.title_zh}` : '数据详情'}
+      detailActions={activeDetail ? (
+        <div className="flex items-center gap-0.5">
+          {(() => {
+            const sheets = buildDataTableSheets(activeDetail.tables)
+            if (sheets.length === 0) return null
+            return (
+              <ExportXlsxButton
+                fileName={`${activeDetail.title_zh || '数据'}_表格.xlsx`}
+                sheets={sheets}
+                label="导出表格"
+                title="把该条目的全部表格导出为一个 XLSX（每张表一个工作表）"
+                helpTarget="data-export-all"
+                className="!px-2 !py-1 !text-[11px]"
+              />
+            )
+          })()}
+          <ShareIconButton onClick={() => openShareData(activeDetail)} title="把这条数据整理成分享图" />
+          <button
+            onClick={() => openEdit(activeDetail)}
+            className="text-xs text-primary-400 hover:text-primary-300 transition-colors px-2 py-1"
+          >
+            编辑
+          </button>
+        </div>
+      ) : null}
+      list={(listWidth) => (
+      <div>
         {/* 多选开关 */}
         <div className="flex items-center gap-3 mb-3">
           <label className="flex items-center gap-2 cursor-pointer select-none">
@@ -808,6 +836,14 @@ export default function GameDataPage() {
               删除 ({selected.size})
             </button>
           )}
+          <ExportXlsxButton
+            fileName="游戏数据_列表.xlsx"
+            sheets={rows.length > 0 ? [buildGameDataListSheet(rows, CATEGORIES)] : []}
+            label="导出列表"
+            title="把当前筛选结果导出为 XLSX（分类 / 标题 / 内容 / 标签 / 更新时间）"
+            helpTarget="data-list-export"
+            className="!py-1.5"
+          />
           {devMode && data.length > 0 && (
             <button
               onClick={handleClearAll}
@@ -818,7 +854,8 @@ export default function GameDataPage() {
           )}
         </div>
 
-        <DataTable
+        <div data-help-target="data-table">
+          <DataTable
           title="游戏数据"
           columns={[
             {
@@ -870,37 +907,12 @@ export default function GameDataPage() {
           }
           itemIdKey="id"
         />
+        </div>
       </div>
+      )}
 
-      {/* ═══ 右侧：详情面板 ═══ */}
-      {activeDetailId && (() => {
-        const activeDetail = data.find(d => d.id === activeDetailId)
-        if (!activeDetail) return null
-        return (
-        <div className="flex-1 min-w-[420px] overflow-y-auto bg-surface-900 rounded-xl border border-surface-700 flex-shrink-0 animate-slide-up">
-          {/* 关闭按钮 */}
-          <div className="sticky top-0 z-10 flex items-center justify-between px-5 py-3 bg-surface-900/95 backdrop-blur-sm border-b border-surface-700 rounded-t-xl">
-            <div className="flex items-center gap-2">
-              <CategoryTag category={activeDetail.category} />
-              <h3 className="text-base font-semibold text-white">{activeDetail.title_zh}</h3>
-            </div>
-            <div className="flex items-center gap-2">
-              <button
-                onClick={() => openEdit(activeDetail)}
-                className="text-xs text-primary-400 hover:text-primary-300 transition-colors px-2 py-1"
-              >
-                编辑
-              </button>
-              <button
-                onClick={() => setActiveDetailId(null)}
-                className="p-1.5 rounded-lg text-surface-400 hover:text-white hover:bg-surface-700 transition-colors"
-              >
-                <X className="w-4 h-4" />
-              </button>
-            </div>
-          </div>
-
-          {/* 详情内容 */}
+      // 右侧详情栏正文（头部工具条由 SplitDetail 统一提供）
+      detail={activeDetail ? (
           <div className="px-5 py-4">
             {/* 图片展示 */}
             {(() => {
@@ -951,13 +963,20 @@ export default function GameDataPage() {
                 try { tbls = JSON.parse(tbls) } catch (_) { tbls = [] }
               }
               if (Array.isArray(tbls) && tbls.length > 0) {
-                return tbls.map((table, ti) => (
+                return tbls.map((table, ti) => {
+                  const sheets = buildDataTableSheets([table])
+                  return (
                   <div key={ti} className="mb-4 border border-surface-700 rounded-lg overflow-hidden">
-                    {table.title && (
-                      <div className="px-3 py-2 bg-surface-800/60 border-b border-surface-700">
-                        <span className="text-xs font-medium text-surface-300">{table.title}</span>
-                      </div>
-                    )}
+                    <div className="flex items-center justify-between gap-2 px-3 py-1.5 bg-surface-800/60 border-b border-surface-700">
+                      <span className="text-xs font-medium text-surface-300">{table.title || `表格 ${ti + 1}`}</span>
+                      <ExportXlsxButton
+                        fileName={`${activeDetail.title_zh || '数据'}_${table.title || `表格${ti + 1}`}.xlsx`}
+                        sheets={sheets}
+                        iconOnly
+                        title={`把「${table.title || `表格 ${ti + 1}`}」导出为 XLSX`}
+                        helpTarget="data-export-one"
+                      />
+                    </div>
                     <div className="overflow-x-auto">
                       <table className="w-full text-xs">
                         {table.headers && table.headers.length > 0 && (
@@ -985,7 +1004,8 @@ export default function GameDataPage() {
                       </table>
                     </div>
                   </div>
-                ))
+                  )
+                })
               }
               return null
             })()}
@@ -1013,9 +1033,8 @@ export default function GameDataPage() {
               }}
             />
           </div>
-        </div>
-        )
-      })()}
+      ) : null}
+    />
 
       {/* ═══ 编辑弹窗 ═══ */}
       <EditModal
@@ -1056,7 +1075,7 @@ export default function GameDataPage() {
       {lightbox && (
         <Lightbox filename={lightbox.filename} label={lightbox.label} onClose={() => setLightbox(null)} />
       )}
-    </div>
+    </>
   )
 }
 
@@ -1069,13 +1088,15 @@ function DetailImage({ filename, onClick }) {
 
   useEffect(() => {
     let cancelled = false
-    async function load() {
+    setSrc(null)
+    setNatural({ w: 0, h: 0 })
+    if (!filename) return () => { cancelled = true }
+    ;(async () => {
       const data = await readImage(filename)
       if (!cancelled && data) setSrc(data)
-    }
-    load()
+    })()
     return () => { cancelled = true }
-  }, [filename])
+  }, [filename, readImage])
 
   if (!src) {
     return <div className="w-32 h-32 rounded-lg bg-surface-800 animate-pulse flex-shrink-0" />

@@ -16,6 +16,13 @@
  * Run: env -u ELECTRON_RUN_AS_NODE electron scripts/test-scroll-restore.cjs
  */
 const { app } = require('electron')
+// 受限环境（无 GUI 沙箱 / CI）里跑：SILVERMOON_TEST_NO_SANDBOX=1
+if (process.env.SILVERMOON_TEST_NO_SANDBOX === '1') {
+  app.commandLine.appendSwitch('no-sandbox')
+  app.commandLine.appendSwitch('disable-gpu')
+  app.disableHardwareAcceleration()
+}
+
 const fs = require('fs')
 const os = require('os')
 const path = require('path')
@@ -76,8 +83,12 @@ async function waitFor(win, expr, label, timeoutMs = 30000) {
   throw new Error(`timeout waiting for ${label}`)
 }
 
+// 两栏布局（武器/圣遗物/背包/食物/书籍/数据/站点）的列表是页内独立滚动容器，
+// 快照与滚动操作都必须落在它身上；其它页面仍旧是 <main>。
+const SCROLLER = `(document.querySelector('[data-split-detail] > div > div.overflow-y-auto') || document.querySelector('main'))`
+
 const makeSnap = (sel) => `(() => {
-  const main = document.querySelector('main')
+  const main = ${SCROLLER}
   if (!main) return null
   const mr = main.getBoundingClientRect()
   const mainTop = mr.top, mainBottom = mr.bottom
@@ -118,7 +129,7 @@ const SNAP = makeSnap('[data-item-id]')
 /** 等滚动位置稳定下来（连续多次采样不变），再看最终结果 */
 async function waitScrollSettled(win, sel, opts = {}) {
   const { samples = 6, gap = 200, timeoutMs = 9000 } = opts
-  const read = `(() => { const m = document.querySelector('main'); return m ? Math.round(m.scrollTop) : -1 })()`
+  const read = `(() => { const m = ${SCROLLER}; return m ? Math.round(m.scrollTop) : -1 })()`
   const deadline = Date.now() + timeoutMs
   let last = -1, same = 0
   while (Date.now() < deadline) {
@@ -135,7 +146,7 @@ async function settle(win, opts = {}) {
   const { rounds = 12, gap = 260, quiet = 3 } = opts
   let stable = 0, last = -1
   for (let i = 0; i < rounds; i++) {
-    const h = await exec(win, `document.querySelector('main') ? document.querySelector('main').scrollHeight : 0`)
+    const h = await exec(win, `(${SCROLLER}) ? (${SCROLLER}).scrollHeight : 0`)
     if (h === last && h > 0) { stable++; if (stable >= quiet) return h } else { stable = 0 }
     last = h
     await wait(gap)
@@ -145,9 +156,9 @@ async function settle(win, opts = {}) {
 
 async function scrollToBottom(win) {
   for (let i = 0; i < 8; i++) {
-    await exec(win, `(() => { const m = document.querySelector('main'); m.scrollTop = m.scrollHeight })()`)
+    await exec(win, `(() => { const m = ${SCROLLER}; m.scrollTop = m.scrollHeight })()`)
     await wait(280)
-    const at = await exec(win, `(() => { const m = document.querySelector('main'); return Math.abs(m.scrollTop - (m.scrollHeight - m.clientHeight)) < 2 })()`)
+    const at = await exec(win, `(() => { const m = ${SCROLLER}; return Math.abs(m.scrollTop - (m.scrollHeight - m.clientHeight)) < 2 })()`)
     if (at) break
   }
   await settle(win)
@@ -184,7 +195,7 @@ async function gotoList(win, key, via = uniqueVia()) {
 /** 打开当前视口内最后一张卡片，返回其 id */
 async function openBottomCard(win, key) {
   const id = await exec(win, `(() => {
-    const main = document.querySelector('main')
+    const main = ${SCROLLER}
     const mr = main.getBoundingClientRect()
     const cards = [...document.querySelectorAll('[data-item-id]')]
     const vis = cards.filter(el => { const r = el.getBoundingClientRect(); return r.bottom > mr.top + 4 && r.top < mr.bottom - 4 })
@@ -243,7 +254,14 @@ function diff(a, b, tolerance = 4) {
   if (a.atBottom !== b.atBottom) problems.push(`贴着底部: ${a.atBottom} → ${b.atBottom}`)
   if (a.lastCardId !== b.lastCardId) problems.push(`末条 ${a.lastCardId} → ${b.lastCardId}`)
   else if (a.lastCardHeight != null && Math.abs(a.lastCardHeight - b.lastCardHeight) > tolerance) {
-    problems.push(`末条高度 ${a.lastCardHeight} → ${b.lastCardHeight}（末行未真正渲染）`)
+    // 只在"末行本来该被渲染"时才算问题：行用 content-visibility:auto 布局，浏览器会
+    // 记住上一次真实渲染的高度；两栏布局下列表宽度会随详情栏开合变化，远处未渲染行
+    // 的记忆高度跟着变，但用户看不到（锚点已经证明视口内容一致）。
+    const nearViewport = (s) => s.lastBottomInViewport != null && s.clientHeight > 0
+      && s.lastBottomInViewport < s.clientHeight * 1.5
+    if (nearViewport(a) || nearViewport(b)) {
+      problems.push(`末条高度 ${a.lastCardHeight} → ${b.lastCardHeight}（末行未真正渲染）`)
+    }
   }
   if (a.count !== b.count) problems.push(`条目数 ${a.count} → ${b.count}`)
   // 返回后页面必须可见：卡在 opacity-0 就是用户看到的"纯黑无内容"
@@ -290,7 +308,7 @@ async function scenarioInnerScroller(win, { key, position, leaveTo = uniqueVia()
 
 async function setPosition(win, position) {
   if (position === 'bottom') { await scrollToBottom(win); return }
-  await exec(win, `(() => { const m = document.querySelector('main'); m.scrollTop = Math.round((m.scrollHeight - m.clientHeight) * 0.55) })()`)
+  await exec(win, `(() => { const m = ${SCROLLER}; m.scrollTop = Math.round((m.scrollHeight - m.clientHeight) * 0.55) })()`)
   await settle(win)
 }
 
@@ -348,7 +366,7 @@ async function scenarioDetailPage(win, { key = 'characters' } = {}) {
   if (!opened) throw new Error('no card to open')
   await waitFor(win, `location.hash.startsWith(${JSON.stringify(cfg.detailPrefix)})`, 'detail page')
   await settle(win)
-  await exec(win, `(() => { const m = document.querySelector('main'); m.scrollTop = Math.round((m.scrollHeight - m.clientHeight) * 0.6) })()`)
+  await exec(win, `(() => { const m = ${SCROLLER}; m.scrollTop = Math.round((m.scrollHeight - m.clientHeight) * 0.6) })()`)
   await settle(win)
   const before = await exec(win, snapExpr)
   if (before.scrollTop < 100) throw new Error(`详情页不可滚动（scrollTop=${before.scrollTop}），场景无效`)
@@ -368,15 +386,20 @@ async function run(win) {
   await waitFor(win, `!!document.querySelector('main')`, 'react root')
   await wait(1500)
   const scenarios = [
-    { type: 'detail', key: 'weapons', position: 'bottom', back: 'backToList' },
-    { type: 'detail', key: 'weapons', position: 'middle', back: 'backToList' },
-    { type: 'detail', key: 'weapons', position: 'bottom', back: 'stepBack' },
+    // 只有角色还是"列表页 → 独立详情页"；其余板块的详情已并入列表页右侧详情栏，
+    // 点条目不离开列表，因此不存在"从详情返回列表"的滚动恢复场景
+    //（详情栏自身的滚动记忆由 scripts/test-split-detail.cjs 与
+    //  scripts/test-detail-open-top.cjs 覆盖）
     { type: 'detail', key: 'characters', position: 'bottom', back: 'backToList' },
     { type: 'detail', key: 'characters', position: 'middle', back: 'stepBack' },
-    { type: 'detail', key: 'materials', position: 'bottom', back: 'backToList' },
-    { type: 'detail', key: 'materials', position: 'bottom', back: 'stepBack' },
-    { type: 'detail', key: 'materials', position: 'middle', back: 'backToList' },
-    { type: 'detail', key: 'artifacts', position: 'bottom', back: 'backToList' },
+    // 两栏板块的列表滚动：离开再上一步回来，位置必须还原
+    //（列表变成页内独立滚动容器后，快照落在哪就靠这条守住）
+    { type: 'stack', key: 'weapons', position: 'middle' },
+    { type: 'stack', key: 'weapons', position: 'bottom' },
+    { type: 'stack', key: 'materials', position: 'middle' },
+    { type: 'stack', key: 'materials', position: 'bottom' },
+    { type: 'stack', key: 'artifacts', position: 'middle' },
+    { type: 'stack', key: 'gamedata', position: 'middle' },
     // 其它板块：没有详情页，走"离开再上一步返回"
     { type: 'stack', key: 'challenges', position: 'middle' },
     { type: 'stack', key: 'challenges', position: 'bottom' },
@@ -385,7 +408,6 @@ async function run(win) {
     { type: 'stack', key: 'changelog', position: 'middle' },
     { type: 'stack', key: 'changelog', position: 'bottom' },
     { type: 'detailpage', key: 'characters' },
-    { type: 'detailpage', key: 'weapons' },
   ]
   const results = []
   for (const sc of scenarios) {

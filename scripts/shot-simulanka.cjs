@@ -441,19 +441,25 @@ async function run(win) {
     const cb = [...root.querySelectorAll('input[type=checkbox]')].find(x => x.closest('label') && x.closest('label').innerText.includes('首充双倍'))
     return {
       tiers: ['￥6.00','￥30.00','￥98.00','￥198.00','￥328.00','￥648.00'].filter(x => t.includes(x)).length,
-      doubled: t.includes('双倍！'),
-      extra: t.includes('额外赠'),
-      total6480: t.includes('12,960枚创世结晶'),
-      totalNormal: t.includes('8,080枚创世结晶'),
+      // 角标已换成官方贴图（首充双倍=星芒图 / 额外增=晶体标签底），文案作不得准，用 title 与底图认
+      doubled: !!root.querySelector('[title="首充双倍"]'),
+      extra: t.includes('额外增') && !root.querySelector('[title="首充双倍"]'),
+      // 卡面只写基础数量；双倍 / 额外增数量只在左上角标里出现
+      baseLabel: t.includes('6,480枚创世结晶'),
+      noDoubledTotal: !t.includes('12,960枚创世结晶'),
+      noBonusTotal: !t.includes('8,080枚创世结晶'),
       checked: !!(cb && cb.checked),
       billTab: t.includes('账单'),
-    }
+      // 档位卡面：官方道具槽底 + 六张充值卡面 + 人民币底
+      slotFrames: root.querySelectorAll('img[src*="UI_Mall_Purchase_Primogem"]').length,
+      hasSlotBg: !!root.querySelector('[style*="UI_MallSlotA_Bg0"]'),
+      hasMoneyBar: root.querySelectorAll('[style*="UI_MallSlotA_RealMoney_S"]').length,    }
   })()`
-  // 默认应为「未勾选 + 额外赠 + 8,080」
+  // 默认应为「未勾选 + 额外增角标 + 卡面 6,480（1,600 只在角标里）」
   report.steps.push({ step: 'shop-genesis-default', ...(await exec(win, readGenesis)) })
   report.shots.push(await shot(win, path.join(OUT_DIR, '19-shop-genesis.png')))
 
-  // 勾选首充双倍 → 应变成「双倍 + 12,960」
+  // 勾选首充双倍 → 角标换成星芒图，卡面仍是 6,480（+6480 只在角标里）
   await exec(win, `(() => {
     const root = ${IN_WIN}
     const cb = root && [...root.querySelectorAll('input[type=checkbox]')].find(x => x.closest('label') && x.closest('label').innerText.includes('首充双倍'))
@@ -462,6 +468,7 @@ async function run(win) {
   })()`)
   await wait(600)
   report.steps.push({ step: 'shop-genesis-on', ...(await exec(win, readGenesis)) })
+  report.shots.push(await shot(win, path.join(OUT_DIR, '19b-shop-genesis-doubled.png')))
   // 再取消勾选，回到默认态（后续充值流程按非双倍走）
   await exec(win, `(() => {
     const root = ${IN_WIN}
@@ -860,7 +867,7 @@ async function run(win) {
   })()`)) })
   report.shots.push(await shot(win, path.join(OUT_DIR, '21-pull-short.png')))
 
-  // 前往商城 → 凝取结晶 → 买 ￥648（首充双倍 → +12960 结晶）
+  // 前往商城 → 凝取结晶 → 买 ￥648（此时为非双倍 → 到账 8,080 结晶）
   await exec(win, clickText('前往商城'))
   await wait(1000)
   await exec(win, `(() => {
@@ -1048,8 +1055,11 @@ app.on('browser-window-created', (_e, win) => {
 
       && report.steps.some(s => s.step === 'shop-open' && s.open && s.tabs === 3 && s.hasPlus)
       && report.steps.some(s => s.step === 'shop-genesis-default'
-           && s.tiers === 6 && s.checked === false && s.extra && !s.doubled && s.totalNormal && s.billTab)
-      && report.steps.some(s => s.step === 'shop-genesis-on' && s.checked && s.doubled && s.total6480)
+           && s.tiers === 6 && s.checked === false && s.extra && !s.doubled
+           && s.baseLabel && s.noBonusTotal && s.noDoubledTotal && s.billTab
+           && s.slotFrames === 6 && s.hasSlotBg && s.hasMoneyBar === 6)
+      && report.steps.some(s => s.step === 'shop-genesis-on' && s.checked && s.doubled
+           && s.baseLabel && s.noDoubledTotal && s.noBonusTotal)
       && report.steps.some(s => s.step === 'shop-convert' && s.open)
       && report.steps.some(s => s.step === 'shop-bill' && s.rows >= 1 && s.hasPrice && s.hasGained && s.hasTotal)
       && report.steps.some(s => s.step === 'pull-direct-no-dialog' && s.ok === true)

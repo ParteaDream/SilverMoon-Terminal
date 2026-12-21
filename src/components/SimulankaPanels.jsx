@@ -1,21 +1,47 @@
 // ═════════════════════════════════════════════════════════════════
 // 希穆兰卡 · 抽卡记录 与 抽卡数据
 // ═════════════════════════════════════════════════════════════════
-import { useState, useMemo, useCallback } from 'react'
+import { useMemo, useCallback } from 'react'
 import { Search, Download, TrendingUp, Star, Sparkles, Coins, ChevronDown, ChevronRight, History } from 'lucide-react'
 import { POOL_IDS, POOL_LABEL, PITY_GROUP, overallStats, poolStats, hardPityOf } from '../utils/wishSimulator.js'
 import { SimButton, SimEmpty, SimItemIcon, rarityStyle, useSimImages } from './SimulankaShared'
 
 const RANK_TONE = { 5: 'text-amber-200', 4: 'text-purple-200', 3: 'text-sky-200' }
 
+const DEFAULT_FILTER = {
+  poolFilter: 'all',
+  rankFilter: { 3: true, 4: true, 5: true },
+  search: '',
+  importedOpen: false,   // 模拟前记录默认折叠
+}
+
 // ═════════════════════════════════════════════════════════════════
 // 抽卡记录
 // ═════════════════════════════════════════════════════════════════
-export function SimulankaRecords({ runtime, pools }) {
-  const [poolFilter, setPoolFilter] = useState('all')
-  const [rankFilter, setRankFilter] = useState({ 3: true, 4: true, 5: true })
-  const [search, setSearch] = useState('')
-  const [importedOpen, setImportedOpen] = useState(false)   // 模拟前记录默认折叠
+/**
+ * 筛选状态由父级（Simulanka）持有：切到「祈愿 / 抽卡数据」时本组件会卸载，
+ * 状态若留在这里就会被重置。父级只在新建 / 打开另一个存档时复位。
+ * @param {{filter?:object, setFilter?:Function}} props
+ */
+export function SimulankaRecords({ runtime, pools, filter, setFilter }) {
+  const current = { ...DEFAULT_FILTER, ...(filter || {}) }
+  const rankState = (filter && filter.rankFilter) || null
+  const rankFilter = useMemo(
+    () => ({ ...DEFAULT_FILTER.rankFilter, ...(rankState || {}) }),
+    [rankState],
+  )
+  const { poolFilter, search, importedOpen } = current
+  const patchFilter = useCallback((patch) => {
+    if (!setFilter) return
+    setFilter(prev => {
+      const base = {
+        ...DEFAULT_FILTER,
+        ...(prev || {}),
+        rankFilter: { ...DEFAULT_FILTER.rankFilter, ...((prev || {}).rankFilter || {}) },
+      }
+      return typeof patch === 'function' ? { ...base, ...patch(base) } : { ...base, ...patch }
+    })
+  }, [setFilter])
 
   const records = runtime.records
   const pass = useCallback((r) => {
@@ -50,13 +76,15 @@ export function SimulankaRecords({ runtime, pools }) {
   return (
     <div className="h-full flex flex-col">
       <div className="flex items-center gap-2 flex-wrap px-3 py-2 border-b border-white/10 shrink-0">
-        <button type="button" onClick={() => setPoolFilter('all')}
+        <button type="button" onClick={() => patchFilter({ poolFilter: 'all' })}
+          aria-pressed={poolFilter === 'all'}
           className={`px-2.5 py-1 rounded-lg text-[11px] border transition-colors ${
             poolFilter === 'all' ? 'bg-primary-500/20 border-primary-400/50 text-primary-200' : 'bg-white/5 border-white/10 text-white/60 hover:bg-white/10'}`}>
           全部
         </button>
         {poolIds.map(id => (
-          <button key={id} type="button" onClick={() => setPoolFilter(id)}
+          <button key={id} type="button" onClick={() => patchFilter({ poolFilter: id })}
+            aria-pressed={poolFilter === id}
             className={`px-2.5 py-1 rounded-lg text-[11px] border transition-colors ${
               poolFilter === id ? 'bg-primary-500/20 border-primary-400/50 text-primary-200' : 'bg-white/5 border-white/10 text-white/60 hover:bg-white/10'}`}>
             {POOL_LABEL[id]}
@@ -66,7 +94,9 @@ export function SimulankaRecords({ runtime, pools }) {
         <div className="flex items-center gap-1 ml-1">
           {[5, 4, 3].map(r => (
             <button key={r} type="button"
-              onClick={() => setRankFilter(f => ({ ...f, [r]: !f[r] }))}
+              onClick={() => patchFilter(prev => ({
+                rankFilter: { ...prev.rankFilter, [r]: !prev.rankFilter[r] },
+              }))}
               aria-pressed={rankFilter[r]}
               className={`px-2 py-1 rounded-lg text-[11px] border transition-colors ${
                 rankFilter[r] ? `${rarityStyle(r).chip}` : 'bg-white/5 border-white/10 text-white/35'}`}>
@@ -77,7 +107,7 @@ export function SimulankaRecords({ runtime, pools }) {
 
         <div className="relative ml-auto">
           <Search className="absolute left-2 top-1/2 -translate-y-1/2 w-3 h-3 text-white/35" aria-hidden="true" />
-          <input value={search} onChange={e => setSearch(e.target.value)} placeholder="搜索名称" aria-label="搜索记录"
+          <input value={search} onChange={e => patchFilter({ search: e.target.value })} placeholder="搜索名称" aria-label="搜索记录"
             className="w-32 pl-7 pr-2 py-1 text-[11px] rounded-lg bg-black/30 border border-white/10 text-white placeholder-white/30 focus:outline-none focus:border-primary-400/60" />
         </div>
         <SimButton size="sm" onClick={exportJson} disabled={records.length === 0}>
@@ -96,7 +126,7 @@ export function SimulankaRecords({ runtime, pools }) {
             <div className="border-t border-white/10">
               <button
                 type="button"
-                onClick={() => setImportedOpen(o => !o)}
+                onClick={() => patchFilter(prev => ({ importedOpen: !prev.importedOpen }))}
                 aria-expanded={importedOpen}
                 className="w-full flex items-center gap-2 px-3 py-2 bg-black/25 hover:bg-black/35 transition-colors text-left"
               >
@@ -183,18 +213,36 @@ function RecordTable({ rows, imgMap, title, hideHeader = false, emptyHint }) {
 // 抽卡数据
 // ═════════════════════════════════════════════════════════════════
 export function SimulankaStats({ runtime, pools }) {
-  const stats = useMemo(() => overallStats(runtime.records), [runtime.records])
+  /*
+   * 只统计**本次模拟期间**的抽取：导入的垫池 / 历史记录不算进抽数、出金率与时间线。
+   * 但「第几抽 · 小保底还是大保底」这些判断仍然带着导入的底子 ——
+   * 每条记录在落库时就已经按「垫池 + 历史」算好了 pity5/pity4 与 isUp/guaranteeUsed，
+   * 所以直接过滤掉导入记录并不会丢掉这部分信息。
+   */
+  const simRecords = useMemo(() => (runtime.records || []).filter(r => !r.imported), [runtime.records])
+  const stats = useMemo(() => overallStats(simRecords), [simRecords])
+  /** 记录 seq（全局）→ 本次模拟里的第几抽（1 起） */
+  const simIndex = useMemo(() => {
+    const m = new Map()
+    simRecords.forEach((r, i) => m.set(r.seq, i + 1))
+    return m
+  }, [simRecords])
   const { all, byPool, fiveStars } = stats
 
   const files = useMemo(() => fiveStars.slice(0, 60).map(t => t.art).filter(Boolean), [fiveStars])
   const imgMap = useSimImages(files, 96)
 
   if (all.total === 0) {
-    return <SimEmpty icon={TrendingUp} title="还没有抽卡数据" hint="开始祈愿后这里会实时统计出金率、平均抽数与五星时间线" />
+    return <SimEmpty icon={TrendingUp} title="还没有抽卡数据"
+      hint="开始祈愿后这里会实时统计出金率、平均抽数与五星时间线（只统计本次模拟的抽取）" />
   }
 
   return (
     <div className="h-full overflow-y-auto p-3 space-y-3">
+      <p className="text-[10px] text-white/40 leading-relaxed">
+        仅统计本次模拟的抽取；导入的垫池与历史记录不计入抽数与出金率，只用来判断「第几抽 · 小保底 / 大保底」。
+      </p>
+
       {/* 总览 */}
       <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-2">
         <StatCard label="总抽数" value={all.total} tone="white" />
@@ -280,7 +328,9 @@ export function SimulankaStats({ runtime, pools }) {
               <div key={t.seq + '-' + i}
                 className={`flex items-center gap-2.5 px-2.5 py-1.5 rounded-lg border ${
                   t.isUp ? 'border-amber-300/40 bg-amber-400/10' : 'border-white/10 bg-white/5'}`}>
-                <span className="w-9 text-[10px] text-white/40 tabular-nums shrink-0">#{t.seq}</span>
+                <span className="w-9 text-[10px] text-white/40 tabular-nums shrink-0" title="本次模拟的第几抽">
+                  #{simIndex.get(t.seq) ?? t.seq}
+                </span>
                 <SimItemIcon item={{ ...t, art: t.art, rarity: 5, type: t.itemType }} size={30} imgMap={imgMap} />
                 <span className={`text-xs truncate ${st.text}`}>{t.name}</span>
                 {t.isUp

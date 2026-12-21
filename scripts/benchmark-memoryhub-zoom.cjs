@@ -30,6 +30,9 @@ app.setPath('userData', profileDir)
 app.commandLine.appendSwitch('disable-background-timer-throttling')
 app.commandLine.appendSwitch('disable-renderer-backgrounding')
 app.commandLine.appendSwitch('disable-backgrounding-occluded-windows')
+if (process.env.SILVERMOON_TEST_NO_SANDBOX === '1') {
+  app.commandLine.appendSwitch('no-sandbox')
+}
 
 let viteProcess = null
 let finished = false
@@ -160,7 +163,7 @@ async function createFixture() {
     },
     imagePackMode: imagePackSource ? 'external-real-images' : 'one-pixel-fixture',
   }
-  if (fixture.placements !== 767 || fixture.textboxes !== 277 || fixture.teleports !== 560) {
+  if (fixture.placements !== 950 || fixture.textboxes !== 334 || fixture.teleports !== 664) {
     db.close()
     throw new Error(`Unexpected MemoryHub fixture: ${JSON.stringify(fixture)}`)
   }

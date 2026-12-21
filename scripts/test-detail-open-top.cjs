@@ -229,6 +229,93 @@ async function scenario(win, { key, hash, label, listScroll, cycle, idx }) {
   }
 }
 
+/**
+ * 场景（两栏布局）：武器/圣遗物/背包/食物/书籍的详情已并入列表页右侧详情栏。
+ * 「新打开的详情要从顶部开始」在这套布局下等价于：
+ *   点到另一个条目时，详情栏的滚动位置必须回到顶部。
+ */
+const PANEL_PROBE = `(() => {
+  const root = document.querySelector('[data-split-detail]')
+  if (!root) return null
+  const panel = root.querySelector('section[data-detail-id]')
+  const panelScroller = panel ? panel.querySelector('div.overflow-y-auto') : null
+  const listScroller = root.querySelector('div.overflow-y-auto')
+  const main = document.querySelector('main')
+  return {
+    hash: location.hash,
+    detailId: panel ? String(panel.getAttribute('data-detail-id')) : null,
+    panelScrollTop: panelScroller ? Math.round(panelScroller.scrollTop) : -1,
+    panelMax: panelScroller ? Math.max(0, panelScroller.scrollHeight - panelScroller.clientHeight) : 0,
+    listScrollTop: listScroller ? Math.round(listScroller.scrollTop) : -1,
+    mainScrollTop: main ? Math.round(main.scrollTop) : -1,
+  }
+})()`
+
+const scrollPanel = (px) => `(() => {
+  const root = document.querySelector('[data-split-detail]')
+  const panel = root && root.querySelector('section[data-detail-id]')
+  const sc = panel && panel.querySelector('div.overflow-y-auto')
+  if (!sc) return 'no-panel'
+  sc.scrollTop = ${px}
+  return Math.round(sc.scrollTop)
+})()`
+
+async function scenarioPanel(win, { label, hash, listScroll, idx }) {
+  const problems = []
+  const steps = []
+  const note = (o) => steps.push(o)
+
+  await exec(win, `location.hash = '#/changelog?fresh=${idx}'`)
+  await wait(400)
+  await exec(win, `location.hash = ${JSON.stringify(hash)}`)
+  await waitFor(win, `location.hash.startsWith(${JSON.stringify(hash)}) && !!document.querySelector('[data-split-detail] section[data-detail-id]')`, `${label} 详情栏`)
+  await waitFor(win, `document.querySelectorAll('[data-item-id]').length > 0`, `${label} 列表`)
+  await wait(2200)
+
+  if (listScroll > 0) {
+    await exec(win, `(() => { const root = document.querySelector('[data-split-detail]'); root.querySelector('div.overflow-y-auto').scrollTop = ${listScroll} })()`)
+    await wait(800)
+  }
+
+  const open0 = await exec(win, PANEL_PROBE)
+  note({ step: '进入板块', ...open0 })
+  if (!open0) throw new Error('没有渲染出两栏根节点')
+  if (open0.detailId == null) throw new Error('详情栏没有默认打开')
+  if (open0.panelScrollTop > 2) problems.push(`刚进入板块详情栏不在顶部：panelScrollTop=${open0.panelScrollTop}`)
+
+  // 把详情栏滚下去
+  const scrolled = await exec(win, scrollPanel(600))
+  await wait(700)
+  const afterScroll = await exec(win, PANEL_PROBE)
+  note({ step: '详情栏向下滚', scrolled, ...afterScroll })
+  if (afterScroll.panelScrollTop <= 2) {
+    // 正文不够长时场景无效，改用"滚动到最大"再看
+    if (afterScroll.panelMax <= 2) throw new Error('详情栏内容太短，场景无效')
+  }
+
+  // 换一个条目：新条目的详情栏必须从顶部开始
+  const otherId = await exec(win, `(() => {
+    const cur = ${JSON.stringify(null)} || (document.querySelector('[data-split-detail] section[data-detail-id]') || {}).getAttribute?.('data-detail-id')
+    const el = [...document.querySelectorAll('[data-item-id]')].find(e => String(e.getAttribute('data-item-id')) !== String(cur))
+    if (!el) return null
+    el.click()
+    return String(el.getAttribute('data-item-id'))
+  })()`)
+  if (!otherId) throw new Error('找不到第二个条目')
+  await wait(1800)
+  const second = await exec(win, PANEL_PROBE)
+  note({ step: `切到条目 ${otherId}`, ...second })
+  if (second.detailId !== otherId) problems.push(`点击没有把详情栏切到 ${otherId}（实际 ${second.detailId}）`)
+  if (second.panelScrollTop > 2) {
+    problems.push(`切到新条目详情栏不在顶部：panelScrollTop=${second.panelScrollTop}/${second.panelMax}`)
+  }
+
+  return {
+    name: `${label}${listScroll ? `（列表先滚到 ${listScroll}）` : ''} · 两栏详情栏`,
+    problems, pass: problems.length === 0, steps,
+  }
+}
+
 /** 场景：重复打开同一条目时，应回到上次在详情页里离开的位置（不是顶部、也不是列表的位置） */
 async function scenarioRevisit(win, { key, hash, label, listScroll, where, idx }) {
   const problems = []
@@ -295,19 +382,23 @@ async function scenarioRevisit(win, { key, hash, label, listScroll, where, idx }
 }
 
 async function run(win) {
+  // 仍走「列表页 → 独立详情页」的板块（角色）
   const list = [
     { key: 'characters', hash: '#/characters', label: '角色', listScroll: 0, cycle: false },
     { key: 'characters', hash: '#/characters', label: '角色', listScroll: 1200, cycle: false },
     { key: 'characters', hash: '#/characters', label: '角色', listScroll: 0, cycle: true },
     { key: 'characters', hash: '#/characters', label: '角色', listScroll: 1200, cycle: true },
-    { key: 'weapons', hash: '#/weapons', label: '武器', listScroll: 1200, cycle: true },
-    { key: 'materials', hash: '#/materials', label: '材料', listScroll: 1200, cycle: true },
-    { key: 'artifacts', hash: '#/artifacts', label: '圣遗物', listScroll: 1200, cycle: true },
-    { key: 'foods', hash: '#/foods', label: '食物', listScroll: 1200, cycle: true },
+  ]
+  // 详情已并入列表页右侧详情栏的板块（点条目不跳页，改验详情栏的位置语义）
+  const panelList = [
+    { hash: '#/weapons', label: '武器', listScroll: 1200 },
+    { hash: '#/materials', label: '背包', listScroll: 1200 },
+    { hash: '#/artifacts', label: '圣遗物', listScroll: 1200 },
+    { hash: '#/foods', label: '食物', listScroll: 1200 },
+    { hash: '#/books', label: '书籍', listScroll: 0 },
   ]
   const revisits = [
     { key: 'characters', hash: '#/characters', label: '角色', listScroll: 1200, where: 'bottom' },
-    { key: 'weapons', hash: '#/weapons', label: '武器', listScroll: 0, where: 'mid' },
   ]
   const results = []
   let n = 0
@@ -322,6 +413,17 @@ async function run(win) {
       results.push(r)
     } catch (e) {
       results.push({ name: `S${n} ${sc.label}`, error: e.message, problems: [e.message], pass: false })
+    }
+  }
+  for (const sc of panelList) {
+    n++
+    try {
+      await resetApp(win)
+      const r = await scenarioPanel(win, { ...sc, idx: n })
+      r.name = `S${n} ${r.name}`
+      results.push(r)
+    } catch (e) {
+      results.push({ name: `S${n} ${sc.label} 两栏详情栏`, error: e.message, problems: [e.message], pass: false })
     }
   }
   for (const sc of revisits) {

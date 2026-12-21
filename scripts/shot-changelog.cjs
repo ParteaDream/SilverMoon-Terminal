@@ -78,7 +78,8 @@ async function shot(win, file) {
 const GEOM = `(() => {
   const main = document.querySelector('main')
   const rail = document.querySelector('[data-version-rail]')
-  const ticks = rail ? rail.querySelectorAll('button').length : 0
+  // 只统计刻度，不把顶部「当前版本」读数按钮算进去
+  const ticks = rail ? rail.querySelectorAll('[data-rail-mark]').length : 0
   const versions = document.querySelectorAll('[data-version]').length
   const btn = document.querySelector('[title="返回顶部"]')
   const bar = document.querySelector('.fixed.bottom-0.right-0.z-\\\\[60\\\\]')
@@ -105,6 +106,14 @@ async function run(win) {
   const top = await exec(win, GEOM)
   await shot(win, path.join(OUT_DIR, 'changelog-top.png'))
 
+  // 主屏 1920×1080：双列画册在这里生效，单独留一张宽屏验收图
+  win.setSize(1920, 1080)
+  await wait(1200)
+  const wide = await exec(win, GEOM)
+  await shot(win, path.join(OUT_DIR, 'changelog-wide.png'))
+  win.setSize(1400, 900)
+  await wait(900)
+
   // 滚到中部：返回顶部按钮出现 + 导航条滑块应下移
   await exec(win, `document.querySelector('main').scrollTop = Math.round(document.querySelector('main').scrollHeight * 0.45)`)
   await wait(900)
@@ -130,8 +139,9 @@ async function run(win) {
   const jump = await exec(win, `(async () => {
     const sleep = ms => new Promise(r => setTimeout(r, ms))
     const main = document.querySelector('main')
-    const ticks = [...document.querySelectorAll('[data-version-rail] button')]
+    const ticks = [...document.querySelectorAll('[data-version-rail] [data-rail-mark]')]
     const target = ticks[Math.floor(ticks.length * 0.4)]
+    if (!target) return { error: 'no tick', count: ticks.length }
     const label = target.getAttribute('aria-label') || ''
     target.click()
     await sleep(1400)
@@ -147,11 +157,15 @@ async function run(win) {
   // 刻度位置是否都落在轨道内且随文档顺序递增
   const tickSpread = await exec(win, `(() => {
     const rail = document.querySelector('[data-version-rail]')
+    if (!rail) return { error: 'no rail' }
     const h = rail.getBoundingClientRect().height
-    const tops = [...rail.querySelectorAll('button')].map(b => parseFloat(b.style.top))
+    const els = [...rail.querySelectorAll('[data-rail-mark]')]
+    // 系列节点与行刻度会在同一高度附近出现，不再要求严格递增；
+    // 这里检查每个刻度都有百分比位置、都落在轨道范围内。
+    const tops = els.map(b => parseFloat(b.style.top)).filter(Number.isFinite)
     return { count: tops.length, min: Math.min(...tops).toFixed(1), max: Math.max(...tops).toFixed(1),
-             allInside: tops.every(t => t >= -1 && t <= 101), railHeight: Math.round(h),
-             strictlyIncreasing: tops.every((t, i) => i === 0 || t >= tops[i - 1] - 0.01) }
+             allInside: tops.length === els.length && tops.every(t => t >= -1 && t <= 101),
+             railHeight: Math.round(h), hasHeader: !!rail.querySelector('[data-rail-header]') }
   })()`)
 
   // ── 刻度/滑块交互核验 ──
@@ -159,6 +173,7 @@ async function run(win) {
   await wait(500)
   const rail = await exec(win, `(() => {
     const rail = document.querySelector('[data-version-rail]')
+    if (!rail) return { error: 'no rail' }
     const track = rail.querySelector('[data-rail-track]')
     const thumb = rail.querySelector('[data-rail-thumb]')
     const band = rail.querySelector('[data-rail-band]')
@@ -186,9 +201,11 @@ async function run(win) {
   const seriesHover = await exec(win, `(async () => {
     const sleep = ms => new Promise(r => setTimeout(r, ms))
     const band = document.querySelector('[data-rail-band]')
+    if (!band) return { error: 'no band' }
     const br = band.getBoundingClientRect()
     const before = band.querySelectorAll('button').length
-    const t40 = [...band.querySelectorAll('button')].find(b => b.getAttribute('aria-label') === '跳转到版本 4.0')
+    const t40 = band.querySelector('[data-series="4"]')
+    if (!t40) return { error: 'missing series 4', before, labels: [...band.querySelectorAll('button')].map(b => b.getAttribute('aria-label')) }
     const r40 = t40.getBoundingClientRect()
     band.dispatchEvent(new MouseEvent('mousemove', { bubbles: true, clientX: br.left + 6, clientY: r40.top + r40.height / 2 }))
     await sleep(350)
@@ -196,13 +213,14 @@ async function run(win) {
     return { before, afterCount: after.length, after }
   })()`)
 
-  // 右侧车道：缝隙大小 + 是否压住正文 + 悬浮版本号是否被按钮盖住
+  // 右侧车道：缝隙大小 + 是否压住正文 + 悬停读数是否被按钮盖住
   const lane = await exec(win, `(async () => {
     const sleep = ms => new Promise(r => setTimeout(r, ms))
     const main = document.querySelector('main')
     main.scrollTop = Math.round(main.scrollHeight * 0.55)
     await sleep(700)
     const rail = document.querySelector('[data-version-rail]')
+    if (!rail) return { error: 'no rail' }
     const band = rail.querySelector('[data-rail-band]')
     const rr = rail.getBoundingClientRect(), br = band.getBoundingClientRect()
     const nav = [...document.querySelectorAll('div')].find(d => (d.className || '').includes('top-1/2') && (d.className || '').includes('flex-col'))
@@ -213,6 +231,7 @@ async function run(win) {
     const root = document.querySelector('[data-changelog-root]')
     const rootRect = root.getBoundingClientRect()
     const contentRight = rootRect.right - (parseFloat(getComputedStyle(root).paddingRight) || 0)
+    const readoutEl = rail.querySelector('[data-rail-header]')
     // React 的 onMouseEnter 由 mouseover 合成，必须派发 mouseover
     const hoverAt = async (clientY) => {
       let best = null
@@ -221,11 +240,13 @@ async function run(win) {
         const d = Math.abs(r.top + r.height / 2 - clientY)
         if (!best || d < best.d) best = { t, d, r }
       }
+      if (!best) return { rect: null, text: null, title: null }
       band.dispatchEvent(new MouseEvent('mousemove', { bubbles: true, clientX: br.left + 6, clientY: best.r.top + best.r.height / 2 }))
       best.t.dispatchEvent(new MouseEvent('mouseover', { bubbles: true, relatedTarget: document.body }))
       await sleep(400)
-      const tip = [...rail.querySelectorAll('div')].find(d => (d.className || '').includes('right-full'))
-      return { rect: tip ? tip.getBoundingClientRect() : null, version: tip ? tip.textContent : null }
+      return readoutEl
+        ? { rect: readoutEl.getBoundingClientRect(), text: readoutEl.textContent, title: readoutEl.getAttribute('title') }
+        : { rect: null, text: null, title: null }
     }
     const mid = await hoverAt((rr.top + rr.bottom) / 2)
     const bot = await hoverAt(topRect ? topRect.top + topRect.height / 2 : rr.bottom - 14)
@@ -239,10 +260,11 @@ async function run(win) {
       gutterVar: cs.getPropertyValue('--page-rail-gutter-w').trim(),
       gapBandToNav: navRect ? Math.round(br.left - navRect.right) : null,
       gapContentToNav: navRect ? Math.round(navRect.left - contentRight) : null,
-      midTip: { rect: R(mid.rect), version: mid.version },
-      botTip: { rect: R(bot.rect), version: bot.version },
-      midTipOverlapsNav: hit(mid.rect, navRect),
-      botTipOverlapsBackToTop: hit(bot.rect, topRect),
+      midReadout: { rect: R(mid.rect), text: mid.text, title: mid.title },
+      botReadout: { rect: R(bot.rect), text: bot.text, title: bot.title },
+      midReadoutOverlapsNav: hit(mid.rect, navRect),
+      botReadoutOverlapsBackToTop: hit(bot.rect, topRect),
+      headerTopInRail: readoutEl ? Math.round(readoutEl.getBoundingClientRect().top - rr.top) : null,
       railZ: getComputedStyle(rail).zIndex,
       navZ: nav ? getComputedStyle(nav).zIndex : null,
     }
@@ -253,6 +275,7 @@ async function run(win) {
   await wait(1000)
   const laneNarrow = await exec(win, `(() => {
     const rail = document.querySelector('[data-version-rail]')
+    if (!rail) return { error: 'no rail' }
     const band = rail.querySelector('[data-rail-band]')
     const br = band.getBoundingClientRect()
     const nav = [...document.querySelectorAll('div')].find(d => (d.className || '').includes('top-1/2') && (d.className || '').includes('flex-col'))
@@ -268,7 +291,7 @@ async function run(win) {
     }
   })()`)
 
-  return { top, mid, bottom, thumb, jump, tickSpread, rail, seriesHover, lane, laneNarrow, outDir: OUT_DIR }
+  return { top, wide, mid, bottom, thumb, jump, tickSpread, rail, seriesHover, lane, laneNarrow, outDir: OUT_DIR }
 }
 
 let started = false

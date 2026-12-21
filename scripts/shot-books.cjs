@@ -4,7 +4,7 @@
  *
  * 1) 用真实爬取数据把 books / book_volumes 写满隔离库
  *    （直接注入 src/utils/bookCrawlSave.mjs 的浏览器构建，跑的是生产同一份落库逻辑）
- * 2) 截图画廊视图 / 多选 / 快捷阅读 / 插图 / 列表视图 / 筛选 / 详情页 / 阅读器 /
+ * 2) 截图画廊视图 / 多选 / 快捷阅读 / 插图 / 列表视图 / 筛选 / 详情页 / 阅览小程序 /
  *    图片观看器 / 查漏补缺弹窗
  * 3) 断言关键几何与文案，避免「能构建但页面空白/报错」
  *
@@ -239,7 +239,7 @@ async function run(win) {
     if (!item) return { ok: false, reason: '右键菜单里没有「开始阅读」' }
     item.click()
     await sleep(1400)
-    const overlay = [...document.querySelectorAll('div')].find(d => (d.className || '').toString().includes('z-[250]'))
+    const overlay = document.querySelector('[data-reader-root]')
     const counter = overlay ? (overlay.innerText.match(/(\\d+)\\s*\\/\\s*(\\d+)/) || []) : []
     return { ok: !!overlay, cardId: id, cardName: name, hash: location.hash,
              title: overlay ? overlay.innerText.split('\\n')[0] : null,
@@ -262,7 +262,7 @@ async function run(win) {
     if (!btn) return { ok: false, reason: '详情页没有阅读按钮' }
     btn.click()
     await sleep(2500)
-    const overlay = [...document.querySelectorAll('div')].find(d => (d.className || '').toString().includes('z-[250]'))
+    const overlay = document.querySelector('[data-reader-root]')
     if (!overlay) return { ok: false, reason: '阅读器未打开' }
     // 插图走懒加载：反复把正文滚一遍并轮询，直到三张图都解码完成（或超时）。
     // 注意：左侧目录列表也是 overflow-y-auto，必须挑「装着图片的那个」滚动容器
@@ -297,8 +297,7 @@ async function run(win) {
   // ── 点开插图：应交给通用图片观看器（Lightbox），Esc 只关观看器、阅读器留着 ──
   const viewer = await exec(win, `(async () => {
     const sleep = ms => new Promise(r => setTimeout(r, ms))
-    const overlay = [...document.querySelectorAll('div')]
-      .find(d => (d.className || '').toString().includes('z-[250]'))
+    const overlay = document.querySelector('[data-reader-root]')
     if (!overlay) return { ok: false, reason: '阅读器没开' }
     const isLightbox = (d) => (d.className || '').toString().includes('bg-black/80')
       && (d.className || '').toString().includes('backdrop-blur')
@@ -332,8 +331,7 @@ async function run(win) {
     await sleep(800)
     return {
       viewerClosedByEsc: ![...document.querySelectorAll('div')].some(d => isLightbox(d) && d.querySelector('img')),
-      readerAliveAfterEsc: !![...document.querySelectorAll('div')]
-        .find(d => (d.className || '').toString().includes('z-[250]')),
+      readerAliveAfterEsc: !!document.querySelector('[data-reader-root]'),
     }
   })()`)
   await exec(win, `window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))`)
@@ -393,6 +391,17 @@ async function run(win) {
     location.hash = '#/books/' + id
     await sleep(1800)
     const vols = [...document.querySelectorAll('div')].filter(d => (d.className || '').toString().includes('group flex items-start'))
+    // 卷描述必须完整落在每一卷里（不再截断），且详情栏不再有单独的书级「描述」区块
+    const volRows = await q("SELECT description_zh FROM book_volumes WHERE book_id = ? ORDER BY volume_no", [id])
+    const descs = volRows.data || []
+    const strip = s => String(s || '').replace(/\\s+/g, '')
+    const volumeDescsMatch = vols.length === descs.length && vols.every((row, i) => {
+      const p = row.querySelector('p.text-xs')
+      return !!p && strip(p.textContent) === strip(descs[i].description_zh)
+    })
+    const sectionTitles = [...document.querySelectorAll('[data-search-expandable]')]
+      .map(h => (h.firstElementChild && h.firstElementChild.textContent || '').trim())
+      .filter(Boolean)
     return {
       ok: true, id,
       header: (document.querySelector('h1') || {}).textContent,
@@ -400,9 +409,17 @@ async function run(win) {
       volumeRows: vols.length,
       hasReaderButton: [...document.querySelectorAll('button')].some(b => b.textContent.trim() === '阅读'),
       noContentBadges: [...document.querySelectorAll('span')].filter(s => s.textContent === '无正文').length,
+      sectionTitles, volumeDescsMatch,
     }
   })()`)
   const shotDetail = await shot(win, path.join(OUT_DIR, 'books-detail.png'))
+  // 滚到详情栏底部：确认「描述」区块确实消失，详情栏以「详细信息」收尾
+  await exec(win, `(() => {
+    const panel = document.querySelector('section[data-detail-id] > div.overflow-y-auto')
+    if (panel) panel.scrollTop = panel.scrollHeight
+  })()`)
+  await wait(500)
+  const shotDetailBottom = await shot(win, path.join(OUT_DIR, 'books-detail-bottom.png'))
 
   // ── 阅读器：滚动模式 ──
   const reader = await exec(win, `(async () => {
@@ -411,27 +428,51 @@ async function run(win) {
     if (!b) return { ok: false, reason: '没有阅读按钮' }
     b.click()
     await sleep(1200)
-    const overlay = [...document.querySelectorAll('div')].find(d => (d.className || '').toString().includes('z-[250]'))
+    const overlay = document.querySelector('[data-reader-root]')
     const chapters = overlay ? [...overlay.querySelectorAll('button')].filter(x => /\\d/.test(x.textContent || '')).length : 0
     const text = overlay ? overlay.innerText : ''
     return { ok: !!overlay, chapters, len: text.length,
              hasTitle: text.includes('野猪公主'),
-             modeButtons: overlay ? [...overlay.querySelectorAll('button')].map(x => x.textContent.trim()).filter(t => t === '滚动' || t === '章节') : [],
+             modeButtons: overlay ? [...overlay.querySelectorAll('button')].map(x => x.textContent.trim()).filter(t => t === '滚动' || t === '翻页') : [],
              fontButtons: overlay ? [...overlay.querySelectorAll('button')].map(x => x.textContent.trim()).filter(t => ['小', '中', '大', '特大'].includes(t)) : [],
+             themeKeys: overlay ? [...overlay.querySelectorAll('[data-reader-theme]')].map(d => d.getAttribute('data-reader-theme')) : [],
+             defaultTheme: overlay ? overlay.getAttribute('data-active-theme') : null,
              bodySample: text.slice(0, 60) }
   })()`)
+  // 第一张主截图固定用默认的「墨金」；再逐套切过去留档
+  await exec(win, `(() => {
+    const overlay = document.querySelector('[data-reader-root]')
+    const first = overlay && overlay.querySelector('[data-reader-theme="brand"]')
+    if (first) first.click()
+  })()`)
+  await wait(500)
   const shotReaderScroll = await shot(win, path.join(OUT_DIR, 'books-reader-scroll.png'))
+  const readerThemeShots = {}
+  for (const key of ['brand', 'dark', 'sepiaDark', 'sepia', 'light']) {
+    await exec(win, `(() => {
+      const el = document.querySelector('[data-reader-theme="${key}"]')
+      if (el) el.click()
+    })()`)
+    await wait(450)
+    readerThemeShots[key] = await shot(win, path.join(OUT_DIR, `books-reader-theme-${key}.png`))
+  }
+  // 回到默认主题，后续章节模式截图与主题无关但保持同一套
+  await exec(win, `(() => {
+    const el = document.querySelector('[data-reader-theme="brand"]')
+    if (el) el.click()
+  })()`)
+  await wait(450)
 
   // ── 阅读器：章节模式 + 翻页 ──
   const readerChapter = await exec(win, `(async () => {
     const sleep = ms => new Promise(r => setTimeout(r, ms))
-    const overlay = [...document.querySelectorAll('div')].find(d => (d.className || '').toString().includes('z-[250]'))
+    const overlay = document.querySelector('[data-reader-root]')
     if (!overlay) return { ok: false, reason: '阅读器未打开' }
-    const btn = [...overlay.querySelectorAll('button')].find(x => x.textContent.trim() === '章节')
+    const btn = [...overlay.querySelectorAll('button')].find(x => x.textContent.trim() === '翻页')
     if (btn) btn.click()
     await sleep(900)
     const before = overlay.innerText.match(/(\\d+)\\s*\\/\\s*(\\d+)/)
-    const next = [...overlay.querySelectorAll('button')].find(x => x.textContent.includes('下一章'))
+    const next = [...overlay.querySelectorAll('button')].find(x => (x.title || '').includes('下一章'))
     if (next) next.click()
     await sleep(900)
     const after = overlay.innerText.match(/(\\d+)\\s*\\/\\s*(\\d+)/)
@@ -442,15 +483,14 @@ async function run(win) {
              advanced: !!(before && after && before[1] !== after[1]),
              progressKey: keys[keys.length - 1] || null, savedIdx }
   })()`)
-  const shotReaderChapter = await shot(win, path.join(OUT_DIR, 'books-reader-chapter.png'))
+  const shotReaderChapter = await shot(win, path.join(OUT_DIR, 'books-reader-page.png'))
 
-  // 关闭阅读器
+  // 关闭阅读器窗口（阅览不再提供内部关闭按钮）
   await exec(win, `(() => {
-    const overlay = [...document.querySelectorAll('div')].find(d => (d.className || '').toString().includes('z-[250]'))
-    if (overlay) {
-      const x = [...overlay.querySelectorAll('button')].find(b => (b.title || '') === '关闭 (Esc)')
-      if (x) x.click()
-    }
+    const root = document.querySelector('[data-reader-root]')
+    const winRoot = root && root.closest('[data-window-root]')
+    const x = winRoot && winRoot.querySelector('button[title="关闭"]')
+    if (x) x.click()
   })()`)
   await wait(600)
 
@@ -492,7 +532,14 @@ async function run(win) {
   finish({
     ok: seed && seed.ok && Number(counts.c) > 100 && gallery.cards > 0 && table.rows > 0
       && detail.ok && detail.volumeRows >= 6 && detail.hasReaderButton
+      // 每卷展示完整描述；书级「描述」区块已移除，详情栏以「详细信息」收尾
+      && detail.volumeDescsMatch
+      && detail.sectionTitles.includes('卷') && detail.sectionTitles.includes('详细信息')
+      && !detail.sectionTitles.includes('描述')
       && reader.ok && reader.chapters >= 6
+      // 阅读器五套主题：第一项是软件主题色的「墨金」
+      && reader.themeKeys.join(',') === 'brand,dark,sepiaDark,sepia,light'
+      && Object.keys(readerThemeShots).length === 5
       && readerChapter.ok && readerChapter.advanced
       && gallery.devbarHasBookCrawler
       && multi.barVisible && /（?3）?/.test(multi.devbarBadge || '')
@@ -510,10 +557,11 @@ async function run(win) {
     seed,
     counts: { books: counts.c, volumes: counts.v, bodies: counts.b },
     gallery, multi, quickRead, illustrated, viewer, viewerEsc, table, filterProbe, filterApplied,
-    detail, reader, readerChapter, leak, extStat,
+    detail, reader, readerChapter, readerThemeShots, leak, extStat,
     consoleErrors: consoleErrors.slice(0, 8),
     shots: [shotGallery, shotMulti, shotQuickRead, shotIllustration, shotViewer,
-      shotTable, shotFilter, shotDetail, shotReaderScroll, shotReaderChapter, shotLeak].filter(Boolean),
+      shotTable, shotFilter, shotDetail, shotDetailBottom, shotReaderScroll,
+      ...Object.values(readerThemeShots), shotReaderChapter, shotLeak].filter(Boolean),
   }, seed && seed.ok && Number(counts.c) > 100 ? 0 : 1)
 }
 

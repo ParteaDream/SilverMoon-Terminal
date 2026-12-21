@@ -124,3 +124,49 @@ export function resolveDesktopDrop({
   const members = selectedIds.filter(id => origins[id])
   return resolveGroup(draggedId, rawCol, rawRow, origins, members, occupied, gridCols)
 }
+
+// ── 桌面小组件（支持 1x1 / 1x2 / 2x1 / 2x2 / 2x3 / 4x2）──
+// 小组件与图标共用同一张占用表：'col,row' → 占用者。
+// 传入 occupied 时要把「除自己以外」的图标和小组件都算进去。
+function widgetFree(col, row, width, height, occupied, gridCols) {
+  if (width < 1 || height < 1) return false
+  if (col < 0 || row < 0 || col + width > gridCols) return false
+  for (let r = row; r < row + height; r++) {
+    for (let c = col; c < col + width; c++) {
+      if (occupied[`${c},${r}`] !== undefined) return false
+    }
+  }
+  return true
+}
+
+/**
+ * 给小组件找落点：目标矩形被占用时，按曼哈顿距离找最近的合法位置。
+ * @returns {{col:number,row:number,width:number,height:number}|null}
+ */
+export function resolveWidgetDrop({
+  rawCol,
+  rawRow,
+  width,
+  height,
+  occupied = {},
+  gridCols,
+  maxRows = 40,
+}) {
+  const w = Math.max(1, Math.min(width, gridCols))
+  const h = Math.max(1, height)
+  const startCol = Math.max(0, Math.min(gridCols - w, rawCol))
+  const startRow = Math.max(0, rawRow)
+  if (widgetFree(startCol, startRow, w, h, occupied, gridCols)) {
+    return { col: startCol, row: startRow, width: w, height: h }
+  }
+  let best = null
+  let bestDist = Infinity
+  for (let r = 0; r < maxRows - h + 1; r++) {
+    for (let c = 0; c <= gridCols - w; c++) {
+      if (!widgetFree(c, r, w, h, occupied, gridCols)) continue
+      const dist = Math.abs(c - startCol) + Math.abs(r - startRow)
+      if (dist < bestDist) { bestDist = dist; best = { col: c, row: r, width: w, height: h } }
+    }
+  }
+  return best
+}

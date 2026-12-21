@@ -1,5 +1,5 @@
 import { useState, useEffect, useMemo, useRef, useCallback, memo } from 'react'
-import { useNavigate } from 'react-router-dom'
+import { useNavigate, useSearchParams } from 'react-router-dom'
 import { useDb } from '../context/DbContext'
 import { useLazyImage, bumpLazyRevision } from '../hooks/useLazyImage'
 import useZoomPan from '../hooks/useZoomPan'
@@ -7,11 +7,13 @@ import useHideDock from '../hooks/useHideDock'
 import useOverlay from '../hooks/useOverlay'
 import { useScrollMemory } from '../hooks/useScrollMemory'
 import { getScroller } from '../utils/scrollMemory.mjs'
-import { Plus, Minus, GripVertical, ArrowUpDown, X, Search, ChevronDown, ChevronRight, ChevronLeft, ImagePlus, Download, User, Crosshair, Sparkles, Shirt, Package, BarChart3, Star } from 'lucide-react'
+import { Plus, Minus, GripVertical, ArrowUpDown, X, Search, ChevronDown, ChevronRight, ChevronLeft, ImagePlus, Download, Crosshair, History } from 'lucide-react'
 import SearchBar from '../components/SearchBar'
 import EditModal, { FormInput, FormField } from '../components/EditModal'
 import ItemThumb from '../components/ItemThumb'
 import VersionNavigator from '../components/VersionNavigator'
+import { UiIcon } from '../components/UiIcon'
+import { accentOf, colorOf, labelOf, majorOf, minorOf, toneOf } from '../utils/versionSeries'
 
 const PRESET_COLORS = [
   '#ef4444', '#f97316', '#FFD780', '#22c55e',
@@ -19,14 +21,16 @@ const PRESET_COLORS = [
   '#6b7280',
 ]
 
+// 专栏图标与侧栏板块保持一致（见 components/UiIcon.jsx）；
+// 角色衣装不是独立板块，用官方「装扮」图标 UI_ZhuangBan。
 const SECTION_CONFIG = {
-  character: { label: '角色', icon: User },
-  weapon: { label: '武器', icon: Crosshair },
-  artifact: { label: '圣遗物', icon: Sparkles },
-  outfit: { label: '角色衣装', icon: Shirt },
-  material: { label: '重要材料', icon: Package },
-  game_data: { label: '游戏数据', icon: BarChart3 },
-  wish: { label: '祈愿', icon: Star },
+  character: { label: '角色', icon: 'characters' },
+  weapon: { label: '武器', icon: 'weapons' },
+  artifact: { label: '圣遗物', icon: 'artifacts' },
+  outfit: { label: '角色衣装', icon: 'outfit' },
+  material: { label: '重要物品', icon: 'inventory' },
+  game_data: { label: '游戏数据', icon: 'data' },
+  wish: { label: '祈愿', icon: 'wishes' },
 }
 
 const BANNER_TYPES = {
@@ -36,6 +40,30 @@ const BANNER_TYPES = {
   'standard': '常驻祈愿',
 }
 const BANNER_TYPE_ORDER = ['character-event', 'weapon-event', 'chronicled', 'standard']
+
+// 版本卡画册：宽屏两列，超宽屏三列；展开的版本横跨整行
+const CARD_GRID_CLASS = 'grid grid-cols-1 min-[1700px]:grid-cols-2 min-[2400px]:grid-cols-3 gap-4 min-[1700px]:gap-5 items-start'
+// 头部计数与折叠预览的类型顺序（祈愿没有缩略图，单独在展开区渲染）
+const ALL_TYPES = ['character', 'weapon', 'artifact', 'outfit', 'material', 'game_data', 'wish']
+const PREVIEW_TYPES = ['character', 'weapon', 'artifact', 'outfit', 'material']
+
+// 条目 → 卡片数据（折叠预览与展开网格共用，避免两处 switch 漂移）
+function itemMetaFor(type, item) {
+  switch (type) {
+    case 'character':
+      return { imageFile: item._displayCardArt || item.card_art, name: item.name_zh, rarity: item.rarity, navTo: `/characters/${item.id}` }
+    case 'weapon':
+      return { imageFile: item.simple_art || item.image, name: item.name_zh, rarity: item.rarity, navTo: `/weapons/${item.id}` }
+    case 'artifact':
+      return { imageFile: item.flower_image || item.image, name: item.name_zh, rarity: item.max_rarity, navTo: `/artifacts/${item.id}` }
+    case 'outfit':
+      return { imageFile: item.avatar_image, name: item.name_zh, rarity: null, navTo: `/characters/${item.character_id}#outfit-${item.id}` }
+    case 'material':
+      return { imageFile: item.image, name: item.name_zh, rarity: item.rarity, navTo: `/materials/${item.id}` }
+    default:
+      return null
+  }
+}
 
 function compareVersion(a, b) {
   const pa = a.split('.').map(Number)
@@ -50,8 +78,10 @@ function compareVersion(a, b) {
 }
 
 export default function ChangelogPage() {
-  const { query, readImage, devMode } = useDb()
+  const { query, readImage } = useDb()
   const navigate = useNavigate()
+  // 全局搜索的结果带 ?version=x.y 深链过来，用于展开并滚到对应版本卡
+  const [searchParams] = useSearchParams()
   // ── 滚动位置记忆 ──
   // 版本块带 data-version，用它做内容锚点；图片是懒加载的，高度会变，
   // 锚点式恢复（utils/scrollMemory.mjs）能把这种变化吸收掉。
@@ -102,6 +132,14 @@ export default function ChangelogPage() {
   const [wishOptions, setWishOptions] = useState([])
   const [outfitOptions, setOutfitOptions] = useState([])
   const [gameDataOptions, setGameDataOptions] = useState([])
+
+  // ── 挂载：预热缩略图隐藏窗口 ──
+  // 版本卡的壁纸是 2560×1440 起的 4K 级 webp，主进程 nativeImage 解不了码，会走
+  // 渲染进程隐藏窗口兜底；那个窗口首次创建要 1–3 秒。这里在进页面时就开始建，
+  // 等用户滚到下面时窗口已就绪，首张壁纸不用再等窗口冷启动。
+  useEffect(() => {
+    try { window.electronAPI?.warmThumbWorker?.() } catch (_) {}
+  }, [])
 
   // ── 挂载：返回则恢复（筛选/折叠状态 + 滚动位置），从侧栏进入则置顶 ──
   useEffect(() => {
@@ -494,6 +532,83 @@ export default function ChangelogPage() {
   // 导航条只需要稳定引用的版本号序列（变化时重算刻度）
   const versionKeys = useMemo(() => filteredVersions.map(([v]) => v), [filteredVersions])
 
+  // 页头概览：当前筛选结果里的版本数 / 条目数 / 最新版本
+  const stats = useMemo(() => {
+    let items = 0
+    for (const [, data] of filteredVersions) {
+      for (const list of Object.values(data.additions || {})) items += list.length
+    }
+    return {
+      versions: filteredVersions.length,
+      items,
+      latest: filteredVersions[0]?.[0] || null,
+    }
+  }, [filteredVersions])
+
+  // 页头的系列快速定位：按显示顺序取每个系列的第一个版本，并记下该系列的版本区间
+  const seriesList = useMemo(() => {
+    const map = new Map()
+    for (const [version] of filteredVersions) {
+      const major = majorOf(version)
+      if (!map.has(major)) map.set(major, { major, count: 0, first: version, lo: version, hi: version })
+      const series = map.get(major)
+      series.count += 1
+      if (minorOf(version) < minorOf(series.lo)) series.lo = version
+      if (minorOf(version) > minorOf(series.hi)) series.hi = version
+    }
+    return [...map.values()].sort((a, b) => a.major - b.major)
+  }, [filteredVersions])
+
+  // 右侧时间轴悬停抽屉用的条目数（只传数字，避免把整份 additions 塞进导航条）
+  const versionMeta = useMemo(() => {
+    const map = {}
+    for (const [version, data] of filteredVersions) {
+      let total = 0
+      for (const list of Object.values(data.additions || {})) total += list.length
+      map[version] = { total }
+    }
+    return map
+  }, [filteredVersions])
+
+  const jumpToVersion = useCallback((version) => {
+    const el = [...document.querySelectorAll('[data-version]')].find(node => node.dataset.version === version)
+    const scroller = getScroller()
+    if (!el || !scroller) return
+    const top = el.getBoundingClientRect().top - scroller.getBoundingClientRect().top + scroller.scrollTop
+    scroller.scrollTo({ top: Math.max(0, top - 10), behavior: 'smooth' })
+  }, [])
+
+  // ── 全局搜索深链：/changelog?version=5.2 ──
+  // 版本卡默认只展开最新一版；深链进来先把目标版本加进 expandedVersions 并切到
+  // 「受控展开」（hasRestored 一旦为 true，卡片就完全按 Set 渲染），随后滚动过去。
+  // 数量少、布局在图片懒加载后才稳定，所以隔一小段时间再校正一次位置。
+  const focusVersion = (searchParams.get('version') || '').trim()
+  const focusedVersionRef = useRef('')
+  useEffect(() => {
+    if (!loaded || !focusVersion || focusedVersionRef.current === focusVersion) return
+    if (!versions[focusVersion]) return
+    focusedVersionRef.current = focusVersion
+    hasRestored.current = true
+    setSearch('')
+    setExpandedVersions(prev => {
+      if (prev.has(focusVersion)) return prev
+      const next = new Set(prev)
+      next.add(focusVersion)
+      return next
+    })
+    let raf1 = 0
+    let raf2 = 0
+    raf1 = requestAnimationFrame(() => {
+      raf2 = requestAnimationFrame(() => jumpToVersion(focusVersion))
+    })
+    const timers = [160, 520].map(delay => setTimeout(() => jumpToVersion(focusVersion), delay))
+    return () => {
+      cancelAnimationFrame(raf1)
+      cancelAnimationFrame(raf2)
+      timers.forEach(clearTimeout)
+    }
+  }, [loaded, focusVersion, versions, jumpToVersion])
+
   // ── Render ──
   if (!loaded) {
     return (
@@ -507,34 +622,102 @@ export default function ChangelogPage() {
   }
 
   return (
-    <div data-changelog-root="" className="max-w-6xl mx-auto px-6 py-6 space-y-6">
-      {/* Header */}
-      <div className="flex items-center gap-4">
-        <h1 className="text-xl font-bold">版本新增数据速览</h1>
-        <div className="flex-1" />
-        <SearchBar value={search} onChange={setSearch} placeholder="搜索版本/角色/武器/圣遗物..." />
-        <button
-          onClick={() => setSortAsc(prev => !prev)}
-          className={`flex items-center gap-1.5 px-3 py-2 rounded-lg text-sm transition-colors
-            ${sortAsc ? 'bg-primary-500/10 text-primary-400' : 'bg-surface-800 text-surface-400 hover:text-white'}`}
-          title={sortAsc ? '当前：从旧到新' : '当前：从新到旧'}
-        >
-          <ArrowUpDown className="w-4 h-4" />
-          {sortAsc ? '旧→新' : '新→旧'}
-        </button>
-        <button
-          onClick={openAdd}
-          className="flex items-center gap-1.5 px-3 py-2 rounded-lg bg-primary-600 hover:bg-primary-500 text-white text-sm font-medium transition-colors"
-        >
-          <Plus className="w-4 h-4" />
-          添加版本
-        </button>
-      </div>
+    <div data-changelog-root="" className="space-y-5 px-5 py-5 min-[1700px]:space-y-6 min-[1700px]:px-6 min-[1700px]:py-6">
+      {/* Header：不再锁 1152px，标题/搜索/系列定位横跨整条工具栏 */}
+      <header className="relative overflow-hidden rounded-2xl border border-surface-700/60 bg-surface-900/40 px-5 py-5 min-[1700px]:px-6">
+        <div
+          aria-hidden="true"
+          className="pointer-events-none absolute inset-0"
+          style={{ background: 'radial-gradient(ellipse 62% 130% at 0% 0%, rgba(99,102,241,0.12), transparent 58%)' }}
+        />
+        <div className="relative grid grid-cols-1 gap-4 min-[1280px]:grid-cols-[minmax(0,1fr)_auto] min-[1280px]:items-start">
+          <div className="flex min-w-0 items-start gap-3.5">
+            <div className="hidden h-11 w-11 shrink-0 items-center justify-center rounded-xl border border-primary-500/20 bg-primary-500/10 text-primary-400 sm:flex">
+              <History className="h-5 w-5" />
+            </div>
+            <div className="min-w-0">
+              <p className="text-[10px] font-semibold uppercase tracking-[0.28em] text-primary-400/80">
+                Changelog · 版本档案
+              </p>
+              <h1 className="mt-1 text-xl font-bold text-white min-[1700px]:text-2xl">版本新增数据速览</h1>
+              <p className="mt-1.5 max-w-2xl text-xs leading-relaxed text-surface-400 min-[1700px]:text-sm">
+                按游戏版本汇总新增角色、武器、圣遗物、衣装、物品、数据与祈愿卡池，点开任意版本查看完整清单。
+              </p>
+              <div className="mt-3 flex flex-wrap items-center gap-x-3 gap-y-1.5 text-[11px] text-surface-500">
+                <span>
+                  <b className="font-semibold tabular-nums text-surface-200">{stats.versions}</b>
+                  {search ? ' 个匹配版本' : ' 个版本'}
+                </span>
+                <span className="h-3 w-px bg-surface-700/80" />
+                <span>
+                  <b className="font-semibold tabular-nums text-surface-200">{stats.items}</b> 条新增
+                </span>
+                {stats.latest && (
+                  <>
+                    <span className="h-3 w-px bg-surface-700/80" />
+                    <span>
+                      最新 <b className="font-semibold tabular-nums text-surface-200">{stats.latest}</b>
+                    </span>
+                  </>
+                )}
+              </div>
+            </div>
+          </div>
 
-      {/* Version entries */}
+          <div className="flex flex-wrap items-center gap-2 min-[1280px]:justify-end">
+            <div className="w-[250px] max-w-full min-[1700px]:w-[320px]">
+              <SearchBar value={search} onChange={setSearch} placeholder="搜索版本/角色/武器/圣遗物..." />
+            </div>
+            <button
+              onClick={() => setSortAsc(prev => !prev)}
+              className={`flex h-[38px] items-center gap-1.5 rounded-lg px-3 text-sm transition-colors
+                ${sortAsc ? 'bg-primary-500/10 text-primary-400' : 'bg-surface-800 text-surface-400 hover:text-white'}`}
+              title={sortAsc ? '当前：从旧到新' : '当前：从新到旧'}
+            >
+              <ArrowUpDown className="h-4 w-4" />
+              {sortAsc ? '旧→新' : '新→旧'}
+            </button>
+            <button
+              onClick={openAdd}
+              className="flex h-[38px] items-center gap-1.5 rounded-lg bg-primary-600 px-3 text-sm font-medium text-white transition-colors hover:bg-primary-500"
+            >
+              <Plus className="h-4 w-4" />
+              添加版本
+            </button>
+          </div>
+        </div>
+
+        {seriesList.length > 1 && (
+          <div data-help-target="changelog-series" className="relative mt-4 flex flex-wrap items-center gap-2 border-t border-surface-800/80 pt-3.5">
+            <span className="mr-0.5 text-[10px] uppercase tracking-[0.18em] text-surface-600">快速定位</span>
+            {seriesList.map(series => {
+              const region = labelOf(series.major)
+              const range = minorOf(series.lo) === minorOf(series.hi) ? series.lo : `${series.lo}–${series.hi}`
+              return (
+                <button
+                  key={series.major}
+                  onClick={() => jumpToVersion(series.first)}
+                  data-series-chip={series.major}
+                  aria-label={`${series.major}.x${region ? ` ${region}` : ''}，${range}，共 ${series.count} 个版本，点击定位`}
+                  title={`${series.major}.x${region ? ` · ${region}` : ''} · ${range} · ${series.count} 个版本，点击定位`}
+                  className="group inline-flex h-7 items-center gap-1.5 rounded-full border border-surface-700/60 bg-surface-800/30 px-2.5 text-[11px] text-surface-400 transition-colors hover:border-surface-500 hover:bg-surface-800/70 hover:text-white"
+                >
+                  <span className={`h-1.5 w-1.5 flex-none rounded-full ${toneOf(series.major)}`} />
+                  <span className="font-medium tabular-nums">{series.major}.x</span>
+                  {region && <span className="text-surface-500 transition-colors group-hover:text-surface-300">{region}</span>}
+                  <span className="tabular-nums text-surface-600 transition-colors group-hover:text-surface-400">{series.count}</span>
+                </button>
+              )
+            })}
+            <span className="ml-auto hidden text-[10px] text-surface-600 sm:inline">系列色对应该版本的主舞台地区，点击胶囊跳转</span>
+          </div>
+        )}
+      </header>
+
+      {/* Version entries：宽屏双列画册，展开的版本横跨整行 */}
       {filteredVersions.length === 0 ? (
-        <div className="text-center py-20">
-          <p className="text-surface-500 text-sm">
+        <div className="rounded-2xl border border-dashed border-surface-700/70 py-20 text-center">
+          <p className="text-sm text-surface-500">
             {search ? '没有匹配的版本数据' : '暂无版本新增数据，点击「添加版本」开始'}
           </p>
         </div>
@@ -542,9 +725,11 @@ export default function ChangelogPage() {
         // Latest version is first when sorted descending (default)
         const latestVersion = filteredVersions[0]?.[0] || null
         return (
-        <div className="space-y-8">
+        <div className={CARD_GRID_CLASS}>
           {filteredVersions.map(([version, data]) => {
-            const isExpanded = hasRestored.current ? expandedVersions.has(version) : undefined
+            const restored = hasRestored.current
+            const isExpanded = restored ? expandedVersions.has(version) : undefined
+            const expandedNow = restored ? expandedVersions.has(version) : version === latestVersion
             return (
             <VersionEntry
               key={version}
@@ -563,6 +748,7 @@ export default function ChangelogPage() {
               isExpanded={isExpanded}
               defaultExpanded={version === latestVersion}
               onToggleExpand={handleToggleExpand}
+              className={expandedNow ? 'col-span-full' : ''}
             />
             )
           })}
@@ -612,52 +798,62 @@ export default function ChangelogPage() {
         />
       </EditModal>
 
-      {/* 版本导航条：长页面上快速定位到某个版本 */}
-      <VersionNavigator versions={versionKeys} bottomInset={devMode ? 40 : 0} />
+      {/* 版本导航条：长页面上快速定位到某个版本。72px 为底部开发工具栏 + 呼吸位，避免胶囊圆角被压住 */}
+      <VersionNavigator versions={versionKeys} bottomInset={72} />
     </div>
   )
 }
 
 // ── Item card（定义在组件外部，避免每次渲染重新创建函数引用导致 useLazyImage 卸载重装）──
 // React.memo：搜索/折叠状态变化时跳过未变化条目的重渲染
-const ItemCard = memo(function ItemCard({ imageFile, name, rarity, navTo }) {
+const ItemCard = memo(function ItemCard({ imageFile, name, rarity, navTo, size = 'md' }) {
   const navigate = useNavigate()
   const { ref, src } = useLazyImage(imageFile, 256)
   const rarityBorder = rarity === 5 ? 'border-amber-400/60' : rarity === 4 ? 'border-purple-400/60' : 'border-surface-600'
+  const boxClass = size === 'sm' ? 'w-11 h-11' : 'w-14 h-14'
+  const labelClass = size === 'sm' ? 'max-w-[60px] text-[10px]' : 'max-w-[72px] text-[11px]'
 
   return (
     <button
       onClick={() => navTo && navigate(navTo)}
-      className="flex flex-col items-center gap-1.5 group cursor-pointer"
+      className="group flex min-w-0 cursor-pointer flex-col items-center gap-1.5"
       title={name}
     >
-      <div ref={ref} className={`w-14 h-14 rounded-lg border-2 ${rarityBorder} overflow-hidden bg-surface-700 flex-shrink-0 group-hover:border-white/60 transition-all`}>
+      <div ref={ref} className={`${boxClass} flex-shrink-0 overflow-hidden rounded-lg border-2 ${rarityBorder} bg-surface-700 transition-all group-hover:-translate-y-0.5 group-hover:border-white/70`}>
         {src ? (
-          <img src={src} alt="" className="w-full h-full object-cover animate-fade-in" />
+          <img src={src} alt="" className="h-full w-full animate-fade-in object-cover" />
         ) : (
-          <div className="w-full h-full flex items-center justify-center">
-            <div className="w-4 h-4 rounded bg-surface-600" />
+          <div className="flex h-full w-full items-center justify-center">
+            <div className="h-4 w-4 rounded bg-surface-600" />
           </div>
         )}
       </div>
-      <span className="text-[10px] leading-tight text-center truncate max-w-[72px] text-surface-300 group-hover:text-white transition-colors">
+      <span className={`${labelClass} w-full truncate text-center leading-tight text-surface-300 transition-colors group-hover:text-white`}>
         {name}
       </span>
     </button>
   )
-})
+}, (prev, next) => (
+  prev.imageFile === next.imageFile
+  && prev.name === next.name
+  && prev.rarity === next.rarity
+  && prev.navTo === next.navTo
+  && prev.size === next.size
+))
 
 // ── Version image background (right-to-left opacity gradient, lazy loaded) ──
 // ── Version image background (right-to-left opacity gradient, lazy loaded) ──
 //    直接在 opacity:0.4 下加载图片，永久 gradient mask 已就位
 //    图片从不以全亮状态出现，避免了忽亮忽暗的闪烁
 //    永久 maskImage inline style 保持右端微露/左端全显梯度
-function VersionImageBg({ imageFile }) {
+function VersionImageBg({ imageFile, width = 2048 }) {
   // 2048 缩略：展开后版本内容区约 1054×919（DPR 2 下 2108×1838 设备像素）。
   // 背景要铺满这个区域的高度，object-cover 的缩放由「高度」决定：
   //   16:9 源图在 919px 高下会被放大到 1634×919，因此源图宽度需接近该量级才不糊。
   //   2048 时可见切片约 1321px 宽（> 显示宽 1054），设备像素比约 1.03，等于不放大。
-  const { ref: containerRef, src } = useLazyImage(imageFile, 2048)
+  // 折叠卡只露出 56px 高的一条底图（32% 不透明度 + 渐变遮罩），不需要这个尺寸：
+  // 调用方传 720，展开时再升到 2048（旧图继续显示，见下面的预解码换图）。
+  const { ref: containerRef, src } = useLazyImage(imageFile, width)
   const imgRef = useRef(null)
   const prevSrcRef = useRef(null)
 
@@ -673,29 +869,24 @@ function VersionImageBg({ imageFile }) {
     }
 
     if (src === prevSrcRef.current) return
-    prevSrcRef.current = src
 
-    // 彻底消除闪烁：先设 src（图片仍处于 opacity 0），解码完成后设 opacity 0.4
-    // 图片从不以任何中间透明度出现
-    img.src = src
-
-    if (img.complete && img.naturalWidth > 0) {
-      // 图片已完全解码，直接显示
+    // 彻底消除闪烁：先在离屏 Image 上解码，解码完成后才换 img.src，
+    // 再设 opacity 0.4 —— 图片从不以任何中间透明度出现。
+    // 折叠 → 展开时缩略图会从 720 升到 2048，升级期间旧图继续显示，
+    // 不会出现「背景先消失、再重新出现」的闪一下。
+    const pending = new Image()
+    pending.src = src
+    let cancelled = false
+    const swap = () => {
+      if (cancelled) return
+      prevSrcRef.current = src
+      img.src = src
       img.style.opacity = '0.4'
-    } else {
-      // 图片尚未解码完成，保持隐藏，加载完成后显示
-      img.style.opacity = '0'
-      const onLoad = () => {
-        img.removeEventListener('load', onLoad)
-        img.style.opacity = '0.4'
-      }
-      img.addEventListener('load', onLoad)
-      // 若设 src 后 complete 变为 true（如 base64），说明加载已完成但自然尺寸未就绪
-      if (img.complete) {
-        img.removeEventListener('load', onLoad)
-        img.style.opacity = '0.4'
-      }
     }
+    const decoded = pending.decode ? pending.decode() : Promise.resolve()
+    decoded.then(swap, swap)
+
+    return () => { cancelled = true }
   }, [src])
 
   return (
@@ -863,111 +1054,141 @@ function VersionImageLightbox({ images, index, onClose, onPrev, onNext }) {
   )
 }
 
-// ── 横向拖拽滚动容器 ──
-//    内容超出可视范围时出现横向滚动条，支持按住鼠标左右拖拽滑动；
-//    拖拽超过阈值后自动抑制紧随的 click，避免误触内部卡片/按钮。
-function DragScrollArea({ className = '', children }) {
-  const ref = useRef(null)
-  const drag = useRef({ active: false, startX: 0, startLeft: 0, moved: false })
-
-  const endDrag = useCallback(() => {
-    const d = drag.current
-    if (!d.active) return
-    d.active = false
-    const el = ref.current
-    if (el) {
-      el.style.cursor = ''
-      el.classList.remove('drag-scrolling')
-    }
-    if (d.moved) {
-      // 拖拽结束后抑制紧随的 click（捕获阶段拦截，防止误触内部按钮）
-      const suppressClick = (e) => {
-        e.preventDefault()
-        e.stopPropagation()
-        window.removeEventListener('click', suppressClick, true)
-      }
-      window.addEventListener('click', suppressClick, true)
-      setTimeout(() => window.removeEventListener('click', suppressClick, true), 0)
-    }
-  }, [])
-
-  const handleMouseDown = useCallback((e) => {
-    if (e.button !== 0) return
-    const el = ref.current
-    if (!el) return
-    drag.current = { active: true, startX: e.clientX, startLeft: el.scrollLeft, moved: false }
-    el.style.cursor = 'grabbing'
-    el.classList.add('drag-scrolling')
-  }, [])
-
-  const handleMouseMove = useCallback((e) => {
-    const d = drag.current
-    if (!d.active) return
-    const el = ref.current
-    if (!el) return
-    const dx = e.clientX - d.startX
-    if (Math.abs(dx) > 4) {
-      d.moved = true
-      el.scrollLeft = d.startLeft - dx
-    }
-  }, [])
-
-  // 全局监听移动/松开，拖出容器后仍能跟随
-  useEffect(() => {
-    window.addEventListener('mousemove', handleMouseMove)
-    window.addEventListener('mouseup', endDrag)
-    return () => {
-      window.removeEventListener('mousemove', handleMouseMove)
-      window.removeEventListener('mouseup', endDrag)
-    }
-  }, [handleMouseMove, endDrag])
+// ── Wish section（按期数分组；只在展开态渲染） ──
+const WishSection = memo(function WishSection({ wishes, charMap, weaponMap }) {
+  const byPhase = {}
+  for (const wish of wishes) {
+    const phase = wish.phase || 1
+    if (!byPhase[phase]) byPhase[phase] = []
+    byPhase[phase].push(wish)
+  }
+  const phaseKeys = Object.keys(byPhase).map(Number).sort()
 
   return (
-    <div
-      ref={ref}
-      className={`overflow-x-auto cursor-grab ${className}`}
-      onMouseDown={handleMouseDown}
-      onDragStart={e => e.preventDefault()}
-    >
-      {children}
-    </div>
+    <section className="mt-5">
+      <div className="mb-3 flex items-center gap-2">
+        <UiIcon name={SECTION_CONFIG.wish.icon} size={15} className="text-surface-400" />
+        <h3 className="text-xs font-semibold uppercase tracking-wider text-surface-400">{SECTION_CONFIG.wish.label}</h3>
+        <span className="ml-0.5 text-[10px] tabular-nums text-surface-600">({wishes.length})</span>
+        <div className="ml-1 h-px flex-1 bg-surface-800" />
+      </div>
+      <div className="space-y-3">
+        {phaseKeys.map(phase => {
+          const phaseWishes = byPhase[phase]
+          let phaseStart = null
+          let phaseEnd = null
+          for (const w of phaseWishes) {
+            if (w.start_date && (!phaseStart || w.start_date < phaseStart)) phaseStart = w.start_date
+            if (w.end_date && (!phaseEnd || w.end_date > phaseEnd)) phaseEnd = w.end_date
+          }
+          const phaseDateStr = phaseStart && phaseEnd ? `${phaseStart} ~ ${phaseEnd}` : phaseStart || phaseEnd || null
+          const sorted = [...phaseWishes].sort((a, b) => (
+            BANNER_TYPE_ORDER.indexOf(a.banner_type || 'standard')
+            - BANNER_TYPE_ORDER.indexOf(b.banner_type || 'standard')
+          ))
+          return (
+            <div key={phase} className="space-y-2">
+              <div className="flex items-center gap-2">
+                <span className="rounded bg-primary-500/10 px-1.5 py-0.5 text-[10px] font-medium text-primary-400">第{phase}期</span>
+                {phaseDateStr && <span className="text-[10px] tabular-nums text-surface-500">{phaseDateStr}</span>}
+                <div className="ml-1 h-px flex-1 bg-surface-800" />
+              </div>
+              <div className="flex flex-wrap gap-3">
+                {sorted.map(wish => (
+                  <WishDisplay key={wish.id} wish={wish} charMap={charMap} weaponMap={weaponMap} />
+                ))}
+              </div>
+            </div>
+          )
+        })}
+      </div>
+    </section>
   )
-}
+})
 
 // ── Version entry display ──
 // React.memo：版本数据、map 引用、onEdit/onToggleExpand 均为稳定引用时跳过重渲染
-const VersionEntry = memo(function VersionEntry({ version, data, charMap, weaponMap, artifactMap, materialMap, wishMap, outfitMap, gameDataMap, versionImages, randomVersionImage, onEdit, isExpanded, defaultExpanded, onToggleExpand }) {
+const VersionEntry = memo(function VersionEntry({
+  version, data, charMap, weaponMap, artifactMap, materialMap, wishMap, outfitMap, gameDataMap,
+  versionImages, randomVersionImage, onEdit, isExpanded, defaultExpanded, onToggleExpand, className = '',
+}) {
   const navigate = useNavigate()
   const [lightboxIndex, setLightboxIndex] = useState(-1) // -1 = closed, >=0 = open at index
   const additions = data.additions || {}
   const hasAnyContent = Object.values(additions).some(arr => arr.length > 0)
-
   const collapsed = isExpanded !== undefined ? !isExpanded : !defaultExpanded
-  const compactTypes = ['character', 'weapon', 'artifact', 'outfit', 'game_data']
-  const compactCounts = compactTypes.filter(t => additions[t]?.length > 0).length > 0
+  const major = majorOf(version)
+  const seriesColor = colorOf(major)
+  const seriesLabel = labelOf(major)
+
+  let totalCount = 0
+  for (const type of ALL_TYPES) totalCount += additions[type]?.length || 0
+
+  // 折叠预览：按栏目顺序摊平缩略图，最多 10 个，多余的收进 +N
+  const previewEntries = []
+  for (const type of PREVIEW_TYPES) {
+    for (const item of additions[type] || []) {
+      const meta = itemMetaFor(type, item)
+      if (meta) previewEntries.push({ key: `${type}-${item.id}`, meta })
+    }
+  }
+  const previewItems = previewEntries.slice(0, 10)
+  const previewExtra = previewEntries.length - previewItems.length
+
+  const toggle = () => onToggleExpand(version, collapsed)
 
   return (
-    <div data-version={version} className="rounded-xl border border-surface-700 bg-surface-900/60 overflow-hidden relative">
-      {/* Version image background (right-to-left opacity gradient) */}
-      {randomVersionImage && <VersionImageBg imageFile={randomVersionImage} />}
-      {/* Version header */}
+    <div
+      data-version={version}
+      data-expanded={collapsed ? undefined : ''}
+      className={`relative overflow-hidden rounded-xl border bg-surface-900/60 transition-colors
+        ${collapsed ? 'border-surface-700 hover:border-surface-500/80' : 'border-surface-600/80 shadow-[0_20px_50px_-28px_rgba(0,0,0,0.9)]'}
+        ${className}`}
+    >
+      {/* 顶部 2px 系列色条：让每张卡在没有壁纸时也有身份色 */}
+      <div aria-hidden="true" className="absolute inset-x-0 top-0 h-[2px]" style={{ background: accentOf(major), zIndex: 2 }} />
+
+      {randomVersionImage ? (
+        <VersionImageBg imageFile={randomVersionImage} width={collapsed ? 720 : 2048} />
+      ) : (
+        <div aria-hidden="true" className="pointer-events-none absolute inset-0 overflow-hidden" style={{ zIndex: 0 }}>
+          <span className="absolute -bottom-9 right-2 select-none text-[104px] font-black leading-none tracking-tighter text-white/5 min-[1700px]:text-[140px]">
+            {version}
+          </span>
+        </div>
+      )}
+
+      {/* 阅读垫层：左侧压暗保证文字可读，右侧把空间留给壁纸/系列色 */}
+      <div
+        aria-hidden="true"
+        className="pointer-events-none absolute inset-0"
+        style={{
+          zIndex: 0,
+          background: randomVersionImage
+            ? 'linear-gradient(90deg, rgba(9,11,17,0.94) 0%, rgba(9,11,17,0.74) 46%, rgba(9,11,17,0.16) 100%)'
+            : `radial-gradient(ellipse 70% 100% at 100% 0%, ${seriesColor}14, transparent 62%)`,
+        }}
+      />
+
+      {/* Header */}
       <div
         data-cursor-item
         role="button"
         tabIndex={-1}
         aria-expanded={!collapsed}
-        onClick={() => onToggleExpand(version, collapsed)}
-        className="px-5 py-4 border-b border-surface-700 flex items-center gap-3 flex-wrap cursor-pointer hover:bg-surface-800/30 transition-colors relative"
+        onClick={toggle}
+        className="relative flex cursor-pointer flex-wrap items-center gap-2.5 px-4 py-3.5 transition-colors hover:bg-white/5 min-[1700px]:gap-3 min-[1700px]:px-5 min-[1700px]:py-4"
         style={{ zIndex: 1 }}
       >
-        <span className="p-1 text-surface-500">
-          {collapsed ? <ChevronRight className="w-4 h-4" /> : <ChevronDown className="w-4 h-4" />}
+        <span className="flex h-6 w-6 flex-none items-center justify-center rounded-full border border-surface-700/80 bg-surface-900/70 text-surface-400" aria-hidden="true">
+          {collapsed ? <ChevronRight className="h-3.5 w-3.5" /> : <ChevronDown className="h-3.5 w-3.5" />}
         </span>
+
         <span
           data-cursor-item
           role="button"
           tabIndex={versionImages.length > 0 ? -1 : undefined}
-          className={`text-2xl font-bold text-white ${versionImages.length > 0 ? 'cursor-pointer hover:text-primary-400 transition-colors' : ''}`}
+          className={`text-2xl font-bold leading-none text-white min-[1700px]:text-[28px] ${versionImages.length > 0 ? 'cursor-pointer transition-colors hover:text-primary-400' : ''}`}
           onClick={e => {
             if (versionImages.length > 0) {
               e.stopPropagation()
@@ -978,167 +1199,162 @@ const VersionEntry = memo(function VersionEntry({ version, data, charMap, weapon
           title={versionImages.length > 0 ? `查看 ${versionImages.length} 张版本图` : ''}
         >
           {version}
-          {versionImages.length > 0 && <span className="text-[11px] text-surface-500 ml-1.5 align-super">({versionImages.length}图)</span>}
+          {versionImages.length > 0 && <span className="ml-1.5 align-super text-[11px] font-normal text-surface-500">({versionImages.length}图)</span>}
         </span>
-        {data.tags.map(t => (
+
+        {seriesLabel && (
+          <span
+            data-series-badge={major}
+            title={`${major}.x 的主舞台地区：${seriesLabel}`}
+            className="inline-flex h-5 items-center rounded-full border px-1.5 text-[10px] font-medium"
+            style={{ color: seriesColor, borderColor: `${seriesColor}40`, backgroundColor: `${seriesColor}14` }}
+          >
+            {seriesLabel}
+          </span>
+        )}
+
+        {(data.tags || []).map(t => (
           <span
             key={t.id}
-            className="px-2.5 py-0.5 rounded-full text-xs font-medium"
+            className="rounded-full px-2.5 py-0.5 text-xs font-medium"
             style={{ backgroundColor: t.color + '20', color: t.color, border: `1px solid ${t.color}40` }}
           >
             {t.tag}
           </span>
         ))}
-        {/* Collapsed: show item count summary */}
-        {collapsed && compactCounts && (
-          <span className="text-xs text-surface-500 ml-1 flex flex-wrap gap-x-2.5">
-            {compactTypes.map(t => {
-              const Icon = SECTION_CONFIG[t].icon
-              return additions[t]?.length > 0 && (
-                <span key={t} className="inline-flex items-center gap-0.5">
-                  <Icon className="w-3 h-3" />
-                  {additions[t].length}
+
+        <div className="flex-1" />
+
+        {collapsed ? (
+          <span className="flex flex-wrap items-center gap-1.5 text-[10px] text-surface-500">
+            {ALL_TYPES.map(type => {
+              const count = additions[type]?.length || 0
+              if (!count) return null
+              return (
+                <span
+                  key={type}
+                  className="inline-flex items-center gap-1 rounded-md bg-surface-800/60 px-1.5 py-0.5 tabular-nums"
+                  title={SECTION_CONFIG[type].label}
+                >
+                  <UiIcon name={SECTION_CONFIG[type].icon} size={11} />
+                  {count}
                 </span>
               )
             })}
           </span>
+        ) : (
+          <span className="hidden items-center gap-1.5 text-[11px] text-surface-500 sm:flex">
+            共 <b className="font-semibold tabular-nums text-surface-300">{totalCount}</b> 项
+          </span>
         )}
-        <div className="flex-1" />
+
         <button
           onClick={e => { e.stopPropagation(); onEdit(version) }}
-          className="px-3 py-1.5 rounded-lg bg-surface-800 hover:bg-surface-700 text-surface-400 hover:text-white text-xs transition-colors"
+          className="rounded-lg border border-surface-700 bg-surface-800/60 px-2.5 py-1 text-xs text-surface-400 transition-colors hover:border-surface-500 hover:text-white"
         >
           编辑
         </button>
+        <span className="hidden w-8 text-right text-[10px] text-surface-600 min-[1700px]:inline" aria-hidden="true">
+          {collapsed ? '展开' : '收起'}
+        </span>
       </div>
 
-      {/* Content sections — unified tree, collapsed uses CSS to compact/hide */}
-      {!hasAnyContent ? (
-        <div className="px-5 py-8 text-center text-surface-500 text-sm">暂无新增内容，点击编辑添加</div>
-      ) : (
-        <div className="relative z-10">
-          <div className={collapsed ? 'p-4' : 'p-4 space-y-4'}>
-          {/* Non-wish sections: flex-wrap, each section sized by item count */}
-          {(() => {
-            const nonWishTypes = ['character', 'weapon', 'artifact', 'outfit', 'material', 'game_data']
-            const visibleTypes = collapsed ? nonWishTypes.filter(t => t !== 'material') : nonWishTypes
-            const hasAny = visibleTypes.some(t => additions[t]?.length > 0)
-            if (!hasAny) return null
-            const sections = (
-              <div className="flex flex-wrap gap-x-6 gap-y-4">
-                {visibleTypes.map(type => {
-                  const items = additions[type]
-                  if (!items || items.length === 0) return null
-                  const config = SECTION_CONFIG[type]
-                  // Size section proportionally: ~88px per column (80px card + 8px gap)
-                  const cols = collapsed ? items.length : Math.min(items.length, 8)
-                  const minW = Math.max(cols * 88, 160)
-                  return (
-                    <div key={type} style={{ flex: `0 1 ${minW}px`, minWidth: minW, maxWidth: '100%' }}>
-                      {!collapsed && (
-                        <div className="flex items-center gap-2 mb-3">
-                          <config.icon className="w-4 h-4 text-surface-400" />
-                          <h3 className="text-xs font-semibold text-surface-400 uppercase tracking-wider">{config.label}</h3>
-                          <span className="text-[10px] text-surface-600 ml-1">({items.length})</span>
-                          <div className="flex-1 h-px bg-surface-800 ml-2" />
-                        </div>
-                      )}
-                      <div className={collapsed ? 'flex flex-wrap gap-3' : 'grid gap-3'} style={collapsed ? undefined : { gridTemplateColumns: `repeat(auto-fill, minmax(80px, 1fr))` }}>
-                        {items.map(item => {
-                          let imageFile, name, rarity, navTo
-                          switch (type) {
-                            case 'character':
-                              imageFile = item._displayCardArt || item.card_art; name = item.name_zh; rarity = item.rarity; navTo = `/characters/${item.id}`; break
-                            case 'weapon':
-                              imageFile = item.simple_art || item.image; name = item.name_zh; rarity = item.rarity; navTo = `/weapons/${item.id}`; break
-                            case 'artifact':
-                              imageFile = item.flower_image || item.image; name = item.name_zh; rarity = item.max_rarity; navTo = `/artifacts/${item.id}`; break
-                            case 'outfit':
-                              imageFile = item.avatar_image; name = item.name_zh; rarity = null; navTo = `/characters/${item.character_id}#outfit-${item.id}`; break
-                            case 'material':
-                              imageFile = item.image; name = item.name_zh; rarity = item.rarity; navTo = `/materials/${item.id}`; break
-                            case 'game_data':
-                              // Rendered as a tag below, skip here
-                              return null
-                            default: return null
-                          }
-                          return <ItemCard key={`${type}-${item.id}`} imageFile={imageFile} name={name} rarity={rarity} navTo={navTo} />
-                        })}
-                        {/* Game data tags rendered inline */}
-                        {type === 'game_data' && items.map(gd => (
-                          <button
-                            key={`gd-${gd.id}`}
-                            onClick={() => navigate(`/data?detail=${gd.id}`)}
-                            className="px-3 py-1.5 rounded-full text-xs font-medium bg-primary-500/10 text-primary-300 border border-primary-500/20 hover:bg-primary-500/20 transition-colors h-fit self-center"
-                          >
-                            {gd.title_zh}
-                          </button>
-                        ))}
-                      </div>
-                    </div>
-                  )
-                })}
+      {/* 折叠预览：一条缩略图带，+N 直接展开 */}
+      {collapsed && hasAnyContent && (
+        <div className="relative px-4 pb-4" style={{ zIndex: 1 }}>
+          <div className="flex flex-wrap items-end gap-2">
+            {previewItems.map(entry => (
+              <div key={entry.key} className="w-[52px] flex-none">
+                <ItemCard
+                  size="sm"
+                  imageFile={entry.meta.imageFile}
+                  name={entry.meta.name}
+                  rarity={entry.meta.rarity}
+                  navTo={entry.meta.navTo}
+                />
               </div>
-            )
-            // 折叠态内容过多时会横向超出可视范围：包一层可拖拽横向滚动容器（超出时出现滚动条，支持鼠标拖拽左右滑动）
-            return collapsed ? (
-              <DragScrollArea className="pb-1">{sections}</DragScrollArea>
-            ) : (
-              sections
-            )
-          })()}
-
-          {/* Wish section: always full-width, hidden when collapsed */}
-          <div className={collapsed ? 'hidden' : ''}>
+            ))}
+            {previewExtra > 0 && (
+              <button
+                onClick={toggle}
+                className="flex h-11 w-11 flex-none items-center justify-center rounded-lg border border-dashed border-surface-600 bg-surface-800/40 text-[11px] font-medium text-surface-400 transition-colors hover:border-primary-500/60 hover:text-primary-300"
+                title={`展开查看其余 ${previewExtra} 项`}
+              >
+                +{previewExtra}
+              </button>
+            )}
             {additions.wish?.length > 0 && (
-              <div className="mt-6">
-                <div className="flex items-center gap-2 mb-3">
-                  <Star className="w-4 h-4 text-surface-400" />
-                  <h3 className="text-xs font-semibold text-surface-400 uppercase tracking-wider">{SECTION_CONFIG.wish.label}</h3>
-                  <span className="text-[10px] text-surface-600 ml-1">({additions.wish.length})</span>
-                  <div className="flex-1 h-px bg-surface-800 ml-2" />
-                </div>
-                {(() => {
-                  const byPhase = {}
-                  for (const wish of additions.wish) {
-                    const p = wish.phase || 1
-                    if (!byPhase[p]) byPhase[p] = []
-                    byPhase[p].push(wish)
-                  }
-                  const phaseKeys = Object.keys(byPhase).map(Number).sort()
-                  return phaseKeys.map(phase => {
-                    const phaseWishes = byPhase[phase]
-                    let phaseStart = null, phaseEnd = null
-                    for (const w of phaseWishes) {
-                      if (w.start_date && (!phaseStart || w.start_date < phaseStart)) phaseStart = w.start_date
-                      if (w.end_date && (!phaseEnd || w.end_date > phaseEnd)) phaseEnd = w.end_date
-                    }
-                    const phaseDateStr = phaseStart && phaseEnd ? `${phaseStart} ~ ${phaseEnd}` : phaseStart || phaseEnd || null
-                    const sorted = [...phaseWishes].sort((a, b) => {
-                      const ai = BANNER_TYPE_ORDER.indexOf(a.banner_type || 'standard')
-                      const bi = BANNER_TYPE_ORDER.indexOf(b.banner_type || 'standard')
-                      return ai - bi
-                    })
-                    return (
-                      <div key={phase} className="space-y-2">
-                        <div className="flex items-center gap-2">
-                          <span className="text-[10px] font-medium text-primary-400 bg-primary-500/10 px-1.5 py-0.5 rounded">第{phase}期</span>
-                          {phaseDateStr && <span className="text-[10px] text-surface-500">{phaseDateStr}</span>}
-                          <div className="flex-1 h-px bg-surface-800 ml-1" />
-                        </div>
-                        <div className="flex flex-wrap gap-3">
-                          {sorted.map(wish => (
-                            <WishDisplay key={wish.id} wish={wish} charMap={charMap} weaponMap={weaponMap} />
-                          ))}
-                        </div>
-                      </div>
-                    )
-                  })
-                })()}
-              </div>
+              <span className="mb-1.5 inline-flex h-6 items-center gap-1 rounded-md bg-surface-800/50 px-2 text-[10px] text-surface-400">
+                <UiIcon name={SECTION_CONFIG.wish.icon} size={11} />
+                祈愿 ×{additions.wish.length}
+              </span>
             )}
           </div>
         </div>
+      )}
+
+      {/* 展开内容：栏目等宽自适应，卡片横跨整行时也能铺满 */}
+      {!collapsed && hasAnyContent && (
+        <div className="relative border-t border-surface-800/70 px-4 py-4 min-[1700px]:px-5 min-[1700px]:py-5" style={{ zIndex: 1 }}>
+          <div
+            className="grid gap-5"
+            style={{ gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 300px), 1fr))' }}
+          >
+            {['character', 'weapon', 'artifact', 'outfit', 'material', 'game_data'].map(type => {
+              const items = additions[type] || []
+              if (items.length === 0) return null
+              const config = SECTION_CONFIG[type]
+              return (
+                <section key={type} className="min-w-0">
+                  <div className="mb-3 flex items-center gap-2">
+                    <UiIcon name={config.icon} size={15} className="text-surface-400" />
+                    <h3 className="text-xs font-semibold uppercase tracking-wider text-surface-400">{config.label}</h3>
+                    <span className="ml-0.5 text-[10px] tabular-nums text-surface-600">({items.length})</span>
+                    <div className="ml-1 h-px flex-1 bg-surface-800" />
+                  </div>
+                  {type === 'game_data' ? (
+                    <div className="flex flex-wrap gap-2">
+                      {items.map(gd => (
+                        <button
+                          key={`gd-${gd.id}`}
+                          onClick={() => navigate(`/data?detail=${gd.id}`)}
+                          className="inline-flex items-center rounded-full border border-primary-500/20 bg-primary-500/10 px-3 py-1.5 text-xs font-medium text-primary-300 transition-colors hover:bg-primary-500/20"
+                        >
+                          {gd.title_zh}
+                        </button>
+                      ))}
+                    </div>
+                  ) : (
+                    <div className="grid gap-3" style={{ gridTemplateColumns: 'repeat(auto-fill, minmax(76px, 1fr))' }}>
+                      {items.map(item => {
+                        const meta = itemMetaFor(type, item)
+                        if (!meta) return null
+                        return (
+                          <ItemCard
+                            key={`${type}-${item.id}`}
+                            imageFile={meta.imageFile}
+                            name={meta.name}
+                            rarity={meta.rarity}
+                            navTo={meta.navTo}
+                          />
+                        )
+                      })}
+                    </div>
+                  )}
+                </section>
+              )
+            })}
+          </div>
+
+          {additions.wish?.length > 0 && (
+            <WishSection wishes={additions.wish} charMap={charMap} weaponMap={weaponMap} />
+          )}
+        </div>
+      )}
+
+      {!hasAnyContent && (
+        <div className="relative px-4 py-6 text-center text-xs text-surface-500" style={{ zIndex: 1 }}>
+          暂无新增内容，点击编辑添加
         </div>
       )}
 
@@ -1239,7 +1455,7 @@ function EditForm({
     { key: 'weapon', label: '武器' },
     { key: 'artifact', label: '圣遗物' },
     { key: 'outfit', label: '衣装' },
-    { key: 'material', label: '材料' },
+    { key: 'material', label: '物品' },
     { key: 'game_data', label: '数据' },
     { key: 'wish', label: '祈愿' },
   ]

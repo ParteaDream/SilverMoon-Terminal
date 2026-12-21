@@ -3,10 +3,9 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <!-- 安全基线：禁止远程脚本，只允许同源资源、本地图包协议、必要的图片 CDN 与本地/开发连接。 -->
+    <meta http-equiv="Content-Security-Policy" content="default-src 'self'; base-uri 'self'; object-src 'none'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: local-media: voice-media: xigou-media: https://static.nanoka.cc https://transform.alioth.wiki https://gi.yatta.moe https://act-webstatic.mihoyo.com https://uploadstatic.mihoyo.com https://fastcdn.mihoyo.com https://webstatic.mihoyo.com; media-src 'self' data: blob: local-media: voice-media: xigou-media:; font-src 'self' data:; worker-src 'self' blob:; frame-src 'self' blob: data:; connect-src 'self' https://static.nanoka.cc ws://localhost:* http://localhost:* local-media: voice-media: xigou-media: blob: data:; form-action 'self'" />
     <title>银月终端</title>
-    <link rel="preconnect" href="https://fonts.googleapis.com" />
-    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
-    <link href="https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700&display=swap" rel="stylesheet" />
   </head>
   <body class="bg-surface-950 text-white antialiased">
     <div id="root"></div>

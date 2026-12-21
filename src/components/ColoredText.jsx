@@ -1,5 +1,5 @@
 import { parseColorMarkup } from '../utils/colorMarkup'
-import { useMemo } from 'react'
+import { memo, useMemo } from 'react'
 
 /**
  * 展开文本中的 [effect:名称] 引用为 effectMap 中对应的内容
@@ -58,3 +58,11 @@ export function ColoredSpan({ text, effectMap }) {
   if (typeof parsed === 'string') return parsed
   return parsed
 }
+
+/**
+ * ColoredSpan 的 memo 版本：长正文（例如阅读器一次铺开整本书）每次换章都会重渲染，
+ * 而 `[color=…]` 正则扫描是按整段文字跑的。文本没变就跳过解析。
+ */
+export const ColoredSpanMemo = memo(function ColoredSpanMemo({ text, effectMap }) {
+  return <>{ColoredSpan({ text, effectMap })}</>
+})

@@ -1,30 +1,39 @@
 import { useLocation } from 'react-router-dom'
 import { useState, useEffect, useCallback, useRef } from 'react'
+import { flushSync } from 'react-dom'
 import { notifySidebarToggled } from '../context/SidebarContext'
 import { useNav } from '../context/NavContext'
+import { clearSplitDetailMemory } from '../hooks/useSplitDetail'
 import { useTerminal } from '../context/TerminalContext'
 import { getSidebarControls, focusPageZone } from '../utils/pageKeyboard'
 import { beginHeavyAnimation } from '../utils/animPerf'
-import {
-  Users, Swords, Crown, Package, Sparkle, Skull, Database, Globe, Terminal, Settings, Info,
-  PanelLeftClose, PanelLeftOpen, ScrollText, UtensilsCrossed, BookMarked
-} from 'lucide-react'
+import { Database, Info, PanelLeftClose, PanelLeftOpen } from 'lucide-react'
+import { UiIcon } from './UiIcon'
+import { SYS_TOOLS } from './appRegistry'
+import SettingsQuickWheel, { preloadWheelAssets } from './SettingsQuickWheel'
 
+// 左上角软件图标 = 任意界面唤出全局搜索（Spotlight 式入口）
+const SEARCH_TOOL = SYS_TOOLS.find(tool => tool.id === 'search')
+
+// 板块图标改用 public/UI 下的官方 UI 图标（见 components/UiIcon.jsx）：
+// icon 为 UI_ICONS 的键，颜色跟随按钮文字（选中=主题色 / 未选中=灰 / 悬停=白）。
 const navItems = [
-  { to: '/characters', icon: Users, label: '角色' },
-  { to: '/weapons', icon: Swords, label: '武器' },
-  { to: '/artifacts', icon: Crown, label: '圣遗物' },
-  { to: '/materials', icon: Package, label: '材料' },
-  { to: '/foods', icon: UtensilsCrossed, label: '食物' },
-  { to: '/books', icon: BookMarked, label: '书籍' },
-  { to: '/wishes', icon: Sparkle, label: '祈愿' },
-  { to: '/challenges', icon: Skull, label: '挑战' },
-  { to: '/data', icon: Database, label: '数据' },
-  { to: '/websites', icon: Globe, label: '站点' },
-  { to: '/settings', icon: Settings, label: '设置' },
+  { to: '/characters', icon: 'characters', label: '角色' },
+  { to: '/weapons', icon: 'weapons', label: '武器' },
+  { to: '/artifacts', icon: 'artifacts', label: '圣遗物' },
+  { to: '/materials', icon: 'inventory', label: '背包' },
+  { to: '/foods', icon: 'foods', label: '食物' },
+  { to: '/books', icon: 'books', label: '书籍' },
+  { to: '/quests', icon: 'quests', label: '旅记' },
+  { to: '/wishes', icon: 'wishes', label: '祈愿' },
+  { to: '/challenges', icon: 'challenges', label: '挑战' },
+  { to: '/enemies', icon: 'enemies', label: '敌情' },
+  { to: '/data', icon: 'data', label: '数据' },
+  { to: '/websites', icon: 'websites', label: '站点' },
+  { to: '/settings', icon: 'settings', label: '设置' },
 ]
 
-export default function Sidebar() {
+export default function Sidebar({ onOpenHelp, topInset = 0 }) {
   const [appIcon, setAppIcon] = useState('./UI_Talent_U_Columbina_02.webp')
   const [collapsed, setCollapsed] = useState(() => {
     return localStorage.getItem('sidebar_collapsed') === '1'
@@ -34,18 +43,161 @@ export default function Sidebar() {
   // 画廊视图（材料/武器等数百张图片）下会明显掉帧；过渡结束后恢复原效果
   const [animating, setAnimating] = useState(false)
   const blurTimerRef = useRef(null)
+  // 设置按钮的快捷轮盘：portal 锚在按钮右缘，鼠标悬停展开、离开延迟收起
+  const [wheelOpen, setWheelOpen] = useState(false)
+  const [wheelAnchor, setWheelAnchor] = useState(null)
+  const settingsBtnRef = useRef(null)
+  const wheelCloseTimerRef = useRef(null)
+  const wheelUnmountTimerRef = useRef(null)
+  const wheelOpenRafRef = useRef(null)
+  const wheelMountedRef = useRef(false)
+  // 每次 open/close 递增；旧定时器/旧 rAF 回调发现代数不符就直接放弃，
+  // 避免「刚展开又被上一轮的关闭定时器关掉」这种竞态。
+  const wheelSessionRef = useRef(0)
   const { push } = useNav()
-  const { clearSelection } = useTerminal()
+  const { clearSelection, summonApp } = useTerminal()
   const location = useLocation()
+
+  useEffect(() => {
+    preloadWheelAssets()
+  }, [])
 
   useEffect(() => () => {
     if (blurTimerRef.current) clearTimeout(blurTimerRef.current)
+    if (wheelCloseTimerRef.current) clearTimeout(wheelCloseTimerRef.current)
+    if (wheelUnmountTimerRef.current) clearTimeout(wheelUnmountTimerRef.current)
+    if (wheelOpenRafRef.current) cancelAnimationFrame(wheelOpenRafRef.current)
   }, [])
+
+  const openWheel = useCallback(() => {
+    const session = ++wheelSessionRef.current
+    if (wheelCloseTimerRef.current) {
+      clearTimeout(wheelCloseTimerRef.current)
+      wheelCloseTimerRef.current = null
+    }
+    if (wheelUnmountTimerRef.current) {
+      clearTimeout(wheelUnmountTimerRef.current)
+      wheelUnmountTimerRef.current = null
+    }
+    if (wheelOpenRafRef.current) {
+      cancelAnimationFrame(wheelOpenRafRef.current)
+      wheelOpenRafRef.current = null
+    }
+    const el = settingsBtnRef.current
+    if (!el) return
+    const rect = el.getBoundingClientRect()
+    const nextAnchor = {
+      x: Math.round(rect.left + rect.width / 2),
+      y: Math.round(rect.top + rect.height / 2),
+    }
+    // 第一次挂载：用 flushSync 把 closed 的 DOM 同步提交，再下一帧打开。
+    // 只用 rAF 的话，重渲染繁忙时 anchor 和 is-open 可能一起提交，浏览器
+    // 没有"上一帧样式"可过渡，展开动画会被跳过（表现为有时没有动画）。
+    if (!wheelMountedRef.current) {
+      wheelMountedRef.current = true
+      flushSync(() => {
+        setWheelAnchor(nextAnchor)
+        setWheelOpen(false)
+      })
+      wheelOpenRafRef.current = requestAnimationFrame(() => {
+        wheelOpenRafRef.current = null
+        if (wheelSessionRef.current !== session) return
+        setWheelOpen(true)
+      })
+    } else {
+      setWheelAnchor(nextAnchor)
+      setWheelOpen(true)
+    }
+  }, [])
+
+  const closeWheel = useCallback(() => {
+    const session = ++wheelSessionRef.current
+    if (wheelCloseTimerRef.current) {
+      clearTimeout(wheelCloseTimerRef.current)
+      wheelCloseTimerRef.current = null
+    }
+    if (wheelOpenRafRef.current) {
+      cancelAnimationFrame(wheelOpenRafRef.current)
+      wheelOpenRafRef.current = null
+    }
+    setWheelOpen(false)
+    // 收起动画结束后把 portal 整个卸掉：旋转/模糊效果留在 DOM 里即便 opacity:0
+    // 仍会占合成层，用户会看到轮盘位置有残留。留 620ms 给样式提交和 460ms 过渡
+    // 一点余量，避免机器忙时在最后一帧把元素拔掉（收起看起来像瞬间消失）。
+    if (wheelUnmountTimerRef.current) clearTimeout(wheelUnmountTimerRef.current)
+    wheelUnmountTimerRef.current = setTimeout(() => {
+      wheelUnmountTimerRef.current = null
+      if (wheelSessionRef.current !== session) return
+      wheelMountedRef.current = false
+      setWheelAnchor(null)
+    }, 620)
+  }, [])
+
+  const scheduleCloseWheel = useCallback(() => {
+    const session = wheelSessionRef.current
+    if (wheelOpenRafRef.current) {
+      cancelAnimationFrame(wheelOpenRafRef.current)
+      wheelOpenRafRef.current = null
+    }
+    if (wheelCloseTimerRef.current) clearTimeout(wheelCloseTimerRef.current)
+    wheelCloseTimerRef.current = setTimeout(() => {
+      wheelCloseTimerRef.current = null
+      if (wheelSessionRef.current !== session) return
+      closeWheel()
+    }, 190)
+  }, [closeWheel])
+
+  // 路由切换 / 侧栏收起时收起轮盘；锚点会随按钮位置变化
+  useEffect(() => { closeWheel() }, [location.pathname, collapsed, closeWheel])
+
+  // 点击轮盘和设置按钮之外的任何地方都收起（触屏/键盘没有 mouseleave 时也能关）
+  useEffect(() => {
+    if (!wheelOpen) return undefined
+    const onDown = (e) => {
+      const t = e.target
+      if (t?.closest?.('.settings-wheel-root') || t?.closest?.('[data-help-target="sidebar-settings"]')) return
+      closeWheel()
+    }
+    document.addEventListener('mousedown', onDown, true)
+    return () => document.removeEventListener('mousedown', onDown, true)
+  }, [wheelOpen, closeWheel])
+
+  const handleWheelAction = useCallback((action) => {
+    closeWheel()
+    // 轮盘按钮在收起后会变成 opacity:0 / tabIndex=-1；先让焦点回到 body，
+    // 免得浮层关闭时 useOverlay 把焦点还原到一个看不见的按钮上。
+    const active = document.activeElement
+    if (active && active !== document.body && typeof active.blur === 'function') active.blur()
+    if (action === 'help') onOpenHelp?.()
+    else if (action === 'shortcuts') {
+      window.dispatchEvent(new CustomEvent('open-keyboard-help'))
+    }
+  }, [closeWheel, onOpenHelp])
 
   const nav = useCallback((to) => {
     clearSelection()
+    // 侧栏是"重新进入板块"的入口：清掉两栏详情栏记住的条目，
+    // 于是每次从侧栏进来都落在第一个条目上（返回/上一步则仍回到原条目）。
+    clearSplitDetailMemory()
     push(to)
   }, [push, clearSelection])
+
+  // 点击左上角软件图标：在任意界面唤出全局搜索。窗口已存在（可能隐藏/在别的板块）
+  // 就召唤到当前页并置顶；随后派发聚焦事件，让已挂载的搜索框把上次的词全选起来。
+  const openGlobalSearch = useCallback(() => {
+    if (!SEARCH_TOOL) return
+    summonApp(SEARCH_TOOL, location.pathname)
+    setTimeout(() => {
+      window.dispatchEvent(new CustomEvent('focus-global-search'))
+    }, 80)
+  }, [summonApp, location.pathname])
+
+  // 右键侧栏「终端」：不导航，只把 Dock 临时叫到当前页（见 TerminalDock 的 peek）。
+  const peekDock = useCallback((e) => {
+    e.preventDefault()
+    e.stopPropagation()
+    window.dispatchEvent(new CustomEvent('terminal-dock-peek'))
+  }, [])
 
   useEffect(() => {
     if (window.electronAPI?.getAppVersion) {
@@ -138,33 +290,70 @@ export default function Sidebar() {
 
   return (
     <aside
+      data-ui-glass-sidebar=""
       onKeyDown={handleSidebarKeys}
-      className={`${collapsed ? 'w-14' : 'w-56'} flex-shrink-0 border-r border-surface-800 flex flex-col transition-[width] duration-200 ease-out will-change-[width] drag-region ${animating ? 'bg-surface-900' : 'bg-surface-900/80 backdrop-blur-xl'}`}>
+      style={topInset ? { paddingTop: topInset } : undefined}
+      className={`relative z-[52] ${collapsed ? 'w-14' : 'w-56'} flex-shrink-0 border-r border-surface-800 flex flex-col transition-[width] duration-200 ease-out will-change-[width] drag-region ${animating ? 'bg-surface-900' : 'bg-surface-900/80 backdrop-blur-xl'}`}>
       {/* Header */}
-      <div className={`h-12 flex items-center border-b border-surface-800 flex-shrink-0 ${collapsed ? 'justify-center px-2' : 'px-4'}`}>
-        <div className="flex items-center gap-2 no-drag min-w-0">
-          <div className="w-6 h-6 rounded-md flex items-center justify-center overflow-hidden shrink-0 app-icon-bg">
+      {/* Windows 顶部拖拽条是 fixed z-100、高 32px；App 通过 topInset 把整个侧栏下移 32px，
+          避免左上角全局搜索图标上半部分与标题栏重叠。侧栏自身在 z-52、内部 z-101，
+          逃不出拖拽条的根级 z-100，所以不能只靠 z-index 把 logo 提到拖拽条上面。 */}
+      <div className={`relative z-[101] h-12 flex items-center border-b border-surface-800 flex-shrink-0 ${collapsed ? 'justify-center px-2' : 'px-4'}`}>
+        <button
+          type="button"
+          onClick={openGlobalSearch}
+          title="全局搜索"
+          aria-label="打开全局搜索"
+          data-help-target="sidebar-logo"
+          className={`group flex items-center gap-2 no-drag min-w-0 rounded-md transition-colors
+            hover:bg-white/10 active:bg-white/15 focus:outline-none focus-visible:ring-2 focus-visible:ring-primary-400/60
+            ${collapsed ? 'justify-center p-1' : '-m-1 p-1'}`}
+        >
+          <span className="w-6 h-6 rounded-md flex items-center justify-center overflow-hidden shrink-0 app-icon-bg
+            origin-center transition-transform duration-200 ease-out will-change-transform
+            ring-1 ring-white/10 group-hover:scale-125 group-active:scale-95
+            group-hover:ring-white/30 group-hover:shadow-lg group-hover:shadow-black/40">
             {appIcon ? (
               <img src={appIcon} alt="" className="w-full h-full object-cover" />
             ) : (
               <Database className="w-3.5 h-3.5 text-white" />
             )}
-          </div>
+          </span>
           {!collapsed && (
-            <span className="overflow-hidden whitespace-nowrap animate-sidebar-text text-sm font-semibold tracking-tight">银月终端</span>
+            <span className="overflow-hidden whitespace-nowrap animate-sidebar-text text-sm font-semibold tracking-tight transition-colors group-hover:text-white">银月终端</span>
           )}
-        </div>
+        </button>
       </div>
 
       {/* Navigation */}
-      <nav className={`flex-1 py-4 space-y-0.5 overflow-y-auto ${collapsed ? 'px-2' : 'px-3'}`}>
+      <nav
+        onScroll={closeWheel}
+        className={`flex-1 py-4 space-y-0.5 overflow-y-auto ${collapsed ? 'px-2' : 'px-3'}`}
+      >
         {navItems.map(item => {
           const isActive = location.pathname === item.to || location.pathname.startsWith(item.to + '/')
+          const isSettings = item.to === '/settings'
           return (
           <button
             key={item.to}
             data-nav-to={item.to}
-            onClick={() => nav(item.to)}
+            data-help-target={isSettings ? 'sidebar-settings' : undefined}
+            ref={isSettings ? settingsBtnRef : undefined}
+            onClick={() => { closeWheel(); nav(item.to) }}
+            onMouseEnter={isSettings ? openWheel : undefined}
+            onMouseLeave={isSettings ? scheduleCloseWheel : undefined}
+            onFocus={isSettings ? openWheel : undefined}
+            onBlur={isSettings ? scheduleCloseWheel : undefined}
+            onKeyDown={isSettings ? (e) => {
+              if (e.key !== 'ArrowRight') return
+              e.preventDefault()
+              openWheel()
+              setTimeout(() => {
+                document.querySelector('[data-help-target="help-wheel"]')?.focus()
+              }, 120)
+            } : undefined}
+            aria-haspopup={isSettings ? 'menu' : undefined}
+            aria-expanded={isSettings ? wheelOpen : undefined}
             title={collapsed ? item.label : undefined}
             className={`flex items-center rounded-lg text-sm font-medium w-full
                transition-all duration-200 no-drag min-w-0
@@ -178,7 +367,7 @@ export default function Sidebar() {
                }`
             }
           >
-            <item.icon className="w-4 h-4 flex-shrink-0" />
+            <UiIcon name={item.icon} size={18} />
             {!collapsed && <span className="overflow-hidden whitespace-nowrap animate-sidebar-text">{item.label}</span>}
           </button>
         )})}
@@ -189,7 +378,10 @@ export default function Sidebar() {
         <button
           data-nav-to="/terminal"
           onClick={() => nav('/terminal')}
-          title={collapsed ? '终端' : undefined}
+          onContextMenu={peekDock}
+          title="终端 · 右键临时调出 Dock"
+          data-dock-peek-trigger
+          data-help-target="sidebar-terminal"
           className={`flex items-center rounded-lg w-full no-drag transition-all duration-200 min-w-0
             ${collapsed
               ? 'justify-center px-0 py-3'
@@ -201,7 +393,7 @@ export default function Sidebar() {
             }`
           }
         >
-          <Terminal className="flex-shrink-0 w-5 h-5" />
+          <UiIcon name="terminal" size={22} />
           {!collapsed && <span className="overflow-hidden whitespace-nowrap animate-sidebar-text text-lg font-bold italic tracking-wide pr-1">终端</span>}
         </button>
       </div>
@@ -223,7 +415,7 @@ export default function Sidebar() {
             }`
         }
         >
-          <ScrollText className="flex-shrink-0 w-5 h-5" />
+          <UiIcon name="changelog" size={22} />
           {!collapsed && <span className="overflow-hidden whitespace-nowrap animate-sidebar-text text-lg font-bold italic tracking-wide pr-1">Changelog</span>}
         </button>
       </div>
@@ -232,6 +424,7 @@ export default function Sidebar() {
       <div className="p-2 border-t border-surface-800 flex-shrink-0">
         <button
           onClick={toggleCollapsed}
+          data-help-target="sidebar-collapse"
           className={`w-full flex items-center rounded-lg text-xs text-surface-500 hover:text-surface-300 hover:bg-surface-800/50 transition-colors no-drag min-w-0 ${collapsed ? 'justify-center py-2' : 'gap-2 px-2 py-2'}`}
           title={collapsed ? '展开侧栏' : '收起侧栏'}
         >
@@ -251,6 +444,15 @@ export default function Sidebar() {
           {!collapsed && <span className="overflow-hidden whitespace-nowrap animate-sidebar-text">SilverMoon Terminal v{appVersion}</span>}
         </button>
       </div>
+
+      <SettingsQuickWheel
+        anchor={wheelAnchor}
+        open={wheelOpen}
+        onMouseEnter={openWheel}
+        onMouseLeave={scheduleCloseWheel}
+        onAction={handleWheelAction}
+        onClose={closeWheel}
+      />
     </aside>
   )
 }

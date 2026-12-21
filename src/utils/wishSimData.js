@@ -27,6 +27,19 @@ export const FALLBACK_STANDARD_4WEAPONS = [
   '弓藏', '绝弦', '祭礼弓', '西风猎弓',
 ]
 
+// ── 「御三家」：初始三角色只在常驻池出 ──
+// 依据游戏实际机制 + 本地历史卡池数据：安柏/凯亚/丽莎在角色活动祈愿、武器活动祈愿的
+// 池内条目里从未出现过（角色池的四星只有 UP 三个 + 常驻四星，御三家不在其中），
+// 她们只在「奔行世间」常驻池，以及少数把她们写进池内四星的集录祈愿（如「晨风之诗」4.5/6.4）里出现。
+// 因此常驻池与集录池可用全部四星角色，但限定池（角色/武器）的常驻四星角色必须排除她们。
+export const STARTER_4STAR_CHARS = ['安柏', '凯亚', '丽莎']
+const STARTER_4STAR_CHAR_NAMES = new Set(STARTER_4STAR_CHARS)
+
+/** 是否「御三家」（安柏/凯亚/丽莎）——限定池的常驻四星要排除她们 */
+export function isStarter4StarChar(item) {
+  return !!item && item.type === 'character' && STARTER_4STAR_CHAR_NAMES.has(item.name)
+}
+
 // ═════════════════════════════════════════════════════════════════
 // 一、纯函数：行 → 物品对象
 // ═════════════════════════════════════════════════════════════════
@@ -287,6 +300,9 @@ export async function loadSimRoster(query) {
     .map(r => charMap.get(Number(r.id)))
     .filter(Boolean)
 
+  // ── 限定池用的常驻四星角色：剔除御三家（安柏/凯亚/丽莎只在常驻池与部分集录池出）──
+  const limited4Chars = std4Chars.filter(it => !isStarter4StarChar(it))
+
   // ── 常驻四星武器：由神铸赋形四星 UP 位频次推导 ──
   const weaponRows4 = weaponRows.filter(w => Number(w.rarity) === 4)
   const std4WeaponIds = new Set(deriveStandard4Weapons(fRes?.data || [], weaponRows4))
@@ -305,11 +321,15 @@ export async function loadSimRoster(query) {
     characters: [...charMap.values()],
     weapons: [...weaponMap.values()],
     std5: [...std5Chars, ...std5Weapons],
+    // std4 = 常驻池口径（含御三家）；std4Limited = 限定池口径（不含）
     std4: [...std4Chars, ...std4Weapons],
-    std5Chars, std5Weapons, std4Chars, std4Weapons, weapons3,
+    std4Limited: [...limited4Chars, ...std4Weapons],
+    std5Chars, std5Weapons, std4Chars, std4Weapons, limited4Chars, weapons3,
     counts: {
       chars5: std5Chars.length, weapons5: std5Weapons.length,
       chars4: std4Chars.length, weapons4: std4Weapons.length,
+      limitedChars4: limited4Chars.length,
+      starterChars4: std4Chars.length - limited4Chars.length,
       weapons3: weapons3.length,
     },
   }
@@ -363,13 +383,25 @@ const FALLBACK_TYPE = {
  */
 export function buildPoolDefs(config, roster) {
   const cfg = config || {}
-  const rosterRefs = { std5: roster?.std5 || [], std4: roster?.std4 || [], weapons3: roster?.weapons3 || [] }
+  const std4All = roster?.std4 || []
+  // 限定池（角色/武器）的常驻四星角色不含御三家：安柏/凯亚/丽莎只从常驻池出。
+  // 集录池用的是「卡池写明的池内四星」，由数据库给出（可能包含御三家，如「晨风之诗」），
+  // 所以这里只换掉「歪出来的常驻四星」那一份，不动 pool4。
+  const std4Limited = roster?.std4Limited || std4All.filter(it => !isStarter4StarChar(it))
+  const rosterFor = (id) => ({
+    std5: roster?.std5 || [],
+    std4: (id === 'character1' || id === 'character2' || id === 'weapon') ? std4Limited : std4All,
+    weapons3: roster?.weapons3 || [],
+  })
   const out = {}
   for (const id of POOL_IDS) {
     const raw = cfg[id]
     if (!raw) { out[id] = null; continue }
-    if (id === 'character2' && raw.enabled === false) { out[id] = null; continue }
-    const def = normalizePoolDef(id, raw, rosterRefs)
+    // enabled 是「本次模拟是否安排这个池」：角色池-2 与集录祈愿都可以关掉。
+    // 关闭的池在运行时直接不出现，不能只是 UI 隐藏 —— 否则抽卡页/统计/保底
+    // 仍会把它当成已安排的池。
+    if (raw.enabled === false) { out[id] = null; continue }
+    const def = normalizePoolDef(id, raw, rosterFor(id))
     // 缩略图兜底：存档未带卡池图（旧存档 / 新期数尚未爬图）时回落到该类型最新一期的官方卡池图
     if (!def.bannerImages || def.bannerImages.length === 0) {
       const fb = roster?.defaultBannerImages?.[FALLBACK_TYPE[id]] || []

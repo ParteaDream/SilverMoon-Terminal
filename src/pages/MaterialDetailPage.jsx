@@ -5,12 +5,15 @@ import { useNav } from '../context/NavContext'
 import { PageMemoryProvider, usePageMemory } from '../context/PageMemoryContext'
 import { useDetailScroll } from '../hooks/useDetailState'
 import { useImageDrag } from '../hooks/useImageDrag'
-import { ArrowLeft, Edit3, Package, Info, ChevronDown, UtensilsCrossed, Plus, Trash2 } from 'lucide-react'
+import { Edit3, Package, Info, ChevronDown, UtensilsCrossed, Plus, Trash2 } from 'lucide-react'
+import AutoGrid from '../components/AutoGrid'
 import EditModal, { FormInput, FormSelect, SearchSelect, ImagePicker } from '../components/EditModal'
 import ColoredText from '../components/ColoredText'
 import Lightbox from '../components/Lightbox'
 import DomainSourceChips from '../components/DomainSourceChips'
 import { useDomainSources } from '../utils/domainSources'
+import { ShareButton, useShareCard } from '../components/ShareCard'
+import { buildMaterialShareSpec } from '../utils/shareCardSpecs.mjs'
 import { FOOD_TYPES, RARITY_BG_STYLES } from '../utils/foodMeta'
 
 const MATERIAL_TYPES = {
@@ -30,19 +33,30 @@ function normalizeType(type) {
   return TYPE_CN_TO_EN[type] || type
 }
 
+/**
+ * 物品详情 —— 现为「背包」板块右侧详情栏的内容，不再是独立页面。
+ * 仍保留默认导出，供 /materials/:id 这种深链直接渲染（见 App.jsx 路由）。
+ */
 export default function MaterialDetailPage() {
   const { id } = useParams()
+  return <MaterialDetailPanel id={id} />
+}
+
+/**
+ * @param {object} props
+ * @param {string|number} props.id 物品 id（详情栏当前选中项）
+ */
+export function MaterialDetailPanel({ id }) {
   return (
     <PageMemoryProvider pageKey={`material_${id}`}>
-      <MaterialDetailContent />
+      <MaterialDetailContent id={id} />
     </PageMemoryProvider>
   )
 }
 
-function MaterialDetailContent() {
-  const { id } = useParams()
+function MaterialDetailContent({ id }) {
   const { query } = useDb()
-  const { backToList, consumeBackToList } = useNav()
+  const share = useShareCard()
   const [material, setMaterial] = useState(null)
   const [loading, setLoading] = useState(true)
   const [editOpen, setEditOpen] = useState(false)
@@ -57,7 +71,18 @@ function MaterialDetailContent() {
   const domainIndex = useDomainSources()
   useDetailScroll('material', id)
 
-  useEffect(() => { consumeBackToList(); loadAll() }, [id])
+  useEffect(() => { loadAll() }, [id])
+
+  // 工具栏材料爬虫原地更新了当前条目：id 没变，必须显式回源才能看到新文字/图片
+  useEffect(() => {
+    const onChanged = (e) => {
+      const changedId = e && e.detail && e.detail.id
+      if (changedId == null || String(changedId) !== String(id)) return
+      loadAll()
+    }
+    window.addEventListener('material-data-changed', onChanged)
+    return () => window.removeEventListener('material-data-changed', onChanged)
+  }, [id])
 
   async function loadAll() {
     try {
@@ -148,10 +173,6 @@ function MaterialDetailContent() {
     }
   }
 
-  function handleBack() {
-    backToList('/materials', material?.id)
-  }
-
   if (loading) {
     return (
       <div className="h-full flex items-center justify-center">
@@ -162,38 +183,39 @@ function MaterialDetailContent() {
 
   if (!material) {
     return (
-      <div className="p-8 text-center text-surface-500">
-        材料未找到
-        <button onClick={handleBack} className="ml-2 text-primary-400 hover:underline">返回列表</button>
-      </div>
+      <div className="p-8 text-center text-surface-500">物品未找到</div>
     )
+  }
+
+  function openShareMaterial() {
+    share.open({
+      title: '分享物品',
+      subtitle: material.name_zh,
+      buildSpec: () => buildMaterialShareSpec({ material, usedByFoods }),
+    })
   }
 
   return (
     <div className="animate-fade-in">
       {/* Banner */}
-      <div className="relative px-8 py-10 border-b border-surface-800 overflow-hidden">
+      <div className="relative px-5 py-6 border-b border-surface-800 overflow-hidden">
         <div className="absolute inset-0 bg-surface-900" />
-        <button onClick={handleBack} className="relative z-10 self-start inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs bg-[rgb(var(--color-1))] text-[rgb(var(--btn-text-1)_/_0.8)] hover:bg-[rgb(var(--scrollbar-thumb))] hover:text-[rgb(var(--btn-text-4th))] hover:scale-105 transition-all mb-6">
-          <ArrowLeft className="w-3.5 h-3.5" />
-          返回材料列表
-        </button>
-        <div className="relative z-10 flex items-start justify-between">
-          <div className="flex items-start gap-6">
+        <div className="relative z-10 flex flex-wrap items-start justify-between gap-4">
+          <div className="flex items-start gap-4 min-w-0">
             <div
-              className="w-28 h-28 rounded-2xl border border-surface-600 flex items-center justify-center flex-shrink-0 overflow-hidden shadow-lg cursor-pointer hover:scale-105 transition-transform"
+              className="w-20 h-20 rounded-2xl border border-surface-600 flex items-center justify-center flex-shrink-0 overflow-hidden shadow-lg cursor-pointer hover:scale-105 transition-transform"
               style={{ backgroundImage: `url(./background/${material.rarity || 1}star.webp)`, backgroundSize: 'cover', backgroundPosition: 'center' }}
               onClick={() => material.image && setLightbox({ filename: material.image, label: material.name_zh })}
             >
               {material.image ? (
-                <LocalImage filename={material.image} className="w-20 h-20 object-contain drop-shadow-md" />
+                <LocalImage filename={material.image} className="w-16 h-16 object-contain drop-shadow-md" />
               ) : (
                 <Package className="w-10 h-10 text-surface-500" />
               )}
             </div>
-            <div>
-              <div className="flex items-center gap-3 mb-1">
-                <h1 className="text-2xl font-bold tracking-tight">{material.name_zh}</h1>
+            <div className="min-w-0">
+              <div className="flex flex-wrap items-center gap-x-3 gap-y-1 mb-1">
+                <h1 className="text-xl font-bold tracking-tight"><ColoredText text={material.name_zh} /></h1>
                 <span className="text-amber-400 text-sm">{'★'.repeat(material.rarity || 1)}</span>
               </div>
               {material.name_en && <p className="text-sm text-surface-400 mb-1">{material.name_en}</p>}
@@ -208,13 +230,16 @@ function MaterialDetailContent() {
               )}
             </div>
           </div>
-          <button onClick={() => setEditOpen(true)} className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs bg-[rgb(var(--color-1))] text-[rgb(var(--btn-text-1)_/_0.8)] hover:bg-[rgb(var(--scrollbar-thumb))] hover:text-[rgb(var(--btn-text-4th))] hover:scale-105 transition-all">
-            <Edit3 className="w-3.5 h-3.5" />编辑
-          </button>
+          <div className="flex items-center gap-2 flex-shrink-0">
+            <ShareButton onClick={openShareMaterial} />
+            <button onClick={() => setEditOpen(true)} className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs whitespace-nowrap bg-[rgb(var(--color-1))] text-[rgb(var(--btn-text-1)_/_0.8)] hover:bg-[rgb(var(--scrollbar-thumb))] hover:text-[rgb(var(--btn-text-4th))] hover:scale-105 transition-all">
+              <Edit3 className="w-3.5 h-3.5" />编辑
+            </button>
+          </div>
         </div>
       </div>
 
-      <div className="px-8 py-6 space-y-8 max-w-5xl">
+      <div className="px-5 py-5 space-y-6" data-ui-glass-read="">
         {/* Description */}
         <SectionCard icon={<Info className="w-4 h-4" />} title="说明">
           {material.description_zh ? (
@@ -226,12 +251,12 @@ function MaterialDetailContent() {
 
         {/* Details */}
         <SectionCard icon={<Package className="w-4 h-4" />} title="详细信息">
-          <div className="grid grid-cols-2 md:grid-cols-4 gap-3 text-xs">
+          <AutoGrid min={150} gap={12} minCols={2} className="text-xs">
             <StatBadge label="类型" value={MATERIAL_TYPES[material.type] || material.type} />
             <StatBadge label="稀有度" value={'★'.repeat(material.rarity || 1)} />
             <StatBadge label="获取来源" value={material.source || '-'} />
             <StatBadge label="用途" value={material.usage || '-'} />
-          </div>
+          </AutoGrid>
         </SectionCard>
 
         {/* 用于烹饪（食物板块反向关联，可人工编辑）
@@ -248,13 +273,13 @@ function MaterialDetailContent() {
                 </button>
               </div>
             }>
-            <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 xl:grid-cols-6 gap-2">
+            <AutoGrid min={150} gap={8} minCols={2}>
               {usedByFoods.map(f => (
                 <FoodUsageCard key={f.id} food={f}
                   onEdit={() => setEditUsage({ ...f })}
                   onDelete={() => handleDeleteUsage(f)} />
               ))}
-            </div>
+            </AutoGrid>
           </SectionCard>
         )}
 
@@ -269,7 +294,7 @@ function MaterialDetailContent() {
       </div>
 
       {/* Edit Modal */}
-      <EditModal isOpen={editOpen} onClose={() => setEditOpen(false)} onSave={handleSave} saving={saving} title={`编辑材料 - ${material.name_zh}`}>
+      <EditModal isOpen={editOpen} onClose={() => setEditOpen(false)} onSave={handleSave} saving={saving} title={`编辑物品 - ${material.name_zh}`}>
         <div className="grid grid-cols-2 gap-x-6">
           <FormInput label="ID" value={form.id} onChange={v => setForm({ ...form, id: v ? Number(v) : 0 })} type="number" />
           <FormInput label="中文名" value={form.name_zh} onChange={v => setForm({ ...form, name_zh: v })} />
@@ -283,7 +308,7 @@ function MaterialDetailContent() {
           <FormInput label="获取来源" value={form.source} onChange={v => setForm({ ...form, source: v })} />
           <FormInput label="用途" value={form.usage} onChange={v => setForm({ ...form, usage: v })} multiline />
         </div>
-        <ImagePicker label="材料图片" currentImage={form.image} onSelect={v => setForm({ ...form, image: v })} onRemove={() => setForm({ ...form, image: null })} />
+        <ImagePicker label="物品图片" currentImage={form.image} onSelect={v => setForm({ ...form, image: v })} onRemove={() => setForm({ ...form, image: null })} />
       </EditModal>
 
       {/* 用于烹饪：新增/编辑关联 */}
@@ -320,6 +345,9 @@ function SectionCard({ icon, title, children, extra }) {
       <div className="flex items-center gap-2 px-5 py-3 border-b border-surface-800 hover:bg-surface-800/30 transition-colors">
         <button
           onClick={() => setCollapsed(!collapsed)}
+          data-search-expandable
+          data-collapsed={collapsed ? '1' : '0'}
+          aria-expanded={!collapsed}
           className="flex items-center gap-2 flex-1 min-w-0 text-left cursor-pointer select-none"
         >
           <ChevronDown className={`w-3.5 h-3.5 text-surface-500 transition-transform flex-shrink-0 ${collapsed ? '-rotate-90' : ''}`} />
@@ -349,11 +377,12 @@ function ImageTile({ filename, label, rarity, onClick }) {
   const bgUrl = `./background/${rarity || 1}star.webp`
   useEffect(() => {
     let cancelled = false
-    async function load() {
+    setSrc(null)
+    if (!filename) return () => { cancelled = true }
+    ;(async () => {
       const data = await readImage(filename)
       if (!cancelled && data) setSrc(data)
-    }
-    load()
+    })()
     return () => { cancelled = true }
   }, [filename, readImage])
   if (!src) return <div className="aspect-square bg-surface-700 rounded-lg flex items-center justify-center"><Package className="w-8 h-8 text-surface-500" /></div>
@@ -367,7 +396,7 @@ function ImageTile({ filename, label, rarity, onClick }) {
         <img src={src} alt="" className="max-w-[80%] max-h-[80%] object-contain drop-shadow-md" draggable onDragStart={handleDrag} />
       </div>
       <div className="p-2">
-        <p className="text-[10px] text-surface-400 text-center truncate">{label}</p>
+        <p className="text-[10px] text-surface-400 text-center break-words leading-tight line-clamp-2">{label}</p>
       </div>
     </div>
   )
@@ -379,13 +408,13 @@ function LocalImage({ filename, className = '' }) {
   const handleDrag = useImageDrag(filename)
   useEffect(() => {
     let cancelled = false
-    async function load() {
-      if (filename) {
-        const data = await readImage(filename)
-        if (!cancelled && data) setSrc(data)
-      }
-    }
-    load()
+    // 切换条目时先清掉旧图；否则新条目没有图片（或读取失败）会继续显示上一条的图。
+    setSrc(null)
+    if (!filename) return () => { cancelled = true }
+    ;(async () => {
+      const data = await readImage(filename)
+      if (!cancelled && data) setSrc(data)
+    })()
     return () => { cancelled = true }
   }, [filename, readImage])
   if (!src) return <span className="text-surface-500 text-xs">-</span>
@@ -401,7 +430,8 @@ function FoodUsageCard({ food, onEdit, onDelete }) {
   const [src, setSrc] = useState(null)
   useEffect(() => {
     let cancelled = false
-    if (!food.image) { setSrc(null); return undefined }
+    setSrc(null)
+    if (!food.image) return undefined
     ;(async () => {
       const data = await readImage(food.image)
       if (!cancelled && data) setSrc(data)
@@ -421,8 +451,8 @@ function FoodUsageCard({ food, onEdit, onDelete }) {
           : <UtensilsCrossed className="w-4 h-4 text-surface-500" />}
       </div>
       <div className="min-w-0 flex-1">
-        <p className="text-[11px] text-white truncate">{food.name_zh}</p>
-        <p className="text-[10px] text-surface-500 truncate">
+        <p className="text-[11px] text-white break-words leading-tight line-clamp-2">{food.name_zh}</p>
+        <p className="text-[10px] text-surface-500 break-words leading-tight line-clamp-1">
           {food.quantity !== '' && food.quantity != null
             ? `需要 ×${food.quantity}`
             : (FOOD_TYPES[food.type] || food.type)}

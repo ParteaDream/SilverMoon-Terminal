@@ -2,9 +2,11 @@ import { useState, useEffect, useCallback, useRef } from 'react'
 import {
   Plus, Image, Trash2, Eye, EyeOff, ArrowLeft,
   Upload, Check, X, FolderOpen, Pencil, Eraser,
-  Undo2, Redo2, GripVertical, FileText,
+  Undo2, Redo2, GripVertical, FileText, LineChart,
 } from 'lucide-react'
 import Lightbox from './Lightbox'
+import BetaMemoAnalysis from './BetaMemoAnalysis'
+import { numValue, incomeBreakdown } from '../utils/betamemoAnalysis.mjs'
 
 // ═══════════════════════════════════════
 // 常量
@@ -14,6 +16,19 @@ const IMAGE_TYPES = [
   { key: 'constellation', label: '命座测试', short: '命座' },
   { key: 'questionnaire', label: '问卷汇总', short: '问卷' },
 ]
+
+// ── 画笔几何常量（单位：图片自然像素）──
+// ⚠️ 所有笔迹几何（位置、条带粗细、自由画笔半径）一律以「图片自然像素」存储，
+//    绘制时再乘 canvas 缩放系数换算到显示像素。这样窗口/图片尺寸变化时，
+//    条带粗细与笔记之间的间隔按同一比例缩放，视觉比例保持恒定。
+//    （历史 bug：粗细被当成显示像素存储，窗口放大后条带变厚、笔记挤在一起。）
+export const BRUSH_BAND_HEIGHT = 13   // OK 画笔条带高度
+export const BRUSH_RADIUS = 10        // 自由画笔半径
+
+/** OK 画笔条带半高（自然像素），兼容旧数据缺省值 */
+function okBandHalf(s) { return (s.height || BRUSH_BAND_HEIGHT) / 2 }
+/** 自由画笔半径（自然像素），兼容旧数据缺省值 */
+function pauseRadius(s) { return s.radius || BRUSH_RADIUS }
 
 function getImageKey(task, typeKey) {
   // 固定类型直接取 task.keyImage，自定义类型从 task.images 中取
@@ -39,11 +54,6 @@ function getAllImageKeys(task) {
 // ═══════════════════════════════════════
 // 文字信息模块工具
 // ═══════════════════════════════════════
-function numValue(v) {
-  const n = parseFloat(v)
-  return isNaN(n) || n <= 0 ? 0 : n
-}
-
 // 生成 "1000+2000+2500=5500" 形式的加总文本（未填/0 的项不显示）
 function sumLine(values) {
   const filled = values.filter(v => v > 0)
@@ -53,34 +63,18 @@ function sumLine(values) {
 
 // 列表卡片展示的收入汇总
 function getIncomeSummary(task) {
-  const income = task.income || {}
   const types = [...IMAGE_TYPES, ...(task.customImageTypes || [])]
-  const testTotal = types.reduce((a, t) => a + numValue(income.testTypes?.[t.key]), 0)
-  const bug = numValue(income.bug)
-  const addTotal = (task.additionalTasks || []).filter(t => t.done).reduce((a, t) => a + numValue(t.reward), 0)
-  const est = testTotal + bug + addTotal
+  const { testTotal, bug, addTotal, estimated } = incomeBreakdown(task, types.map(t => t.key))
+  const income = task.income || {}
   const actual = numValue(income.actualPrimogems)
   const rmb = String(income.actualRmb || '').trim()
   const parts = []
-  if (est > 0) parts.push(`估计 ${est} 原石`)
+  if (estimated > 0) parts.push(`估计 ${estimated} 原石`)
   if (actual > 0) parts.push(`实收 ${actual} 原石${rmb ? ' ¥' + rmb : ''}`)
   return {
     text: parts.join(' · '),
     breakdown: `测试任务 ${testTotal} 原石 · Bug反馈 ${bug} 原石 · 追加任务 ${addTotal} 原石`,
   }
-}
-
-function hasTextData(task) {
-  const income = task.income || {}
-  if ((task.additionalTasks || []).some(t => t.title || t.body || t.reward || (t.images || []).length)) return true
-  for (const v of Object.values(income)) {
-    if (typeof v === 'object' && v) {
-      if (Object.values(v).some(x => x)) return true
-    } else if (v) {
-      return true
-    }
-  }
-  return false
 }
 
 const STORAGE_KEY = 'betamemo_tasks' // 仅用于迁移检测
@@ -150,6 +144,8 @@ export default function BetaMemo() {
   }, [])
 
   const handleCreate = useCallback(() => setView('create'), [])
+
+  const handleAnalysis = useCallback(() => setView('analysis'), [])
 
   const handleManage = useCallback((task) => {
     setSelectedTask(task)
@@ -228,23 +224,25 @@ export default function BetaMemo() {
   switch (view) {
     case 'create':
       return <CreateView onSave={handleSaveTask} onCancel={handleBack} tasks={tasks} />
+    case 'analysis':
+      return <BetaMemoAnalysis tasks={tasks} onBack={() => setView('list')} />
     case 'edit':
       return selectedTask
         ? <EditView key={selectedTask.id} task={selectedTask} tasks={tasks} onUpdate={handleUpdateTask} onDelete={handleDeleteTask} onManage={handleManage} onBack={handleBack} />
-        : <TaskListView tasks={tasks} onCreate={handleCreate} onManage={handleManage} onReorder={handleReorder} onEdit={handleEdit} />
+        : <TaskListView tasks={tasks} onCreate={handleCreate} onManage={handleManage} onReorder={handleReorder} onEdit={handleEdit} onAnalyze={handleAnalysis} />
     case 'manage':
       return selectedTask
         ? <ManageView task={selectedTask} onUpdate={handleUpdateTask} onDelete={handleDeleteTask} onBack={handleBack} />
-        : <TaskListView tasks={tasks} onCreate={handleCreate} onManage={handleManage} onReorder={handleReorder} onEdit={handleEdit} />
+        : <TaskListView tasks={tasks} onCreate={handleCreate} onManage={handleManage} onReorder={handleReorder} onEdit={handleEdit} onAnalyze={handleAnalysis} />
     default:
-      return <TaskListView tasks={tasks} onCreate={handleCreate} onManage={handleManage} onReorder={handleReorder} onEdit={handleEdit} />
+      return <TaskListView tasks={tasks} onCreate={handleCreate} onManage={handleManage} onReorder={handleReorder} onEdit={handleEdit} onAnalyze={handleAnalysis} />
   }
 }
 
 // ═══════════════════════════════════════
 // 任务列表视图
 // ═══════════════════════════════════════
-function TaskListView({ tasks, onCreate, onManage, onReorder, onEdit }) {
+function TaskListView({ tasks, onCreate, onManage, onReorder, onEdit, onAnalyze }) {
   const [dragIndex, setDragIndex] = useState(null)
   const [overIndex, setOverIndex] = useState(null)
   const dragNode = useRef(null)
@@ -292,14 +290,25 @@ function TaskListView({ tasks, onCreate, onManage, onReorder, onEdit }) {
     <div className="h-full flex flex-col">
       <div className="flex items-center justify-between px-4 py-3 border-b border-white/5">
         <h2 className="text-sm font-semibold text-white">测试任务列表</h2>
-        <button
-          onClick={onCreate}
-          className="flex items-center gap-2 px-3 py-1.5 rounded-lg bg-primary-500/20 hover:bg-primary-500/30
-                     border border-primary-500/30 text-primary-300 text-xs font-medium transition-colors"
-        >
-          <Plus className="w-3.5 h-3.5" />
-          新建
-        </button>
+        <div className="flex items-center gap-2">
+          <button
+            onClick={onAnalyze}
+            title="查看历代版本收益折线"
+            className="flex items-center gap-2 px-3 py-1.5 rounded-lg bg-amber-500/15 hover:bg-amber-500/25
+                       border border-amber-500/30 text-amber-300 text-xs font-medium transition-colors"
+          >
+            <LineChart className="w-3.5 h-3.5" />
+            数据分析
+          </button>
+          <button
+            onClick={onCreate}
+            className="flex items-center gap-2 px-3 py-1.5 rounded-lg bg-primary-500/20 hover:bg-primary-500/30
+                       border border-primary-500/30 text-primary-300 text-xs font-medium transition-colors"
+          >
+            <Plus className="w-3.5 h-3.5" />
+            新建
+          </button>
+        </div>
       </div>
       <div className="flex-1 overflow-auto p-4">
         {tasks.length === 0 ? (
@@ -999,7 +1008,8 @@ function ImageDropZone({ label, filename, onImport, onDrop, onRemove }) {
 // ═══════════════════════════════════════
 
 // ── 绘制所有笔迹（纯函数，被多处复用）──
-function drawAllStrokes(ctx, w, h, strokes, imgNaturalSize, showStrokes, previewY, okDragRect, pausePreview) {
+// 导出供 scripts/test-betamemo-brush.mjs 做几何不变性回归测试
+export function drawAllStrokes(ctx, w, h, strokes, imgNaturalSize, showStrokes, previewY, okDragRect, pausePreview) {
   ctx.clearRect(0, 0, w, h)
   if (!showStrokes) return
 
@@ -1010,7 +1020,8 @@ function drawAllStrokes(ctx, w, h, strokes, imgNaturalSize, showStrokes, preview
     ctx.save()
     if (s.type === 'ok') {
       // 兼容新旧格式：新格式用 points 数组，旧格式用 y/height
-      const hh = (s.height || 13) / 2
+      const hh = okBandHalf(s) * scaleY            // 半高：自然像素 → 显示像素
+      const thickness = okBandHalf(s) * 2 * scaleY // 条带总高：同一坐标系，随缩放变化
       ctx.globalAlpha = s.globalAlpha ?? 1
       ctx.fillStyle = 'rgba(34, 197, 94, 0.75)'
       ctx.strokeStyle = 'rgba(34, 197, 94, 0.9)'
@@ -1020,17 +1031,17 @@ function drawAllStrokes(ctx, w, h, strokes, imgNaturalSize, showStrokes, preview
         const ptsY = s.points.map(p => p.y * scaleY)
         const minY = Math.min(...ptsY)
         const maxY = Math.max(...ptsY)
-        const totalH = (maxY - minY) + (s.height || 13)
+        const totalH = (maxY - minY) + thickness
         ctx.fillRect(0, minY - hh, w, totalH)
         ctx.strokeRect(0, minY - hh, w, totalH)
       } else {
         const y = s.y * scaleY
-        ctx.fillRect(0, y - hh, w, s.height || 13)
-        ctx.strokeRect(0, y - hh, w, s.height || 13)
+        ctx.fillRect(0, y - hh, w, thickness)
+        ctx.strokeRect(0, y - hh, w, thickness)
       }
     } else if (s.type === 'pause') {
       const color = s.color || '#f97316'
-      const r = s.radius || 10
+      const r = pauseRadius(s) * scaleY // 半径同为自然像素，随缩放变化
       ctx.globalAlpha = s.globalAlpha ?? 0.55
       if (s.points.length === 1) {
         const px = s.points[0].x * scaleX
@@ -1059,9 +1070,10 @@ function drawAllStrokes(ctx, w, h, strokes, imgNaturalSize, showStrokes, preview
 
   // OK 拖动实时预览：展示从起点到当前位置的完整笔迹覆盖范围
   if (okDragRect) {
+    const thickness = BRUSH_BAND_HEIGHT * scaleY
     const top = Math.min(okDragRect.y1, okDragRect.y2) * scaleY
     const bottom = Math.max(okDragRect.y1, okDragRect.y2) * scaleY
-    const rh = Math.max(bottom - top, 13)
+    const rh = Math.max(bottom - top, thickness)
     ctx.save()
     ctx.globalAlpha = 0.5
     ctx.fillStyle = 'rgba(34, 197, 94, 0.6)'
@@ -1079,7 +1091,7 @@ function drawAllStrokes(ctx, w, h, strokes, imgNaturalSize, showStrokes, preview
     const px = pausePreview.x * scaleX
     const py = pausePreview.y * scaleY
     const color = pausePreview.color || '#f97316'
-    const r = pausePreview.radius || 10
+    const r = (pausePreview.radius || BRUSH_RADIUS) * scaleY
     ctx.save()
     ctx.globalAlpha = 0.5
     ctx.fillStyle = color
@@ -1092,17 +1104,18 @@ function drawAllStrokes(ctx, w, h, strokes, imgNaturalSize, showStrokes, preview
     ctx.restore()
   }
 
-  // 悬停/拖动时居中光标条带（表示鼠标当前中心位置）
+  // 悬停/拖动时居中光标条带（表示鼠标当前中心位置），粗细与落笔后的条带一致
   if (previewY != null) {
+    const half = okBandHalf({}) * scaleY
     const py = previewY * scaleY
     ctx.save()
     ctx.globalAlpha = 0.8
     ctx.fillStyle = 'rgba(34, 197, 94, 0.9)'
-    ctx.fillRect(0, py - 6.5, w, 13)
+    ctx.fillRect(0, py - half, w, half * 2)
     ctx.strokeStyle = 'rgba(34, 197, 94, 1)'
     ctx.lineWidth = 1
     ctx.setLineDash([3, 3])
-    ctx.strokeRect(0, py - 6.5, w, 13)
+    ctx.strokeRect(0, py - half, w, half * 2)
     ctx.setLineDash([])
     ctx.restore()
   }
@@ -1281,7 +1294,7 @@ function ManageView({ task, onUpdate, onDelete, onBack }) {
       currentStroke.current = {
         id: uid(),
         type: 'ok',
-        height: 13,
+        height: BRUSH_BAND_HEIGHT,
         globalAlpha: 1,
         points: [{ y: pos.y }],
       }
@@ -1291,7 +1304,7 @@ function ManageView({ task, onUpdate, onDelete, onBack }) {
         id: uid(),
         type: 'pause',
         color: pauseColor,
-        radius: 10,
+        radius: BRUSH_RADIUS,
         globalAlpha: 0.55,
         points: [{ x: pos.x, y: pos.y }],
       }
@@ -1414,7 +1427,7 @@ function ManageView({ task, onUpdate, onDelete, onBack }) {
     if (brush === 'ok' && cursorY != null) {
       drawAllStrokes(ctx, canvas.width, canvas.height, strokes, imgNaturalSize, showStrokes, cursorY, null, null)
     } else if (brush === 'pause' && cursorPos) {
-      drawAllStrokes(ctx, canvas.width, canvas.height, strokes, imgNaturalSize, showStrokes, null, null, { ...cursorPos, color: pauseColor, radius: 10 })
+      drawAllStrokes(ctx, canvas.width, canvas.height, strokes, imgNaturalSize, showStrokes, null, null, { ...cursorPos, color: pauseColor, radius: BRUSH_RADIUS })
     }
   }, [cursorY, cursorPos, brush, strokes, showStrokes, imageLoaded, imgNaturalSize, pauseColor])
 
@@ -1494,7 +1507,6 @@ function ManageView({ task, onUpdate, onDelete, onBack }) {
             }`}
             title="收入与追加任务信息"
           >
-            <div className={`w-1.5 h-1.5 rounded-full shrink-0 ${hasTextData(task) ? 'bg-amber-500' : 'bg-surface-600'}`} />
             <FileText className="w-3 h-3 text-surface-500" />
             文字信息
           </button>
@@ -1722,7 +1734,7 @@ function findStrokesAt(strokes, pos) {
   const result = []
   for (const s of strokes) {
     if (s.type === 'ok') {
-      const halfH = (s.height || 13) / 2
+      const halfH = okBandHalf(s)
       if (s.points) {
         for (const p of s.points) {
           if (Math.abs(pos.y - p.y) <= halfH + 4) {
@@ -1741,7 +1753,7 @@ function findStrokesAt(strokes, pos) {
         const dx = pos.x - p.x
         const dy = pos.y - p.y
         const dist = Math.sqrt(dx * dx + dy * dy)
-        if (dist < (s.radius || 10) * 1.5) {
+        if (dist < pauseRadius(s) * 1.5) {
           result.push(s)
           break
         }

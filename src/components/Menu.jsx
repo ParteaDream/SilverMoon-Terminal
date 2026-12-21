@@ -20,7 +20,7 @@ const MENU_PAD = 8
 
 function isItemClickable(it) { return !it.separator && !it.disabled }
 
-export default function Menu({ open, onClose, anchor, items = [], onSelect, width = 176 }) {
+export default function Menu({ open, onClose, anchor, items = [], onSelect, width = 176, zIndex = 999 }) {
   const [pos, setPos] = useState(null)
   const menuRef = useRef(null)
   const itemElsRef = useRef(new Map())
@@ -117,12 +117,12 @@ export default function Menu({ open, onClose, anchor, items = [], onSelect, widt
   const menuEl = (
     <>
       {/* 遮罩：点击关闭（自身不可聚焦，不参与 Tab） */}
-      <div className="fixed inset-0 z-[998]" onClick={onClose} role="presentation" aria-hidden="true" />
+      <div className="fixed inset-0" style={{ zIndex: zIndex - 1 }} onClick={onClose} role="presentation" aria-hidden="true" />
       <div
         ref={menuRef}
         role="menu"
-        className="fixed z-[999] py-1 rounded-xl bg-surface-900/95 backdrop-blur-xl border border-white/10 shadow-2xl animate-scale-in overflow-y-auto"
-        style={pos ? { left: pos.x, top: pos.y, width: pos.w, maxHeight: 'calc(100vh - 16px)' } : { visibility: 'hidden' }}
+        className="fixed py-1 rounded-xl bg-surface-900/95 backdrop-blur-xl border border-white/10 shadow-2xl animate-scale-in overflow-y-auto"
+        style={pos ? { left: pos.x, top: pos.y, width: pos.w, maxHeight: 'calc(100vh - 16px)', zIndex } : { visibility: 'hidden', zIndex }}
         onKeyDown={handleKeyDown}
       >
         {items.map((it, idx) => {

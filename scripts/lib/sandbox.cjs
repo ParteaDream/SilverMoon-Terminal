@@ -231,6 +231,31 @@ function guardSandboxSize(tmpRoot, { label = '', freeBefore = 0 } = {}) {
   return { ok: true, size, modes: [..._cloneModes] }
 }
 
+
+/**
+ * 测试用基准库：优先真实数据目录的 silvermoon_terminal.db；
+ * 如果用户正在走 SetupWizard（基准库尚未生成 / 被移走），回退到 backups
+ * 目录里最新的 silvermoon_terminal.db*，避免测试因为“没有库”直接失去角色数据。
+ * 只读取并复制到沙箱，不会修改真实数据目录。
+ */
+function resolveBaseDb(realData) {
+  const direct = path.join(realData, 'silvermoon_terminal.db')
+  if (fs.existsSync(direct)) return direct
+  const backupDir = path.join(realData, 'backups')
+  if (fs.existsSync(backupDir)) {
+    const candidates = fs.readdirSync(backupDir)
+      .filter((name) => name.startsWith('silvermoon_terminal.db'))
+      .map((name) => {
+        const full = path.join(backupDir, name)
+        try { return { full, mtime: fs.statSync(full).mtimeMs } } catch (_) { return null }
+      })
+      .filter(Boolean)
+      .sort((a, b) => b.mtime - a.mtime)
+    if (candidates.length) return candidates[0].full
+  }
+  throw new Error(`测试基准库不存在：${direct}（backups 也没有可用备份）`)
+}
+
 module.exports = {
   SANDBOX_SIZE_WARN_BYTES,
   fmtBytes,
@@ -241,4 +266,5 @@ module.exports = {
   makeCleanup,
   installCleanupHook,
   guardSandboxSize,
+  resolveBaseDb,
 }

@@ -42,6 +42,9 @@ const HIDE_FAILSAFE_MS = 400
  * @param {string} [options.itemSelector] 锚点选择器
  * @param {string} [options.anchorAttribute] 锚点 id 所在的属性名
  * @param {number} [options.maxMs] 最长校正时间
+ * @param {{current: HTMLElement|null}} [options.scrollerRef] 自定义滚动容器。
+ *   两栏布局（列表 + 详情栏）的列表是页内独立滚动区，<main> 此时不再滚动，
+ *   必须把快照落在这个容器上，否则位置永远记成 0。
  */
 export function useScrollMemory(pageKey, options = {}) {
   const {
@@ -49,7 +52,14 @@ export function useScrollMemory(pageKey, options = {}) {
     itemSelector = DEFAULT_ITEM_SELECTOR,
     anchorAttribute = DEFAULT_ANCHOR_ATTR,
     maxMs = DEFAULT_MAX_MS,
+    scrollerRef = null,
   } = options
+
+  // 滚动容器：给了 scrollerRef 就用它（列表自成一栏时），否则退回 <main>
+  const resolveScroller = useCallback(
+    () => (scrollerRef && scrollerRef.current) || getScroller(),
+    [scrollerRef]
+  )
 
   // 初始值在渲染期同步取：返回列表时第一帧就要把内容藏住，否则会看到置顶闪烁
   const [restoring, setRestoring] = useState(() => peekScrollRestore())
@@ -67,6 +77,9 @@ export function useScrollMemory(pageKey, options = {}) {
   // 所以两次 effect 会得到同一个答案（标记只消费一次，但双跑不会跑偏）
   const restoreDecisionRef = useRef(null)
   const pendingCancelRef = useRef(null)
+  // 点卡片进详情时显式落盘的快照：详情页挂载会把 main 重置到顶部，
+  // 卸载清理可能先收到 scroll=0；锁定它，避免把刚保存的位置覆盖成 0。
+  const lockedSnapshotRef = useRef(null)
 
   /**
    * 页面在挂载时问一句"这次是不是返回"。
@@ -91,12 +104,12 @@ export function useScrollMemory(pageKey, options = {}) {
 
   /** 采集当前位置；采集不到（页面未挂载等）返回 null */
   const capture = useCallback(() => {
-    const scroller = getScroller()
+    const scroller = resolveScroller()
     if (!scroller) return null
     const snap = captureScrollSnapshot(scroller, { itemSelector, anchorAttribute })
     if (snap) snapshotRef.current = snap
     return snap
-  }, [itemSelector, anchorAttribute])
+  }, [resolveScroller, itemSelector, anchorAttribute])
 
   const persist = useCallback((snapshot) => {
     const snap = snapshot || snapshotRef.current
@@ -114,10 +127,15 @@ export function useScrollMemory(pageKey, options = {}) {
     saveScrollStateSync(pageKey, snap, readState())
   }, [pageKey, readState])
 
-  /** 立即采集并落盘（导航前调用，保证详情页返回时拿到的是离开瞬间的位置） */
-  const saveNow = useCallback(() => {
+  /** 立即采集并落盘（导航前调用，保证详情页返回时拿到的是离开瞬间的位置）
+   *  opts.lock：把这份快照锁到卸载清理，防止详情页挂载时 main 重置到顶部把快照盖成 0。
+   */
+  const saveNow = useCallback((opts = {}) => {
     const snap = capture()
-    if (snap) persist(snap)
+    if (snap) {
+      persist(snap)
+      if (opts.lock) lockedSnapshotRef.current = snap
+    }
     return snap
   }, [capture, persist])
 
@@ -131,7 +149,7 @@ export function useScrollMemory(pageKey, options = {}) {
    * @param {boolean} [opts.useFocusItem] 快照缺失时，把"点进来的那条"滚进视口
    */
   const restore = useCallback(async (snapshot, opts = {}) => {
-    const scroller = getScroller()
+    const scroller = resolveScroller()
     const saved = snapshot || loadScrollStateSync(pageKey)?.snapshot || null
     if (!scroller) { setRestoring(false); restoringRef.current = false; return 'noop' }
 
@@ -183,14 +201,14 @@ export function useScrollMemory(pageKey, options = {}) {
       }, 450)
     }
     return result
-  }, [pageKey, itemSelector, anchorAttribute, maxMs, capture])
+  }, [pageKey, resolveScroller, itemSelector, anchorAttribute, maxMs, capture])
 
   // 滚动跟踪：逐帧更新内存快照 + 去抖落盘；卸载时用最后一次快照兜底
   useLayoutEffect(() => {
     // 重挂载（StrictMode 的模拟卸载）会撤掉上一次排的"取消"
     if (pendingCancelRef.current) { clearTimeout(pendingCancelRef.current); pendingCancelRef.current = null }
     cancelledRef.current = false
-    const scroller = getScroller()
+    const scroller = resolveScroller()
     if (!scroller) return undefined
     let rafId = 0
     let tickId = 0
@@ -232,14 +250,16 @@ export function useScrollMemory(pageKey, options = {}) {
       if (restoringRef.current) return
       // 卸载瞬间实时读一次：窗口被遮挡时滚动事件可能压根不派发，只靠跟踪到的
       // 快照会漏记。若此时 scrollTop 已被新页面夹小，则退回跟踪值。
-      const main = getScroller()
+      const main = resolveScroller()
       const tracked = snapshotRef.current
       const fresh = main ? captureScrollSnapshot(main, { itemSelector, anchorAttribute }) : null
-      let finalSnap = fresh || tracked
+      const locked = lockedSnapshotRef.current
+      let finalSnap = fresh || tracked || locked
       if (fresh && tracked && fresh.scrollTop + 40 < tracked.scrollTop) finalSnap = tracked
+      if (locked && finalSnap && finalSnap.scrollTop + 40 < locked.scrollTop) finalSnap = locked
       if (finalSnap) persist(finalSnap)
     }
-  }, [capture, persist])
+  }, [capture, persist, resolveScroller])
 
   return { restoring, shouldRestore, readSaved, restore, saveNow, persistState, capture, persist, resetScroll }
 }

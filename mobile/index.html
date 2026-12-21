@@ -1,0 +1,34 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, viewport-fit=cover" />
+    <meta name="theme-color" content="#070a14" />
+    <meta name="apple-mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+    <meta name="apple-mobile-web-app-title" content="银月终端" />
+    <title>银月终端 · SilverMoon</title>
+    <style>
+      html, body { margin: 0; background: #070a14; color: #f3f5fb; }
+      #boot {
+        position: fixed; inset: 0; display: grid; place-items: center;
+        font: 500 14px -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", sans-serif;
+        letter-spacing: .18em; color: rgba(235, 240, 255, .55);
+        background: radial-gradient(120% 80% at 20% 0%, #1a2450 0%, #0b1022 45%, #070a14 100%);
+      }
+      #boot .moon {
+        width: 46px; height: 46px; border-radius: 50%;
+        background: linear-gradient(145deg, #f8e7b6, #c7a4ff 55%, #7aa2ff);
+        box-shadow: 0 0 44px rgba(190, 175, 255, .55), inset -8px -6px 18px rgba(40, 30, 80, .45);
+        margin: 0 auto 18px;
+      }
+      #boot .t { text-align: center; line-height: 1.9; }
+      #boot .s { margin-top: 6px; font-size: 10px; letter-spacing: .3em; color: rgba(235,240,255,.28); }
+    </style>
+  </head>
+  <body>
+    <div id="root"></div>
+    <div id="boot"><div><div class="moon"></div><div class="t">SILVERMOON TERMINAL</div><div class="s">银 月 终 端</div></div></div>
+    <script type="module" src="/src/main.jsx"></script>
+  </body>
+</html>

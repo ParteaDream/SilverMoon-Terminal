@@ -51,7 +51,7 @@ function needsNoReasoningForTools(model) {
 }
 
 /** 组装请求体（去掉不支持的字段） */
-function buildBody({ model, messages, temperature, stream, tools }) {
+function buildBody({ model, messages, temperature, stream, tools, maxTokens, reasoningEffort }) {
   const body = { model, messages, stream: !!stream }
   if (supportsTemperature(model) && temperature != null) body.temperature = temperature
   if (Array.isArray(tools) && tools.length > 0) {
@@ -60,11 +60,14 @@ function buildBody({ model, messages, temperature, stream, tools }) {
     // 按官方绕法显式关闭推理（gpt-5.6 系列文档明确，gpt-6 系列按报错学习）
     if (needsNoReasoningForTools(model)) body.reasoning_effort = 'none'
   }
+  // 结构化生成（脚本管线）可显式关闭 DeepSeek 默认思考，避免推理 token 吃满输出上限
+  if (reasoningEffort) body.reasoning_effort = reasoningEffort
   // 限制单轮输出长度，防止模型无限输出拖垮渲染进程与上下文
+  const limit = Math.max(256, Math.min(32768, Number(maxTokens) || 8192))
   if (usesCompletionTokens(model)) {
-    body.max_completion_tokens = 8192
+    body.max_completion_tokens = limit
   } else {
-    body.max_tokens = 8192
+    body.max_tokens = limit
   }
   return body
 }
@@ -96,12 +99,12 @@ async function postChat(url, apiKey, body, signal) {
  * 非流式单次对话（用于"测试连接"等场景）
  * @returns {{ ok: true, content: string, raw: object } | { ok: false, error: string, status?: number }}
  */
-async function chatOnce({ provider, baseUrl, apiKey, model, messages, temperature, signal, tools }) {
+async function chatOnce({ provider, baseUrl, apiKey, model, messages, temperature, signal, tools, reasoningEffort, maxTokens }) {
   if (!apiKey) return { ok: false, error: '未配置 API Key' }
   const url = buildChatUrl(provider, baseUrl)
   let resp, preText
   try {
-    const r = await postChat(url, apiKey, buildBody({ model, messages, temperature, stream: false, tools }), signal)
+    const r = await postChat(url, apiKey, buildBody({ model, messages, temperature, stream: false, tools, reasoningEffort, maxTokens }), signal)
     resp = r.resp
     preText = r.text
   } catch (e) {
@@ -129,18 +132,20 @@ async function chatOnce({ provider, baseUrl, apiKey, model, messages, temperatur
  * @param {number} [opts.temperature]
  * @param {Array}  [opts.tools] 工具定义（function calling）
  * @param {AbortSignal} [opts.signal]
+ * @param {number} [opts.idleTimeoutMs] 多久没有新数据就判超时（默认 90s）
+ * @param {number} [opts.totalTimeoutMs] 单轮请求硬上限（默认 180s，防止 keepalive 无限续命）
  * @param {(text: string) => void} [opts.onChunk] 增量文本回调
  * @param {(event: {type: string, data?: any}) => void} [opts.onEvent] 扩展事件（reasoning 等）
  * @returns {Promise<{ content: string, toolCalls: Array<{id:string,name:string,arguments:string}>, aborted: boolean, error?: string }>}
  */
-async function streamChat({ provider, baseUrl, apiKey, model, messages, temperature, tools, signal, onChunk, onEvent }) {
+async function streamChat({ provider, baseUrl, apiKey, model, messages, temperature, tools, signal, onChunk, onEvent, maxTokens, idleTimeoutMs, totalTimeoutMs }) {
   const result = { content: '', toolCalls: [], aborted: false }
   if (!apiKey) return { ...result, error: '未配置 API Key' }
   const url = buildChatUrl(provider, baseUrl)
 
   let resp, preText
   try {
-    const r = await postChat(url, apiKey, buildBody({ model, messages, temperature, stream: true, tools }), signal)
+    const r = await postChat(url, apiKey, buildBody({ model, messages, temperature, stream: true, tools, maxTokens }), signal)
     resp = r.resp
     preText = r.text
   } catch (e) {
@@ -156,16 +161,49 @@ async function streamChat({ provider, baseUrl, apiKey, model, messages, temperat
 
   const reader = resp.body.getReader()
   const decoder = new TextDecoder()
+  // 兼容层可能不响应 cancel；最多等 250ms，避免关闭流本身又变成卡死点
+  const cancelStream = () => Promise.race([
+    reader.cancel().catch(() => {}),
+    new Promise((resolve) => setTimeout(resolve, 250)),
+  ])
   let buffer = ''
   let streamDone = false
 
+  const idleMs = Math.max(1000, Number(idleTimeoutMs) || 90000)
+  const totalMs = Math.max(idleMs, Number(totalTimeoutMs) || 180000)
+  const deadline = Date.now() + totalMs
   while (!streamDone) {
+    const remaining = deadline - Date.now()
+    if (remaining <= 0) {
+      await cancelStream()
+      return { ...result, error: 'AI 请求总时长超时。请重试或缩小问题范围。' }
+    }
+    const readMs = Math.min(idleMs, remaining)
     let chunk
+    let idleTimer
     try {
-      chunk = await reader.read()
+      chunk = await Promise.race([
+        reader.read(),
+        new Promise((_, reject) => {
+          idleTimer = setTimeout(() => {
+            const isTotal = remaining <= idleMs
+            const error = new Error(isTotal
+              ? 'AI 请求总时长超时。请重试或缩小问题范围。'
+              : `AI 响应超时（${Math.round(readMs / 1000)} 秒无新数据）。请重试或缩小问题范围。`)
+            error.code = isTotal ? 'AI_TOTAL_TIMEOUT' : 'AI_IDLE_TIMEOUT'
+            reject(error)
+          }, readMs)
+        }),
+      ])
     } catch (e) {
+      if (e?.code === 'AI_IDLE_TIMEOUT' || e?.code === 'AI_TOTAL_TIMEOUT') {
+        await cancelStream()
+        return { ...result, error: e.message }
+      }
       if (e.name === 'AbortError') { result.aborted = true; return result }
       return { ...result, error: '读取响应流失败: ' + e.message }
+    } finally {
+      if (idleTimer) clearTimeout(idleTimer)
     }
     if (chunk.done) break
     buffer += decoder.decode(chunk.value, { stream: true })
@@ -176,10 +214,19 @@ async function streamChat({ provider, baseUrl, apiKey, model, messages, temperat
       const t = line.trim()
       if (!t.startsWith('data:')) continue
       const data = t.slice(5).trim()
-      if (data === '[DONE]') { streamDone = true; break }
+      if (data === '[DONE]') {
+        streamDone = true
+        await cancelStream()
+        break
+      }
       if (!data) continue
       let json
       try { json = JSON.parse(data) } catch (_) { continue }
+      if (json?.error) {
+        const message = json.error?.message || json.error?.code || '服务端返回错误'
+        await cancelStream()
+        return { ...result, error: String(message) }
+      }
       const choice = json?.choices?.[0]
       const delta = choice?.delta
       if (delta?.reasoning_content) {
@@ -200,8 +247,32 @@ async function streamChat({ provider, baseUrl, apiKey, model, messages, temperat
       }
       if (choice?.finish_reason) {
         result.finishReason = choice.finish_reason
+        // 有些兼容层发完 finish_reason 后不补 [DONE] / 不关流；
+        // 这里主动结束，避免工具调用后界面一直停在“调用工具”.
+        streamDone = true
+        await cancelStream()
+        break
       }
     }
+  }
+
+  // 工具调用归一化：过滤空项、补齐缺失 id、给重复 id 重新编号。
+  // 某些兼容层不返回 id 或多个调用共用 id，直接回传会让下一轮工具结果无法配对。
+  if (Array.isArray(result.toolCalls)) {
+    const seen = new Set()
+    const normalized = []
+    for (const call of result.toolCalls) {
+      if (!call || !call.name) continue
+      let id = String(call.id || '').trim()
+      if (!id || seen.has(id)) {
+        let serial = normalized.length + 1
+        id = `call_${Date.now().toString(36)}_${serial}`
+        while (seen.has(id)) id = `call_${Date.now().toString(36)}_${++serial}`
+      }
+      seen.add(id)
+      normalized.push({ ...call, id, arguments: call.arguments || '' })
+    }
+    result.toolCalls = normalized
   }
 
   // 处理流结束时缓冲区中残留的最后一行（无换行结尾）
@@ -212,6 +283,9 @@ async function streamChat({ provider, baseUrl, apiKey, model, messages, temperat
       if (data && data !== '[DONE]') {
         try {
           const json = JSON.parse(data)
+          if (json?.error) {
+            return { ...result, error: String(json.error?.message || json.error?.code || '服务端返回错误') }
+          }
           const delta = json?.choices?.[0]?.delta
           if (delta?.reasoning_content) onEvent?.({ type: 'reasoning', data: delta.reasoning_content })
           if (delta?.content) {

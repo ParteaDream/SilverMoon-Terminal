@@ -16,6 +16,7 @@ import {
 } from 'lucide-react'
 import { useDb } from '../context/DbContext'
 import useOverlay from '../hooks/useOverlay'
+import CrawlSourceBadge from './CrawlSourceBadge'
 import { saveFoodData, collectFoodIcons } from '../utils/foodCrawlSave.mjs'
 
 // 每次 IPC 批量的条目数：够快（wiki 一次请求最多 40 个标题）又不至于让进度条长时间不动
@@ -219,7 +220,7 @@ export function FoodLeakCheckModal({ isOpen, onClose, groups, loading, warning, 
           {loading && (
             <div className="py-12 flex flex-col items-center gap-3 text-surface-400">
               <Loader2 className="w-6 h-6 animate-spin text-primary-400" />
-              <span className="text-xs">正在比对 nanoka 线上数据…</span>
+              <span className="text-xs">正在比对 nanoka / bilibili wiki 线上数据…</span>
             </div>
           )}
 
@@ -272,9 +273,10 @@ export function FoodLeakCheckModal({ isOpen, onClose, groups, loading, warning, 
         </div>
 
         <div className="flex items-center justify-between px-4 py-3 border-t border-surface-800">
-          <div className="flex items-center gap-3 text-[11px] text-surface-500">
+          <div className="flex flex-wrap items-center gap-3 text-[11px] text-surface-500">
             <button onClick={() => setChecked(new Set(allItems.map(i => i.id)))} className="hover:text-surface-200 transition-colors">全选</button>
             <button onClick={() => setChecked(new Set())} className="hover:text-surface-200 transition-colors">全不选</button>
+            <CrawlSourceBadge sources={['nanoka', 'biligame', 'mihoyoWiki']} />
           </div>
           <div className="flex items-center gap-2">
             <button onClick={onClose} className="px-3 py-1.5 rounded-lg text-xs text-surface-400 hover:bg-surface-800 transition-colors">取消</button>

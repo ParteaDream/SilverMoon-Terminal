@@ -93,7 +93,14 @@ function parseTokens(tokens) {
     } else if (token.type === 'open_color') {
       // 若颜色在忽略列表中，不覆盖父层 style（静默剥离冗余颜色标记）
       const isIgnored = token.value && _ignoredColors.has(token.value.toLowerCase())
-      stack.push({ children: [], style: isIgnored ? { ...current.style } : { ...current.style, color: token.value } })
+      // 颜色写进 --ink 而不是 color：原始色值保留在自定义属性里，
+      // 由 CSS 按「是否在玻璃阅读面」决定直接使用还是做对比度归一化
+      // （见 index.css 的 [data-ink] / [data-ui-glass-read] 两段）。
+      stack.push({
+        children: [],
+        ink: !isIgnored,
+        style: isIgnored ? { ...current.style } : { ...current.style, '--ink': token.value },
+      })
     } else if (token.type === 'close_color') {
       if (stack.length > 1) {
         const popped = stack.pop()
@@ -156,7 +163,11 @@ function buildElement(node, key) {
     return node.children[0]
   }
   if (hasStyle) {
-    return React.createElement('span', { key: `s-${key}`, style: node.style }, ...flattenChildren(node.children, key * 1000))
+    return React.createElement(
+      'span',
+      { key: `s-${key}`, style: node.style, ...(node.ink ? { 'data-ink': '' } : {}) },
+      ...flattenChildren(node.children, key * 1000)
+    )
   }
   return React.createElement(React.Fragment, { key: `f-${key}` }, ...flattenChildren(node.children, key * 1000))
 }
@@ -420,18 +431,7 @@ export function getNoteAtPosition(text, cursorPos) {
  * 剥离所有格式标记，返回纯文本
  * 移除 [color=...][/color]、[b][/b]、[i][/i]、[note="..."][/note]
  */
-export function stripFormatting(text) {
-  if (!text || typeof text !== 'string') return text || ''
-  return text
-    .replace(/\[color=(?:#[0-9a-fA-F]{3,8}|[a-zA-Z]+)\]/g, '')
-    .replace(/\[\/color\]/g, '')
-    .replace(/\[b\]/g, '')
-    .replace(/\[\/b\]/g, '')
-    .replace(/\[i\]/g, '')
-    .replace(/\[\/i\]/g, '')
-    .replace(/\[note="[^"]*"\]/g, '')
-    .replace(/\[\/note\]/g, '')
-}
+export { stripFormatting } from './stripMarkup.mjs'
 
 /**
  * BBCode 转 HTML 字符串
@@ -472,7 +472,7 @@ function tokensToHtml(tokens) {
           .replace(/\n/g, '<br>')
       )
     } else if (token.type === 'open_color') {
-      stack.push({ tag: 'span', attrs: ` style="color:${token.value}"`, children: [] })
+      stack.push({ tag: 'span', attrs: ` style="--ink:${token.value}" data-ink=""`, children: [] })
     } else if (token.type === 'close_color') {
       if (stack.length > 1) closeTop(stack)
     } else if (token.type === 'open_b') {
@@ -537,7 +537,9 @@ export function htmlToMarkup(root) {
       return `[note="${noteText}"]${inner}[/note]`
     }
     const fontColor = node.getAttribute?.('color')
-    const styleColor = node.style?.color
+    // 新版编辑器把颜色写在 --ink 上（见 markupToHtml / [data-ink]），
+    // 保存时也要能从自定义属性读回来，否则「只改文字不改颜色」会丢色。
+    const styleColor = node.style?.color || node.style?.getPropertyValue?.('--ink') || ''
     let color = fontColor || styleColor
     if (color) {
       if (color.startsWith('rgb')) {

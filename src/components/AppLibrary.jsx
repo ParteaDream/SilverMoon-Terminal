@@ -1,13 +1,14 @@
 import { useMemo, useState, useEffect, useRef, useLayoutEffect } from 'react'
-import { APPS } from './appRegistry'
+import { APPS, isImportantApp } from './appRegistry'
 import { Search, X, Grid3x3 } from 'lucide-react'
+
 
 /**
  * 资源库 — 参考 iOS App 资源库
  * 从 Dock 资源库图标位置展开的小窗（面板中心与图标中心纵向对齐），
  * 包含全部小程序，按名称/拼音排序；点击打开并收起；可拖拽图标到桌面
  */
-export default function AppLibrary({ onClose, onOpenApp, dockBottom }) {
+export default function AppLibrary({ onClose, onOpenApp, dockBottom, zIndex = 1000 }) {
   const [search, setSearch] = useState('')
   const panelRef = useRef(null)
   const [pos, setPos] = useState({ left: '50%', transform: 'translateX(-50%)' })
@@ -54,12 +55,49 @@ export default function AppLibrary({ onClose, onOpenApp, dockBottom }) {
   const filtered = search
     ? sortedApps.filter(a => a.name.toLowerCase().includes(search.toLowerCase()))
     : sortedApps
+  const featured = filtered.filter(isImportantApp)
+  const rest = filtered.filter(app => !isImportantApp(app))
+
+  const renderApp = (app) => {
+    const AppIcon = app.icon
+    return (
+      <div
+        key={app.id}
+        draggable
+        onDragStart={e => {
+          e.stopPropagation()
+          e.dataTransfer.setData('application/x-app-id', app.id)
+          e.dataTransfer.setData('text/plain', 'library-app:' + app.id)
+          e.dataTransfer.effectAllowed = 'copy'
+          // 拖拽影像只取图标底板，避免整项复制带出外侧透明矩形和名称
+          const tile = e.currentTarget.querySelector('[data-app-icon-tile]')
+          if (tile) {
+            const ghost = tile.cloneNode(true)
+            ghost.style.cssText = 'position:fixed;top:-1000px;left:-1000px;width:48px;height:48px;margin:0;padding:0;pointer-events:none;'
+            document.body.appendChild(ghost)
+            e.dataTransfer.setDragImage(ghost, 24, 24)
+            setTimeout(() => ghost.remove(), 100)
+          }
+        }}
+        onClick={() => onOpenApp(app)}
+        className="flex flex-col items-center gap-1.5 p-2 rounded-xl hover:bg-white/5 cursor-pointer transition-colors group"
+        title={`${app.name}（可拖到桌面）`}
+      >
+        <div data-app-icon-tile="" {...(app.color ? { 'data-app-icon-gradient': '1' } : {})}
+          className={`w-12 h-12 rounded-[18px] bg-gradient-to-br ${app.color || 'from-white/10 to-white/5'} border border-white/10 flex items-center justify-center shadow-md
+          group-hover:scale-105 transition-transform`}>
+          <AppIcon className={`w-6 h-6 ${app.iconClass || 'text-white drop-shadow-md'}`} />
+        </div>
+        <span className="text-[10px] text-surface-300 text-center leading-tight line-clamp-2 group-hover:text-white transition-colors">{app.name}</span>
+      </div>
+    )
+  }
 
   return (
     // 外层负责定位（translateX 不参与动画），内层播放 scale 动画，避免动画覆盖定位导致左跳
-    <div className="fixed z-[1000]" style={{ bottom: (dockBottom || 76) + 10, ...pos }}
+    <div className="fixed" data-app-library="" style={{ zIndex, bottom: (dockBottom || 76) + 10, ...pos }}
       ref={panelRef}>
-      <div className="w-[min(460px,90vw)] max-h-[55vh] flex flex-col rounded-2xl
+      <div className="os-glass-panel w-[min(460px,90vw)] max-h-[55vh] flex flex-col rounded-[20px]
         bg-surface-900/85 backdrop-blur-xl border border-white/10 shadow-2xl animate-scale-in">
         {/* 头部 */}
         <div className="flex items-center gap-2 px-4 pt-3 pb-2 shrink-0">
@@ -73,7 +111,7 @@ export default function AppLibrary({ onClose, onOpenApp, dockBottom }) {
         </div>
         {/* 搜索 */}
         <div className="px-4 pb-2 shrink-0">
-          <div className="flex items-center gap-2 px-2.5 py-1.5 rounded-lg bg-surface-800/70 border border-surface-700/50">
+          <div className="flex items-center gap-2 px-2.5 py-1.5 rounded-xl bg-surface-800/70 border border-surface-700/50">
             <Search className="w-3.5 h-3.5 text-surface-500 shrink-0" />
             <input value={search} onChange={e => setSearch(e.target.value)}
               placeholder="搜索程序..." className="flex-1 bg-transparent text-xs text-surface-200 placeholder-surface-600 outline-none" />
@@ -82,32 +120,26 @@ export default function AppLibrary({ onClose, onOpenApp, dockBottom }) {
         </div>
         {/* 程序网格 */}
         <div className="flex-1 overflow-y-auto px-4 pb-4">
-          <div className="grid grid-cols-4 sm:grid-cols-5 gap-1.5">
-            {filtered.map(app => {
-              const AppIcon = app.icon
-              return (
-                <div
-                  key={app.id}
-                  draggable
-                  onDragStart={e => {
-                    e.stopPropagation()
-                    e.dataTransfer.setData('application/x-app-id', app.id)
-                    e.dataTransfer.setData('text/plain', 'library-app:' + app.id)
-                    e.dataTransfer.effectAllowed = 'copy'
-                  }}
-                  onClick={() => onOpenApp(app)}
-                  className="flex flex-col items-center gap-1.5 p-2 rounded-xl hover:bg-white/5 cursor-pointer transition-colors group"
-                  title={`${app.name}（可拖到桌面）`}
-                >
-                  <div className={`w-12 h-12 rounded-2xl bg-gradient-to-br ${app.color || 'from-white/10 to-white/5'} border border-white/10 flex items-center justify-center shadow-md
-                    group-hover:scale-105 transition-transform`}>
-                    <AppIcon className={`w-6 h-6 ${app.iconClass || 'text-white drop-shadow-md'}`} />
-                  </div>
-                  <span className="text-[10px] text-surface-300 text-center leading-tight line-clamp-2 group-hover:text-white transition-colors">{app.name}</span>
-                </div>
-              )
-            })}
-          </div>
+          {featured.length > 0 && (
+            <>
+              <div className="px-1 pb-1 pt-0.5 text-[10px] font-medium tracking-wide text-amber-200/70">重要程序</div>
+              <div className="grid grid-cols-4 sm:grid-cols-5 gap-1.5">
+                {featured.map(renderApp)}
+              </div>
+            </>
+          )}
+          {rest.length > 0 && (
+            <>
+              <div className="relative my-2 flex items-center gap-2">
+                <div className="h-px flex-1 bg-gradient-to-r from-transparent via-white/20 to-transparent" />
+                <span className="shrink-0 text-[10px] tracking-wide text-surface-500">其他程序</span>
+                <div className="h-px flex-1 bg-gradient-to-r from-transparent via-white/20 to-transparent" />
+              </div>
+              <div className="grid grid-cols-4 sm:grid-cols-5 gap-1.5">
+                {rest.map(renderApp)}
+              </div>
+            </>
+          )}
           {filtered.length === 0 && (
             <div className="py-10 text-center text-[11px] text-surface-500">无匹配程序</div>
           )}

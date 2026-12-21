@@ -7,8 +7,10 @@ import { createRace, stepRace, raceStandings, raceResults } from '../utils/raceP
 // ═══════════════════════════════════════════════════════════════════════════
 // 归火圣夜巡礼 · 2D 赛马小游戏
 //
-// 7 颗角色球同时坠入纳塔地心的「归火圣道」，穿越 22 层随机机关（齿轮转盘、
-// 跃火蹦床、燃素吹风祭坛、摆锤、传送带、钉阵……），按抵达终点的先后排名。
+// 7 颗角色球同时坠入纳塔地心的「归火圣道」，穿越 28 层随机机关，按抵达终点的
+// 先后排名。每层从 8 种关卡原型里抽一种（落石井 / 回旋坡道 / 齿轮丛林 / 摆锤回廊 /
+// 碾磨机 / 双级漏斗 / 分流回送机 / 往复滑台），难度按「开局简单 → 中段最难 →
+// 收尾回落」的曲线排布。
 //
 // 物理与关卡生成见 src/utils/raceCourse.mjs / racePhysics.mjs（纯 JS，可无头验证）。
 // 本文件只负责：角色装载、交互状态机、纳塔夜魂风格 Canvas 渲染。
@@ -855,6 +857,18 @@ function drawScene(g, f) {
         drawStar(g, dx, dy, 2.6 * scale * s0(d, scale), rgba(P.gold, 0.45 + 0.4 * Math.sin(t * 3 + d.phase)), 1)
       } else if (d.k === 'rune' || d.k === 'rail') {
         soulGlyph(g, dx, dy, 10 * scale * (d.s || 1), rgba(P.soul, 0.3), 0.3 + 0.18 * Math.sin(t * 1.5 + d.phase), t * 0.25)
+      } else if (d.k === 'glyph') {
+        // 机关轴心符印（压辊轴心 / 齿轮丛林轮心）
+        g.save()
+        g.globalCompositeOperation = 'lighter'
+        const gr = 24 * scale * s0(d, scale)
+        const gg = g.createRadialGradient(dx, dy, 0, dx, dy, gr)
+        gg.addColorStop(0, rgba(P.phlogiston, 0.3))
+        gg.addColorStop(1, rgba(P.phlogiston, 0))
+        g.fillStyle = gg
+        g.beginPath(); g.arc(dx, dy, gr, 0, TAU); g.fill()
+        g.restore()
+        soulGlyph(g, dx, dy, 11 * scale * s0(d, scale), rgba(P.gold, 0.5), 0.4 + 0.2 * Math.sin(t * 2.2 + d.phase), -t * 0.5)
       }
     }
   }

@@ -4,12 +4,13 @@
 //   顶部资源栏 · 定轨选择 · 垫池进度
 // ═════════════════════════════════════════════════════════════════
 import { useMemo } from 'react'
-import { Star, Lock, Plus, Target, RotateCcw, Sparkles, ShoppingBag, MessageSquare } from 'lucide-react'
+import { Star, Lock, Target, RotateCcw, Sparkles, MessageSquare } from 'lucide-react'
 import {
   POOL_IDS, POOL_FATE, FATE_LABEL, POOL_LABEL, hardPityOf, pitySummary,
   epitomeCandidates, canPull,
 } from '../utils/wishSimulator.js'
-import { SimButton, SimCurrencyIcon, SimItemIcon, rarityStyle, useSimImages } from './SimulankaShared'
+import { SimCurrencyIcon, SimItemIcon, rarityStyle, useSimImages } from './SimulankaShared'
+import { UiIcon } from './UiIcon'
 import { CurrencyChipsWithPlus } from './SimulankaShop'
 import SimulankaBanner from './SimulankaBanner'
 
@@ -55,7 +56,7 @@ export default function SimulankaGacha({
 
   return (
     <div className="h-full flex flex-col overflow-hidden">
-      {/* ── 顶部：动画开关 + 商城（左） · 六种货币（右，原石旁带 + 打开结晶转换） ── */}
+      {/* ── 顶部：动画开关（左） · 六种货币（右，原石旁带 + 打开结晶转换） ── */}
       <div className="flex items-center gap-2 px-3 py-2 border-b border-white/10 bg-black/25 shrink-0">
         <button
           type="button"
@@ -83,47 +84,58 @@ export default function SimulankaGacha({
           <MessageSquare className="w-3 h-3" aria-hidden="true" />
           弹窗{dialogs !== false ? '开' : '关'}
         </button>
-        <SimButton size="sm" onClick={onOpenShop}>
-          <ShoppingBag className="w-3 h-3" aria-hidden="true" />商城
-        </SimButton>
         <div className="ml-auto">
           <CurrencyChipsWithPlus resources={runtime.resources} onPlusPrimogem={onOpenConvert} />
         </div>
       </div>
 
       <div className="flex-1 flex min-h-0">
-        {/* ── 左侧卡池列表 ── */}
-        <nav className="w-[132px] shrink-0 border-r border-white/10 bg-black/20 overflow-y-auto p-2 space-y-1.5">
-          {available.map(id => {
-            const p = pools[id]
-            const on = id === poolId
-            const thumb = p.bannerImages?.[0] ? bannerMap[p.bannerImages[0]] : null
-            const upArt = p.up5?.[0] || p.pool5?.[0]
-            const thumbFile = thumb ? null : (upArt ? (upArt.splash || upArt.art) : null)
-            const thumbSrc = thumb || (thumbFile ? thumbMap[thumbFile] : null)
-            return (
-              <button
-                key={id}
-                type="button"
-                onClick={() => setActivePool(id)}
-                aria-current={on ? 'true' : undefined}
-                className={`w-full rounded-lg overflow-hidden border text-left transition-all ${
-                  on ? 'border-amber-300/70 ring-1 ring-amber-300/40' : 'border-white/10 hover:border-white/25'
-                }`}
-              >
-                <div className="relative h-[52px] bg-gradient-to-br from-surface-800 to-surface-900">
-                  {thumbSrc
-                    ? <img src={thumbSrc} alt="" className="w-full h-full object-cover object-top" draggable={false} />
-                    : <div className="w-full h-full flex items-center justify-center"><Star className="w-4 h-4 text-white/20" /></div>}
-                  {on && <div className="absolute inset-0 ring-1 ring-inset ring-amber-200/50" />}
-                </div>
-                <div className={`px-1.5 py-1 ${on ? 'bg-amber-400/15' : 'bg-white/5'}`}>
-                  <div className={`text-[10px] truncate ${on ? 'text-amber-100' : 'text-white/70'}`}>{POOL_LABEL[id]}</div>
-                  <div className="text-[9px] text-white/40 tabular-nums">保底 {pity[id]?.p5 ?? 0}/{hardPityOf(p.kind)}</div>
-                </div>
-              </button>
-            )
-          })}
+        {/* ── 左侧卡池列表（底部固定商城入口，即界面左下角） ── */}
+        <nav className="w-[132px] shrink-0 border-r border-white/10 bg-black/20 flex flex-col min-h-0">
+          <div className="flex-1 min-h-0 overflow-y-auto p-2 space-y-1.5">
+            {available.map(id => {
+              const p = pools[id]
+              const on = id === poolId
+              const thumb = p.bannerImages?.[0] ? bannerMap[p.bannerImages[0]] : null
+              const upArt = p.up5?.[0] || p.pool5?.[0]
+              const thumbFile = thumb ? null : (upArt ? (upArt.splash || upArt.art) : null)
+              const thumbSrc = thumb || (thumbFile ? thumbMap[thumbFile] : null)
+              return (
+                <button
+                  key={id}
+                  type="button"
+                  onClick={() => setActivePool(id)}
+                  aria-current={on ? 'true' : undefined}
+                  className={`w-full rounded-lg overflow-hidden border text-left transition-all ${
+                    on ? 'border-amber-300/70 ring-1 ring-amber-300/40' : 'border-white/10 hover:border-white/25'
+                  }`}
+                >
+                  <div className="relative h-[52px] bg-gradient-to-br from-surface-800 to-surface-900">
+                    {thumbSrc
+                      ? <img src={thumbSrc} alt="" className="w-full h-full object-cover object-top" draggable={false} />
+                      : <div className="w-full h-full flex items-center justify-center"><Star className="w-4 h-4 text-white/20" /></div>}
+                    {on && <div className="absolute inset-0 ring-1 ring-inset ring-amber-200/50" />}
+                  </div>
+                  <div className={`px-1.5 py-1 ${on ? 'bg-amber-400/15' : 'bg-white/5'}`}>
+                    <div className={`text-[10px] truncate ${on ? 'text-amber-100' : 'text-white/70'}`}>{POOL_LABEL[id]}</div>
+                    <div className="text-[9px] text-white/40 tabular-nums">保底 {pity[id]?.p5 ?? 0}/{hardPityOf(p.kind)}</div>
+                  </div>
+                </button>
+              )
+            })}
+          </div>
+
+          <div className="shrink-0 p-2 border-t border-white/10">
+            <button
+              type="button"
+              onClick={onOpenShop}
+              title="打开商城：用创世结晶兑换原石与缘，或直接充值凝取结晶"
+              className="w-full flex flex-col items-center gap-1.5 px-2 py-3 rounded-xl border border-amber-200/25 bg-gradient-to-b from-amber-300/15 to-amber-500/5 hover:from-amber-300/25 hover:to-amber-500/10 hover:border-amber-200/45 text-amber-100 transition-colors"
+            >
+              <UiIcon name="shop" size={30} />
+              <span className="text-[11px] font-medium tracking-wide">商城</span>
+            </button>
+          </div>
         </nav>
 
         {/* ── 主区 ── */}

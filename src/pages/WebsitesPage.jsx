@@ -1,6 +1,12 @@
 import { useState, useEffect, useLayoutEffect, useRef } from 'react'
+import { useSearchParams } from 'react-router-dom'
 import { useDb } from '../context/DbContext'
 import { useNav } from '../context/NavContext'
+import SplitDetail from '../components/SplitDetail'
+import useSplitDetail from '../hooks/useSplitDetail'
+import { gridCols, useListColumns, LIST_COLS_VAR } from '../hooks/useElementWidth'
+import useGallerySize from '../hooks/useGallerySize'
+import GallerySizeControl from '../components/GallerySizeControl'
 import DataTable from '../components/DataTable'
 import SearchBar from '../components/SearchBar'
 import EditModal, { FormInput, ImagePicker } from '../components/EditModal'
@@ -18,9 +24,31 @@ export default function WebsitesPage() {
   const [viewMode, setViewMode] = useState('table')
   const [selected, setSelected] = useState(new Set())
   const [multiSelect, setMultiSelect] = useState(false)
-  const [activeDetailId, setActiveDetailId] = useState(null)
   const restoringScroll = useRef(false)
   const scrollRef = useRef(null)
+  const [searchParams] = useSearchParams()
+
+  // 右侧详情栏：选中项/宽度/展开收起统一交给 useSplitDetail
+  // （进入板块默认打开首条，宽度可拖拽且随窗口自适应）
+  const split = useSplitDetail({
+    storageKey: 'websites',
+    items: websites,
+    initialId: searchParams.get('detail'),
+    enabled: websites.length > 0,
+    listRef: scrollRef,
+  })
+
+  // 画廊卡片大小：默认最小格宽 300px（基准库 settings.gallery_card_size 可调）× 本机缩放；
+  // Ctrl+滚轮绑在左列滚动容器上 —— 指针在列表里就能缩放（见 hooks/useGallerySize.js）
+  const gallery = useGallerySize('websites', {
+    min: 300, gap: 16, max: 4, minCols: 1, wheelRef: split.listRef, imageBase: 300,
+  })
+
+  // 左列列数：写进左列滚动容器（--list-cols），画廊网格用 gridCols(cols, gallery.opts, LIST_COLS_VAR) 消费；
+  // 写入发生在 ResizeObserver 回调里（paint 之前），所以本页打开/详情栏开合时不会闪一帧
+  const cols = useListColumns({ ref: split.listRef, opts: gallery.opts })
+  const activeDetailId = split.activeId
+  const setActiveDetailId = split.setActiveId
 
   // Modal
   const [modalOpen, setModalOpen] = useState(false)
@@ -116,7 +144,7 @@ export default function WebsitesPage() {
 
   function handleRowClick(row) {
     if (multiSelect) return
-    setActiveDetailId(prev => prev === row.id ? null : row.id)
+    setActiveDetailId(row.id)
   }
 
   async function handleDelete(row) {
@@ -236,9 +264,27 @@ export default function WebsitesPage() {
   const activeDetail = activeDetailId ? websites.find(w => w.id === activeDetailId) : null
 
   return (
-    <div className="pt-6 px-6 pb-0 flex gap-4 h-full min-h-0">
-      {/* Left: list / gallery */}
-      <div ref={scrollRef} className={`${activeDetail ? 'flex-1 min-w-[340px]' : 'flex-1'} overflow-auto`}>
+    <>
+    <SplitDetail
+      state={split}
+      storageKey="websites"
+      className="gap-3 pt-6 px-6 pb-6"
+      detailTitle={activeDetail?.title_zh || '站点详情'}
+      detailActions={activeDetail ? (
+        <>
+          {activeDetail.url && (
+            <a href="#"
+              className="text-xs text-primary-400 hover:text-primary-300 flex items-center gap-1 flex-shrink-0 px-2 py-1"
+              onClick={e => { e.preventDefault(); window.electronAPI?.openExternal(activeDetail.url); }}
+            >
+              <ExternalLink className="w-3 h-3" />打开
+            </a>
+          )}
+          <button onClick={() => openEdit(activeDetail)} className="text-xs text-primary-400 hover:text-primary-300 transition-colors px-2 py-1">编辑</button>
+        </>
+      ) : null}
+      list={(listWidth) => (
+      <div>
       {/* List view */}
       {viewMode === 'table' && (() => {
         // 右侧详情栏打开时隐藏地址列
@@ -306,7 +352,7 @@ export default function WebsitesPage() {
       {/* Gallery view */}
       {viewMode === 'gallery' && (
         <>
-          <div className="flex items-center justify-between mb-3">
+          <div className="flex flex-wrap items-center justify-between gap-y-2 mb-3">
             <div>
               <h1 className="text-lg font-semibold tracking-tight">站点</h1>
               <p className="text-xs text-surface-500 mt-0.5">{filtered.length} 条记录</p>
@@ -316,20 +362,21 @@ export default function WebsitesPage() {
                 <button onClick={() => setViewMode('table')} className={`p-1.5 rounded-md transition-colors ${viewMode === 'table' ? 'bg-surface-700 text-white' : 'text-surface-400 hover:text-surface-200'}`} title="列表视图"><LayoutList className="w-3.5 h-3.5" /></button>
                 <button onClick={() => setViewMode('gallery')} className={`p-1.5 rounded-md transition-colors ${viewMode === 'gallery' ? 'bg-surface-700 text-white' : 'text-surface-400 hover:text-surface-200'}`} title="画廊视图"><LayoutGrid className="w-3.5 h-3.5" /></button>
               </div>
+              <GallerySizeControl {...gallery} />
               <SearchBar value={search} onChange={setSearch} placeholder="搜索标题/地址..." />
               <button onClick={openAdd} className="flex items-center gap-1.5 px-3 py-2 bg-primary-600 hover:bg-primary-500 rounded-lg text-xs font-medium text-white transition-colors">
                 <Plus className="w-3.5 h-3.5" />添加
               </button>
             </div>
           </div>
-          <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 pb-6 animate-fade-in">
+          <div className="grid gap-4 pb-6 animate-fade-in" style={{ gridTemplateColumns: gridCols(cols, gallery.opts, LIST_COLS_VAR), '--gallery-card-img-h': `${Math.round(200 * gallery.scale)}px` }}>
             {filtered.map((w, i) => (
               <div key={w.id + '|s' + search}
                 draggable
                 onDragStart={e => { e.dataTransfer.setData('text/plain', String(w.id)); e.dataTransfer.effectAllowed = 'move'; }}
                 onDragOver={e => { e.preventDefault(); e.dataTransfer.dropEffect = 'move'; }}
                 onDrop={e => { e.preventDefault(); const fromId = parseInt(e.dataTransfer.getData('text/plain'), 10); handleReorder(fromId, w.id, filtered); }}
-              ><GalleryCard website={w} onRowClick={handleRowClick} onEdit={openEdit} multiSelect={multiSelect} activeDetailId={activeDetailId} /></div>
+              ><GalleryCard website={w} imgWidth={gallery.imgWidth} onRowClick={handleRowClick} onEdit={openEdit} multiSelect={multiSelect} activeDetailId={activeDetailId} /></div>
             ))}
             {filtered.length === 0 && (
               <div className="col-span-full py-16 text-center text-surface-500 text-sm">暂无站点数据</div>
@@ -338,29 +385,9 @@ export default function WebsitesPage() {
         </>
       )}
       </div>
+      )}
 
-      {/* Right: detail panel */}
-      {activeDetail && (
-        <div className="w-[50vw] max-w-[720px] min-w-[420px] overflow-y-auto bg-surface-900 rounded-xl border border-surface-700 flex-shrink-0 animate-slide-up">
-          <div className="sticky top-0 z-10 flex items-center justify-between px-5 py-3 bg-surface-900/95 backdrop-blur-sm border-b border-surface-700 rounded-t-xl">
-            <div className="flex items-center gap-2 min-w-0">
-              <h3 className="text-base font-semibold text-white truncate">{activeDetail.title_zh}</h3>
-              {activeDetail.url && (
-                <a href="#"
-                  className="text-xs text-primary-400 hover:text-primary-300 flex items-center gap-1 flex-shrink-0"
-                  onClick={e => { e.preventDefault(); window.electronAPI?.openExternal(activeDetail.url); }}
-                >
-                  <ExternalLink className="w-3 h-3" />打开
-                </a>
-              )}
-            </div>
-            <div className="flex items-center gap-2">
-              <button onClick={() => openEdit(activeDetail)} className="text-xs text-primary-400 hover:text-primary-300 transition-colors px-2 py-1">编辑</button>
-              <button onClick={() => setActiveDetailId(null)} className="p-1.5 rounded-lg text-surface-400 hover:text-white hover:bg-surface-700 transition-colors">
-                <X className="w-4 h-4" />
-              </button>
-            </div>
-          </div>
+      detail={activeDetail ? (
           <div className="px-5 py-4 space-y-4">
             {activeDetail.image && (
               <WebsiteDetailImage filename={activeDetail.image} />
@@ -375,8 +402,8 @@ export default function WebsitesPage() {
               更新时间：{activeDetail.updated_at || '-'}
             </div>
           </div>
-        </div>
-      )}
+      ) : null}
+    />
 
       {/* Edit Modal */}
       <EditModal
@@ -393,7 +420,7 @@ export default function WebsitesPage() {
         <ImagePicker label="站点图片" currentImage={form.image} onSelect={v => setForm({ ...form, image: v })} onRemove={() => setForm({ ...form, image: null })} />
         <FormInput label="描述" value={form.description_zh || ''} onChange={v => setForm({ ...form, description_zh: v })} multiline placeholder="支持链接：[文字](https://...)" />
       </EditModal>
-    </div>
+    </>
   )
 }
 
@@ -402,9 +429,12 @@ function WebsiteDetailImage({ filename }) {
   const [src, setSrc] = useState(null)
   const handleDrag = useImageDrag(filename)
   useEffect(() => {
-    if (!filename) return
-    readImage(filename).then(data => { if (data) setSrc(data) })
-  }, [filename])
+    let cancelled = false
+    setSrc(null)
+    if (!filename) return () => { cancelled = true }
+    readImage(filename).then(data => { if (!cancelled && data) setSrc(data) })
+    return () => { cancelled = true }
+  }, [filename, readImage])
   if (!src) return <div className="w-full h-48 rounded-lg bg-surface-800 animate-pulse" />
   return <img src={src} alt="" className="w-full rounded-lg object-contain border border-surface-700" style={{ maxHeight: '400px' }} draggable onDragStart={handleDrag} />
 }
@@ -414,8 +444,11 @@ function IconCell({ filename }) {
   const { readImage } = useDb()
   const [src, setSrc] = useState(null)
   useEffect(() => {
-    if (!filename) return
-    readImage(filename).then(data => { if (data) setSrc(data) })
+    let cancelled = false
+    setSrc(null)
+    if (!filename) return () => { cancelled = true }
+    readImage(filename).then(data => { if (!cancelled && data) setSrc(data) })
+    return () => { cancelled = true }
   }, [filename, readImage])
   if (!src) return <div className="w-8 h-8 rounded bg-surface-700 flex-shrink-0" />
   return <img src={src} alt="" className="w-8 h-8 rounded object-cover flex-shrink-0" />
@@ -423,8 +456,8 @@ function IconCell({ filename }) {
 
 // 独立组件，不在 WebsitesPage 内部定义，避免每次渲染重新创建函数引用
 // 导致 useLazyImage 卸载重装 → 所有图片重新加载
-function GalleryCard({ website, onRowClick, onEdit, multiSelect, activeDetailId }) {
-  const { ref, src } = useLazyImage(website.image, 300)
+function GalleryCard({ website, imgWidth = 300, onRowClick, onEdit, multiSelect, activeDetailId }) {
+  const { ref, src } = useLazyImage(website.image, imgWidth)
   const handleDrag = useImageDrag(website.image)
   const isActive = activeDetailId != null && website.id === activeDetailId
   return (
@@ -437,9 +470,12 @@ function GalleryCard({ website, onRowClick, onEdit, multiSelect, activeDetailId 
       onClick={() => onRowClick(website)}
       onDoubleClick={() => { if (!multiSelect) onEdit(website) }}
     >
-      <div ref={ref} className="bg-surface-800 flex items-center justify-center overflow-hidden" style={{ minHeight: '200px' }}>
+      {/* 图片区高度跟着卡片大小走：--gallery-card-img-h 由画廊网格按缩放写下来 */}
+      <div ref={ref} className="bg-surface-800 flex items-center justify-center overflow-hidden"
+        style={{ minHeight: 'var(--gallery-card-img-h, 200px)' }}>
         {src ? (
-          <img src={src} alt="" className="w-full object-contain group-hover:scale-105 transition-transform duration-300" style={{ maxHeight: '400px' }} draggable onDragStart={handleDrag} />
+          <img src={src} alt="" className="w-full object-contain group-hover:scale-105 transition-transform duration-300"
+            style={{ maxHeight: 'calc(var(--gallery-card-img-h, 200px) * 2)' }} draggable onDragStart={handleDrag} />
         ) : (
           <ExternalLink className="w-8 h-8 text-surface-500 my-8" />
         )}

@@ -1168,11 +1168,14 @@ export default function Album() {
   function getTagsForItem(item) { return albumTags[item?._fullPath || ''] || [] }
 
   if (!albumFolder) {
-    return <div className="h-full flex flex-col bg-surface-900/90 backdrop-blur-xl"><WelcomeScreen onSelectFolder={handleSelectFolder} /></div>
+    // 相册根节点不再自带 backdrop-blur：它永远挂在终端窗口的 [data-os-glass-frame]
+    // 里，窗框已经是一整块玻璃；这里再开一层只是把壁纸模糊两次，却多出一层
+    // 全窗口大小的采样表面（滚动/打开都要付）。
+    return <div className="h-full flex flex-col bg-surface-900/90"><WelcomeScreen onSelectFolder={handleSelectFolder} /></div>
   }
 
   return (
-    <div className="h-full flex flex-col bg-surface-900/90 backdrop-blur-xl">
+    <div className="h-full flex flex-col bg-surface-900/90">
       <div className="flex items-center gap-1.5 px-3 py-2 border-b border-white/5 bg-surface-800/30 shrink-0">
         {pathHistory.length > 1 && <button onClick={handleGoBack} className="p-1.5 rounded-lg hover:bg-white/10 text-surface-400 hover:text-white transition-colors"><ArrowLeft className="w-4 h-4" /></button>}
         <div className="flex items-center gap-1 flex-1 min-w-0 overflow-x-auto no-scrollbar">

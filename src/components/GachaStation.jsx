@@ -6,6 +6,8 @@ import {
   Sparkles, RefreshCw, ChevronRight, List, LayoutGrid, Check, Search, X,
 } from 'lucide-react'
 import WishGallery from './WishGallery'
+import CrawlSourceBadge from './CrawlSourceBadge'
+import { buildGachaTimeline } from '../utils/gachaTimeline.mjs'
 
 const GACHA_TYPE_MAP = {
   100: { name: '新手祈愿', icon: '🌟', color: 'text-cyan-400', bg: 'bg-cyan-500/10' },
@@ -49,6 +51,13 @@ export default function GachaStation() {
   }, [])
 
   useEffect(() => { loadArchives() }, [loadArchives])
+
+  // 世界树扫码后勾选「同时更新祈愿捕捉站」时，归档列表立即回源刷新
+  useEffect(() => {
+    const handler = () => { loadArchives() }
+    window.addEventListener('gacha-data-updated', handler)
+    return () => window.removeEventListener('gacha-data-updated', handler)
+  }, [loadArchives])
   useEffect(() => { if (error) { const t = setTimeout(() => setError(''), 8000); return () => clearTimeout(t) } }, [error])
 
   const handleFetch = useCallback(async (uid, server) => {
@@ -69,6 +78,17 @@ export default function GachaStation() {
       setError(e.message)
       setFetching(false)
       return
+    }
+    // 扫码登录后问一次：两个板块共用同一份米游社登录态，可以顺手把世界树也更新了
+    if (window.confirm('已登录米游社。是否同时更新「世界树」的账号数据？\n（会额外爬取角色/探索/挑战数据，约需半分钟到一分钟）')) {
+      setFetchProgress({ current: '正在更新世界树...', total: 6, done: 0, totalNew: 0 })
+      try {
+        const wr = await window.electronAPI?.genshinCrawlWithSession?.(uid, server)
+        if (!wr?.success) setError(`世界树同步失败：${wr?.error || '未知错误'}`)
+        else window.dispatchEvent(new CustomEvent('worldtree-data-updated', { detail: { uid: wr.uid } }))
+      } catch (e) {
+        setError(`世界树同步失败：${e.message}`)
+      }
     }
     setFetchProgress({ current: '正在生成 authkey...', total: 6, done: 0, totalNew: 0 })
     let cleanupListener
@@ -195,7 +215,9 @@ function HomePage({ archives, onFetch, onDelete, onSelect, loading }) {
           <Star className="w-6 h-6 text-blue-400" />
         </div>
         <p className="text-[10px] text-surface-500">还没有祈愿数据</p>
+        <CrawlSourceBadge sources="mihoyoGacha" variant="plain" prefix="源" />
         <button onClick={() => onFetch(null, null)} disabled={loading}
+          title="从米哈游祈愿记录接口拉取"
           className="px-4 py-1.5 rounded-lg bg-blue-600 hover:bg-blue-500 disabled:opacity-50 text-white text-[10px] flex items-center gap-1">
           {loading ? <Loader2 className="w-3 h-3 animate-spin" /> : <Globe className="w-3 h-3" />}
           拉取祈愿数据
@@ -206,9 +228,13 @@ function HomePage({ archives, onFetch, onDelete, onSelect, loading }) {
 
   return (
     <div className="p-3 space-y-1.5 max-w-md mx-auto">
-      <div className="flex items-center justify-between mb-1">
-        <span className="text-[9px] text-surface-500">{archives.length} 个祈愿档案</span>
+      <div className="flex items-center justify-between mb-1 gap-2">
+        <div className="flex min-w-0 items-center gap-1.5">
+          <span className="text-[9px] text-surface-500">{archives.length} 个祈愿档案</span>
+          <CrawlSourceBadge sources="mihoyoGacha" variant="plain" prefix="源" />
+        </div>
         <button onClick={() => onFetch(null, null)} disabled={loading}
+          title="从米哈游祈愿记录接口拉取"
           className="flex items-center gap-0.5 px-1.5 py-0.5 rounded text-[9px] bg-blue-600/20 text-blue-400 hover:bg-blue-600/30 disabled:opacity-50">
           {loading ? <Loader2 className="w-2.5 h-2.5 animate-spin" /> : <RefreshCw className="w-2.5 h-2.5" />}
           拉取
@@ -228,7 +254,7 @@ function HomePage({ archives, onFetch, onDelete, onSelect, loading }) {
             <div className="text-[9px] text-surface-500">UID {acc.uid} · 最近更新 {acc.updated_at?.slice(0, 19) || '未知'}</div>
           </div>
           <button onClick={e => { e.stopPropagation(); onFetch(acc.uid) }} disabled={loading}
-            className="p-0.5 rounded text-surface-500 hover:text-blue-400 hover:bg-blue-500/10 opacity-0 group-hover:opacity-100 transition-opacity" title="更新">
+            className="p-0.5 rounded text-surface-500 hover:text-blue-400 hover:bg-blue-500/10 opacity-0 group-hover:opacity-100 transition-opacity" title="从米哈游祈愿记录接口更新">
             <RefreshCw className="w-2.5 h-2.5" />
           </button>
           <button onClick={e => { e.stopPropagation(); onDelete(acc.uid) }}
@@ -307,7 +333,7 @@ function ArchiveView({ data, query, readImage, onBack, onRefresh }) {
         <div className="flex-1" />
         <span className="text-[9px] text-surface-500">{archive.uid}</span>
         {archive.nickname && <span className="text-[9px] text-surface-400 ml-1">· {archive.nickname}</span>}
-        <button onClick={onRefresh} className="ml-2 flex items-center gap-0.5 px-1.5 py-0.5 rounded text-[9px] bg-blue-600/20 text-blue-400 hover:bg-blue-600/30">
+        <button onClick={onRefresh} title="从米哈游祈愿记录接口更新" className="ml-2 flex items-center gap-0.5 px-1.5 py-0.5 rounded text-[9px] bg-blue-600/20 text-blue-400 hover:bg-blue-600/30">
           <RefreshCw className="w-2.5 h-2.5" />更新
         </button>
       </div>
@@ -364,6 +390,37 @@ function ArchiveView({ data, query, readImage, onBack, onRefresh }) {
           点击上面的卡池类型查看详细抽卡记录 · 最近更新: {archive.updated_at?.slice(0, 19) || '未知'}
         </div>
       </div>
+    </div>
+  )
+}
+
+// 五星条下方的小图条：本次五星区间内抽到的全部四星，重复项的数量放在图下方，不遮图。
+function FourStarStrip({ fourStars, imgMap, nameImageMap }) {
+  if (!fourStars?.length) return null
+  return (
+    <div className="mt-2 flex flex-wrap items-start gap-2 pl-0.5" data-gacha-four-stars={fourStars.length}>
+      {fourStars.map(entry => {
+        const src = imgMap[entry.name]
+        const isWeapon = nameImageMap[entry.name]?.type === 'weapon' || entry.itemType === '武器'
+        return (
+          <div
+            key={entry.key}
+            title={`${entry.name} ×${entry.count}`}
+            className="w-7 shrink-0 flex flex-col items-center gap-0.5"
+          >
+            <div className="w-7 h-7 rounded-md overflow-hidden bg-purple-500/10 border border-purple-400/35">
+              {src ? (
+                <img src={src} alt="" className={`w-full h-full object-cover ${isWeapon ? 'p-0.5' : ''}`} />
+              ) : (
+                <span className="w-full h-full flex items-center justify-center text-[9px] text-purple-300">4★</span>
+              )}
+            </div>
+            <span className="h-2.5 text-[8px] leading-[10px] font-semibold text-purple-200/90 tabular-nums">
+              {entry.count > 1 ? `×${entry.count}` : ''}
+            </span>
+          </div>
+        )
+      })}
     </div>
   )
 }
@@ -431,28 +488,8 @@ function TypeDetailView({ uid, gachaType, meta, nameImageMap, readImage, query, 
     load()
   }, [uid, gachaType])
 
-  // 计算五星时间线（含末尾未完成的虚记录）
-  const timeline = useMemo(() => {
-    const result = []
-    let prev5Idx = -1
-    for (let i = 0; i < items.length; i++) {
-      if (Number(items[i].rank_type) === 5) {
-        const pulls = prev5Idx === -1 ? i + 1 : i - prev5Idx
-        result.push({ item: items[i], pulls, index: i })
-        prev5Idx = i
-      }
-    }
-    // 最后一个五星后还有未出五星的记录 → 虚记录
-    if (prev5Idx !== -1 && prev5Idx < items.length - 1) {
-      const trailingPulls = items.length - 1 - prev5Idx
-      result.push({ item: null, pulls: trailingPulls, index: items.length - 1, isPending: true })
-    }
-    // 完全没有任何五星 → 全部记录归为一条虚记录
-    if (prev5Idx === -1 && items.length > 0) {
-      result.push({ item: null, pulls: items.length, index: items.length - 1, isPending: true })
-    }
-    return result
-  }, [items])
+  // 计算五星时间线（含末尾未完成的虚记录；每条挂上区间内四星）
+  const timeline = useMemo(() => buildGachaTimeline(items), [items])
 
   // 图片懒加载（五星时间线 + 详情列表中的非五星）
   useEffect(() => {
@@ -461,9 +498,12 @@ function TypeDetailView({ uid, gachaType, meta, nameImageMap, readImage, query, 
     const load = async () => {
       const m = { ...imgMap }
       const toLoad = new Set()
-      // 收集需要加载图片的物品名
+      // 收集需要加载图片的物品名（五星 + 五星区间内的四星）
       for (const entry of timeline) {
         if (entry.item && !m[entry.item.name]) toLoad.add(entry.item.name)
+        for (const four of entry.fourStars || []) {
+          if (!m[four.name]) toLoad.add(four.name)
+        }
       }
       if (showDetail) {
         for (const item of items) {
@@ -579,16 +619,17 @@ function TypeDetailView({ uid, gachaType, meta, nameImageMap, readImage, query, 
                 const pct = Math.min(entry.pulls / 90 * 100, 100)
                 if (entry.isPending) {
                   return (
-                    <div key="pending" className="flex items-center gap-2 py-1">
-                      <div className="w-7 h-7 shrink-0 rounded-full bg-surface-700/50 flex items-center justify-center border border-dashed border-surface-500 text-surface-500 text-xs">?</div>
+                    <div key="pending" className="flex items-start gap-2.5 py-1.5">
+                      <div className="w-10 h-10 shrink-0 rounded-full bg-surface-700/50 flex items-center justify-center border border-dashed border-surface-500 text-surface-400 text-sm">?</div>
                       <div className="flex-1 min-w-0">
                         <div className="flex items-center justify-between mb-0.5">
-                          <span className="text-[9px] font-semibold text-surface-500">???</span>
-                          <span className="text-[11px] font-bold text-surface-200 bg-surface-700/50 px-1.5 py-0.5 rounded">{entry.pulls} 抽</span>
+                          <span className="text-[10px] font-semibold text-surface-500">???</span>
+                          <span className="text-xs font-bold text-surface-200 bg-surface-700/50 px-2 py-0.5 rounded">{entry.pulls} 抽</span>
                         </div>
                         <div className="h-2 rounded-full bg-surface-700/50 overflow-hidden">
                           <div className="h-full rounded-full" style={{ width: `${pct}%`, background: '#3b82f6', borderRadius: '4px' }} />
                         </div>
+                        <FourStarStrip fourStars={entry.fourStars} imgMap={imgMap} nameImageMap={nameImageMap} />
                       </div>
                     </div>
                   )
@@ -598,8 +639,8 @@ function TypeDetailView({ uid, gachaType, meta, nameImageMap, readImage, query, 
                 const isWeapon = nameImageMap[entry.item.name]?.type === 'weapon'
 
                 return (
-                  <div key={entry.item.id} className="flex items-center gap-2 py-1">
-                    <div className="w-7 h-7 shrink-0 rounded-full bg-surface-700/50 overflow-hidden flex items-center justify-center border border-surface-600">
+                  <div key={entry.item.id} className="flex items-start gap-2.5 py-1.5">
+                    <div className="w-10 h-10 shrink-0 rounded-full bg-surface-700/50 overflow-hidden flex items-center justify-center border border-surface-600">
                       {imgSrc ? (
                         <img src={imgSrc} alt="" className={`w-full h-full object-cover ${isWeapon ? 'p-0.5' : ''}`} />
                       ) : (
@@ -607,13 +648,14 @@ function TypeDetailView({ uid, gachaType, meta, nameImageMap, readImage, query, 
                       )}
                     </div>
                     <div className="flex-1 min-w-0">
-                      <div className="flex items-center justify-between mb-0.5">
-                        <span className={`text-[9px] font-semibold truncate ${rankBg}`}>{entry.item.name}</span>
-                        <span className="text-[11px] font-bold text-surface-200 bg-surface-700/50 px-1.5 py-0.5 rounded">{entry.pulls} 抽</span>
+                      <div className="flex items-center justify-between gap-2 mb-1">
+                        <span className={`text-[11px] font-semibold truncate ${rankBg}`}>{entry.item.name}</span>
+                        <span className="text-xs font-bold text-surface-200 bg-surface-700/50 px-2 py-0.5 rounded shrink-0">{entry.pulls} 抽</span>
                       </div>
                       <div className="h-2 rounded-full bg-surface-700/50 overflow-hidden">
                         <div className="h-full rounded-full transition-all duration-500" style={{ width: `${pct}%`, ...getBarStyle(entry.pulls) }} />
                       </div>
+                      <FourStarStrip fourStars={entry.fourStars} imgMap={imgMap} nameImageMap={nameImageMap} />
                     </div>
                   </div>
                 )

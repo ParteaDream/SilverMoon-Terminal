@@ -17,19 +17,26 @@ import useZoomPan from '../hooks/useZoomPan'
 import useOverlay from '../hooks/useOverlay'
 import useHideDock from '../hooks/useHideDock'
 
-export default function Lightbox({ filename, label, onClose, read, portalTo, topOffset = 0, zIndex = 200 }) {
+export default function Lightbox({ filename, label, onClose, read, portalTo, topOffset = 0, zIndex = 200, remoteSrc = null }) {
   const cleanLabel = stripFormatting(label)
-  const [src, setSrc] = useState(null)
+  const [src, setSrc] = useState(remoteSrc || null)
+  const [remoteFailed, setRemoteFailed] = useState(false)
   const { readImage: dbReadImage } = useDb()
   const readImage = read || dbReadImage
   const inWindow = !!portalTo
   const { scale, position, startHold, stopHold, onWheel, reset, dragProps } = useZoomPan()
-  // 查看期间临时隐藏 Dock
-  useHideDock()
+  // 查看期间临时隐藏 Dock：仅全屏灯箱需要；窗口内灯箱（portalTo）不该把 Dock 藏掉
+  useHideDock(!inWindow)
   // M2：焦点管理（Esc 关闭 + Tab 圈闭 + 初始焦点 + 还原）
   const ov = useOverlay({ open: true, onClose, label: cleanLabel || '图片查看' })
 
   useEffect(() => {
+    setRemoteFailed(false)
+    setSrc(remoteSrc || null)
+  }, [remoteSrc, filename])
+
+  useEffect(() => {
+    if (remoteSrc && !remoteFailed) return
     let cancelled = false
     async function load() {
       if (filename) {
@@ -39,7 +46,7 @@ export default function Lightbox({ filename, label, onClose, read, portalTo, top
     }
     load()
     return () => { cancelled = true }
-  }, [filename, readImage])
+  }, [filename, readImage, remoteSrc, remoteFailed])
 
   // 切换图片时重置缩放和位置
   useEffect(() => { reset() }, [filename, reset])
@@ -99,6 +106,7 @@ export default function Lightbox({ filename, label, onClose, read, portalTo, top
               transform: `scale(${scale}) translate(${position.x / scale}px, ${position.y / scale}px)`,
             }}
             draggable={false}
+            onError={() => { if (remoteSrc && !remoteFailed) { setRemoteFailed(true); setSrc(null) } }}
           />
         </div>
 

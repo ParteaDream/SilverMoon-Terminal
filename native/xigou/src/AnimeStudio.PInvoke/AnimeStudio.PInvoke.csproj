@@ -1,0 +1,14 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+	<!--
+		原生库加载器。上游已内建 Posix.LoadDll 分支，移植时仅修正了
+		arm64 架构子目录名与“定向路径不存在时回退到默认探测”的行为。
+	-->
+	<PropertyGroup>
+		<TargetFramework>net10.0</TargetFramework>
+		<AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+		<Copyright>Copyright © Perfare 2020-2022; Copyright © hozuki 2020</Copyright>
+		<DebugType>embedded</DebugType>
+	</PropertyGroup>
+
+</Project>

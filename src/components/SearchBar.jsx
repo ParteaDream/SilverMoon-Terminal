@@ -9,6 +9,7 @@ export default function SearchBar({ value, onChange, placeholder = '搜索...' }
         value={value}
         onChange={e => onChange(e.target.value)}
         placeholder={placeholder}
+        data-help-target="page-search"
         className="w-full pl-10 pr-4 py-2 bg-surface-800 border border-surface-700 rounded-lg
                    text-sm text-white placeholder-surface-500
                    focus:outline-none focus:border-primary-500 focus:ring-1 focus:ring-primary-500/20

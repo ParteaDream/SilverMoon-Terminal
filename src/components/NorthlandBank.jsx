@@ -7,10 +7,12 @@ import {
 } from 'lucide-react'
 import WishAnalysis from './WishAnalysis'
 import WishGallery from './WishGallery'
+import NorthlandBankChart from './NorthlandBankChart'
 import useOverlay from '../hooks/useOverlay'
 import { useLazyImage } from '../hooks/useLazyImage'
 import { useDb } from '../context/DbContext'
 import { PITY_GROUPS, buildPityIndex, pityAtDate, pityRangeAtDate, sumPity } from '../utils/pityAtDate'
+import { periodToFates } from '../utils/bankAnalysis.mjs'
 
 // ═══════════════════════════════════════
 // 常量
@@ -172,26 +174,6 @@ function collectDiffNotes(record) {
   return list
 }
 
-// ═══════════════════════════════════════
-// 纠缠之缘换算（把四种货币折算为以纠缠之缘为单位的等价数）
-// ═══════════════════════════════════════
-function periodToFates(period) {
-  const primogems = period?.primogems || 0
-  const fates = period?.intertwinedFates || 0
-  const genesisCrystals = period?.genesisCrystals || 0
-  const starglitter = period?.starglitter || 0
-  const totalPrimo = primogems + genesisCrystals // 创世结晶 → 原石 (1:1)
-  const fatesFromPrimo = Math.floor(totalPrimo / 160) // 原石 → 纠缠之缘 (160:1)
-  const leftoverPrimo = totalPrimo % 160
-  const fatesFromGlitter = Math.floor(starglitter / 5) // 星辉 → 纠缠之缘 (5:1)
-  const leftoverGlitter = starglitter % 5
-  return {
-    fates: fates + fatesFromPrimo + fatesFromGlitter,
-    leftoverPrimo,
-    leftoverGlitter,
-  }
-}
-
 // 构建某月日历格子（周一为一周之始，首尾不足 7 个用 null 补齐）
 function buildMonthCells(year, month) {
   const first = new Date(year, month, 1)
@@ -209,7 +191,7 @@ function buildMonthCells(year, month) {
 // ═══════════════════════════════════════
 export default function NorthlandBank() {
   const [view, setView] = useState('list')
-  const [viewMode, setViewMode] = useState('list') // 列表 / 日历
+  const [viewMode, setViewMode] = useState('list') // 列表 / 日历 / 抽数折线
   const [records, setRecords] = useState([])
   const [selectedRecord, setSelectedRecord] = useState(null)
   const [analysisPeriod, setAnalysisPeriod] = useState(null) // 祈愿分析所选的收支明细
@@ -483,15 +465,15 @@ function RecordListView({ records, onSelect, onAdd, viewMode, setViewMode, pity,
   return (
     <div className="h-full flex flex-col">
       {/* 头部 */}
-      <div className="flex items-center justify-between px-4 py-3 border-b border-white/5">
+      <div className="flex flex-wrap items-center justify-between gap-2 px-4 py-3 border-b border-white/5">
         <h2 className="text-sm font-semibold text-white flex items-center gap-2">
           <Landmark className="w-4 h-4 text-amber-400" />
           北国银行 · 收支记录
         </h2>
-        <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2">
           {/* 已垫抽数联动：开关 + 设置面板 */}
           <PityControl pity={pity} />
-          {/* 视图切换：列表 / 日历 */}
+          {/* 视图切换：列表 / 日历 / 抽数折线 */}
           <div className="flex items-center gap-0.5 p-0.5 rounded-lg bg-surface-800/80 border border-white/10">
             <button
               onClick={() => setViewMode('list')}
@@ -509,6 +491,15 @@ function RecordListView({ records, onSelect, onAdd, viewMode, setViewMode, pity,
               <LayoutGrid className="w-3 h-3" />
               日历
             </button>
+            <button
+              onClick={() => setViewMode('chart')}
+              title="抽数变化折线图"
+              className={`flex items-center gap-1 px-2.5 py-1 rounded-md text-xs font-medium transition-colors
+                ${viewMode === 'chart' ? 'bg-amber-500/20 text-amber-300' : 'text-surface-400 hover:text-surface-200'}`}
+            >
+              <TrendingUp className="w-3 h-3" />
+              抽数
+            </button>
           </div>
           <button
             onClick={onAdd}
@@ -521,9 +512,11 @@ function RecordListView({ records, onSelect, onAdd, viewMode, setViewMode, pity,
         </div>
       </div>
 
-      {/* 日历 / 列表 */}
+      {/* 日历 / 抽数折线 / 列表 */}
       {viewMode === 'calendar' ? (
         <CalendarView records={records} onSelect={onSelect} pity={pity} cursor={calendarCursor} setCursor={setCalendarCursor} onOpenWishes={onOpenWishes} />
+      ) : viewMode === 'chart' ? (
+        <NorthlandBankChart records={records} pity={pity} onSelect={onSelect} />
       ) : (
         <div
           ref={listElRef}
@@ -558,9 +551,6 @@ function CalendarView({ records, onSelect, pity, cursor, setCursor, onOpenWishes
   const [pickerOpen, setPickerOpen] = useState(false)
   const [pickerYear, setPickerYear] = useState(() => new Date().getFullYear())
   const labelRef = useRef(null)
-  const gridRef = useRef(null)
-  const pickerOpenRef = useRef(false)
-  useEffect(() => { pickerOpenRef.current = pickerOpen }, [pickerOpen])
 
   const recordMap = useMemo(() => {
     const map = {}
@@ -588,33 +578,12 @@ function CalendarView({ records, onSelect, pity, cursor, setCursor, onOpenWishes
     })
   }, [])
 
-  // 滚轮切换月份：容器自身还能滚动时先滚动，滚到边界后再切月
-  useEffect(() => {
-    const el = gridRef.current
-    if (!el) return
-    let acc = 0
-    let lockUntil = 0
-    const onWheel = (e) => {
-      if (pickerOpenRef.current) return
-      const dir = e.deltaY > 0 ? 1 : -1
-      const canScrollDown = el.scrollHeight - el.scrollTop - el.clientHeight > 2
-      const canScrollUp = el.scrollTop > 2
-      if ((dir > 0 && canScrollDown) || (dir < 0 && canScrollUp)) return
-      e.preventDefault()
-      const nowTs = Date.now()
-      if (nowTs < lockUntil) { acc = 0; return }
-      const unit = e.deltaMode === 1 ? 16 : e.deltaMode === 2 ? el.clientHeight : 1
-      acc += e.deltaY * unit
-      if (Math.abs(acc) >= 40) {
-        shift(acc > 0 ? 1 : -1)
-        acc = 0
-        lockUntil = nowTs + 200
-      }
-    }
-    el.addEventListener('wheel', onWheel, { passive: false })
-    return () => el.removeEventListener('wheel', onWheel)
-  }, [shift])
-
+  // 不在滚轮上切月。
+  //
+  // 月历网格在默认窗口高度下经常刚好一屏（scrollHeight === clientHeight），
+  // 旧实现会在「滚到边界」时用 wheel + preventDefault 连续 setCursor：用户滚一下
+  // 触控板就会一路翻月，配合悬停小窗/图片加载很容易让界面像卡死一样。
+  // 月份切换只保留左右按钮和月份选择器，滚轮永远只做普通滚动。
   function goToday() {
     setTip(null)
     const n = new Date()
@@ -667,7 +636,7 @@ function CalendarView({ records, onSelect, pity, cursor, setCursor, onOpenWishes
       </div>
 
       {/* 日历网格 */}
-      <div ref={gridRef} data-calendar-scroll className="flex-1 overflow-auto p-4">
+      <div data-calendar-scroll className="flex-1 overflow-auto p-4">
         {records.length === 0 && (
           <div className="text-center text-[11px] text-surface-500 mb-3">暂无记录，点击右上角"新建记录"开始记账</div>
         )}
@@ -849,24 +818,34 @@ function CalendarTip({ record, anchor, pity }) {
   const tipRef = useRef(null)
   const [pos, setPos] = useState(null)
 
-  // 挂载后按实际尺寸定位；日历滚动 / 窗口缩放时跟随重算
+  // 挂载后按实际尺寸定位；日历滚动 / 窗口缩放时跟随重算。
+  // 滚动事件可能 60~120Hz，用 rAF 合并，并跳过位置没变的 setState —— 否则
+  // 长列表/悬停小窗滚动时每帧都会触发一次 React 渲染，放大卡顿感。
   useEffect(() => {
     const scroller = anchor.closest('[data-calendar-scroll]')
-    const update = () => {
+    let raf = 0
+    const measure = () => {
+      raf = 0
       const el = tipRef.current
       if (!el) return
       const rect = anchor.getBoundingClientRect()
       const gap = 8
       const below = rect.bottom + gap + el.offsetHeight <= window.innerHeight
-      setPos({
+      const next = {
         top: below ? rect.bottom + gap : Math.max(gap, rect.top - gap - el.offsetHeight),
         left: Math.max(gap, Math.min(window.innerWidth - el.offsetWidth - gap, rect.left + rect.width / 2 - el.offsetWidth / 2)),
-      })
+      }
+      setPos(prev => prev && prev.top === next.top && prev.left === next.left ? prev : next)
+    }
+    const update = () => {
+      if (raf) return
+      raf = requestAnimationFrame(measure)
     }
     update()
     scroller?.addEventListener('scroll', update, { passive: true })
     window.addEventListener('resize', update)
     return () => {
+      if (raf) cancelAnimationFrame(raf)
       scroller?.removeEventListener('scroll', update)
       window.removeEventListener('resize', update)
     }
@@ -884,6 +863,7 @@ function CalendarTip({ record, anchor, pity }) {
   return createPortal(
     <div
       ref={tipRef}
+      data-calendar-tip
       className="fixed w-[272px] rounded-xl bg-surface-900/95 backdrop-blur-xl border border-amber-500/25 shadow-2xl p-3 space-y-2.5 animate-scale-in"
       style={{ top: pos?.top ?? -9999, left: pos?.left ?? -9999, zIndex: 10001, pointerEvents: 'none' }}
     >
@@ -1402,7 +1382,7 @@ function DateDetailView({ record, pity, onUpdate, onDelete, onBack, onAnalyze, o
   }
 
   return (
-    <div className="h-full flex flex-col">
+    <div className="h-full flex flex-col" data-bank-detail="">
       {/* 头部 */}
       <div className="flex items-center gap-3 px-4 py-3 border-b border-white/5">
         <button onClick={onBack} className="p-1 rounded-md text-surface-400 hover:text-white hover:bg-white/10 transition-colors">
@@ -2144,17 +2124,25 @@ function PityControl({ pity }) {
 // 材料缩略图（从数据库图片加载）
 // ═══════════════════════════════════════
 function MaterialThumb({ imgFile, className }) {
+  const { readImage } = useDb()
   const [src, setSrc] = useState(null)
   const [error, setError] = useState(false)
 
+  // 走 DbContext 的全局图片队列/缓存（maxConcurrent=6、1200 张 LRU）。
+  // 原来直接调 electronAPI.readImage，日历翻月/悬停小窗反复挂载时会把 IPC
+  // 打满，和窗口滚动抢主进程；同一批材料图标应该只读一次。
   useEffect(() => {
     let cancelled = false
-    window.electronAPI?.readImage(imgFile).then(res => {
-      if (!cancelled && res?.data) setSrc(res.data)
-      else if (!cancelled) setError(true)
+    setError(false)
+    setSrc(null)
+    if (!imgFile) return undefined
+    readImage(imgFile, 64).then(data => {
+      if (cancelled) return
+      if (data) setSrc(data)
+      else setError(true)
     }).catch(() => { if (!cancelled) setError(true) })
     return () => { cancelled = true }
-  }, [imgFile])
+  }, [imgFile, readImage])
 
   if (error) {
     return (

@@ -1,6 +1,7 @@
 import { useState, useEffect, useRef, useCallback } from 'react'
 import { useTerminal } from '../context/TerminalContext'
 import { Search, X, Check, FolderOpen, Download, Loader2, AlertCircle, CheckCircle2, FileText } from 'lucide-react'
+import CrawlSourceBadge from './CrawlSourceBadge'
 
 // ═══════════════════════════════════════════════
 // 倍率格式化（移植自 Python fetch_genshin_rates.py）
@@ -356,6 +357,7 @@ export default function RateFetcher() {
           <FileText className="w-4 h-4 text-cyan-400" />
           <h2 className="text-sm font-semibold text-white/80">RateFetcher</h2>
           <span className="text-[10px] text-surface-500">角色技能倍率导出</span>
+          <CrawlSourceBadge sources="nanoka" />
         </div>
         {charList && (
           <span className="text-[10px] text-surface-500">

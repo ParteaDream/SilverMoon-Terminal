@@ -1,4 +1,4 @@
-const { app, BrowserWindow, ipcMain, dialog, Menu, nativeImage, session, protocol, net } = require('electron');
+const { app, BrowserWindow, ipcMain, dialog, Menu, nativeImage, session, protocol, net, safeStorage } = require('electron');
 const path = require('path');
 const fs = require('fs');
 const zlib = require('zlib');
@@ -10,7 +10,35 @@ const { getDownloadManager, PACK_DOWNLOAD_URLS, GITHUB_ARCHIVE_URLS, loadState, 
 const { validateAiQuery, capQueryRows } = require('./ai-sql');
 const { streamChat, chatOnce } = require('./ai-client');
 const { trimContext } = require('./ai-context');
-const { rendererThumbnail, destroyRendererThumbnailWorker } = require('./image-thumb-worker');
+const { rendererThumbnail, warmRendererThumbnail, destroyRendererThumbnailWorker } = require('./image-thumb-worker');
+const { getXigouManager, peekXigouManager } = require('./xigou-manager');
+const imageSource = require('./image-source');
+const voiceDownloads = require('./voice-download.cjs');
+const voiceAudioOnline = require('./character-voice-audio.cjs');
+const auxSources = require('./aux-sources.cjs');
+const { buildCookieFromStoken, composeCookie, parseCookieString, refreshSessionCookie } = require('./miyoushe-auth');
+const {
+  setAuthConfigCache,
+  refreshAuthConfig,
+  getAppVersion: getMihoyoAppVersion,
+  getPreferredProfile,
+  getAuthProfiles,
+  getHypVersions,
+} = require('./miyoushe-version');
+const { createAchievementStore } = require('./achievements-store');
+
+// 析构万理的贴图协议必须注册为「特权 scheme」，否则渲染进程无法用 fetch() 读取
+// （<img src> 可以，但 fetch/canvas 不行，会导致预览组件无法做像素级检查）。
+//
+// 注意：这里刻意**不开** standard:true —— 一旦开启，URL 中 // 之后的部分会被当作
+// host 解析并强制小写，而 macOS 文件系统大小写敏感，路径会被破坏。
+// 本协议用 xigou-media://<encodeURIComponent(绝对路径)> 的形式承载路径。
+protocol.registerSchemesAsPrivileged([
+  { scheme: 'xigou-media', privileges: { supportFetchAPI: true, stream: true, bypassCSP: true } },
+  // 角色语音离线文件：URL 里只带相对路径，主进程按 user_images/voice 做包含性校验。
+  // 同样不能开 standard，否则相对路径会被拆成 host/path。
+  { scheme: 'voice-media', privileges: { supportFetchAPI: true, stream: true, bypassCSP: true } },
+]);
 
 // ── 数据库引擎: sql.js (纯 JS, 无原生模块) ──
 const initSqlJs = require('sql.js');
@@ -45,12 +73,97 @@ function beijingDateStr() {
   return bj.toISOString().split('T')[0];
 }
 
+/**
+ * 原子写文件：先写同目录临时文件并 fsync，再 rename 覆盖目标。
+ * 进程崩溃 / 断电时，目标文件要么是旧版本，要么是新版本，不会留下写了一半的数据库。
+ * 注意：临时文件必须和目标在同一目录，跨文件系统 rename 不是原子操作。
+ */
+function atomicWriteFileSync(filePath, data) {
+  const dir = path.dirname(filePath);
+  const tmp = path.join(dir, `.${path.basename(filePath)}.${process.pid}.${Date.now()}.tmp`);
+  let fd = null;
+  try {
+    fd = fs.openSync(tmp, 'wx');
+    fs.writeFileSync(fd, data);
+    try { fs.fsyncSync(fd); } catch (_) {}
+    fs.closeSync(fd);
+    fd = null;
+    fs.renameSync(tmp, filePath);
+    // rename 本身原子，但目录项落盘才真正持久；Windows 打开目录会失败，忽略即可。
+    try {
+      const dirFd = fs.openSync(dir, 'r');
+      try { fs.fsyncSync(dirFd); } catch (_) {}
+      fs.closeSync(dirFd);
+    } catch (_) {}
+  } catch (e) {
+    try { if (fd !== null) fs.closeSync(fd); } catch (_) {}
+    try { fs.unlinkSync(tmp); } catch (_) {}
+    throw e;
+  }
+}
+
+/**
+ * 崩溃 / 渲染错误日志：userData/logs/crash.log。
+ * 主进程或渲染进程出错时不一定还有界面可用，所以只做 append + 简单轮转，
+ * 保证用户至少能拿到一份可以复制给开发者的文本。
+ */
+function appendCrashLog(kind, detail) {
+  try {
+    const dir = path.join(app.getPath('userData'), 'logs');
+    fs.mkdirSync(dir, { recursive: true });
+    const file = path.join(dir, 'crash.log');
+    try {
+      if (fs.statSync(file).size > 2 * 1024 * 1024) fs.renameSync(file, `${file}.1`);
+    } catch (_) { /* 文件还不存在 */ }
+    let body;
+    if (typeof detail === 'string') body = detail;
+    else {
+      try { body = JSON.stringify(detail, null, 2); }
+      catch (_) { body = String(detail); }
+    }
+    body = String(body).slice(0, 20000);
+    fs.appendFileSync(
+      file,
+      `\n[${new Date().toISOString()}] [${kind}] pid=${process.pid}\n${body}\n`,
+      'utf8',
+    );
+    console.error(`[crash:${kind}] ${body.slice(0, 800)}`);
+  } catch (e) {
+    console.error('[crash-log] 写入失败:', e.message);
+  }
+}
+
+function relaunchSafeMode() {
+  try {
+    const args = process.argv.slice(1).filter((a) => a !== '--safe-mode');
+    args.push('--safe-mode');
+    app.relaunch({ args });
+    app.exit(0);
+  } catch (e) {
+    appendCrashLog('relaunch-safe-mode-failed', e.stack || String(e));
+  }
+}
+
 const DATA_VERSION = '6.7.0';
+let appQuitting = false;
+app.on('before-quit', () => { appQuitting = true; });
 
 // 武器名称判定规则（占位名 / 名称归一化），与维护脚本 scripts/fix-weapon-names.mjs 共用
 const { isPlaceholderName, findWeaponEntry } = require('./weapon-names.cjs');
+// 角色上线日期校正规则（nanoka 的游戏数据日期 ≠ 国服开池日），与数据修复脚本共用
+const { collectBannerStartDates, normalizeReleaseDate, isCorrected, describeAction } = require('./release-date.cjs');
+const { parseOutfits } = require('./character-outfit.cjs');
 // 书籍爬虫的解析/配对/清洗规则（两站数据 → 可落库结构），见 electron/book-crawl.cjs
 const bookCrawl = require('./book-crawl.cjs');
+// 敌情档案的解析/分类规则（alioth + 地图标点），见 electron/enemy-crawl.cjs
+const enemyCrawl = require('./enemy-crawl.cjs');
+// 北陆图书馆 / 角色语音：wiki 文本的解析与清洗（纯逻辑模块，可 node 单测）
+const northlandCrawl = require('./northland-crawl.cjs');
+const wisehallCrawl = require('./wisehall-crawl.cjs');
+const characterVoiceCrawl = require('./character-voice-crawl.cjs');
+// 旅记：gi.yatta.moe 任务档案的目录 / 正文解析（纯逻辑模块，可 node 单测）
+const questCrawl = require('./quest-crawl.cjs');
+const questContentSearch = require('./quest-content-search.cjs');
 
 // 从 seed.sql 文件中读取数据版本
 function readSeedVersion() {
@@ -226,6 +339,10 @@ function clearImagePathCache() {
   _imagePathCache = null;
 }
 
+// 语音离线文件也放在 user_images 下，图片索引必须跳过它们，避免把 mp3
+// 当成同名图片、或让几千个音频拖慢图库扫描。
+const NON_IMAGE_MEDIA_EXTENSIONS = new Set(['.mp3', '.m4a', '.aac', '.ogg', '.wav', '.flac', '.webm']);
+
 function buildImagePathCache(imagesDir) {
   if (_imagePathCache && _imagePathCache.has(imagesDir)) return _imagePathCache.get(imagesDir);
 
@@ -241,6 +358,7 @@ function buildImagePathCache(imagesDir) {
           walk(fullPath);
         } else if (entry.isFile()) {
           const ext = path.extname(entry.name);
+          if (NON_IMAGE_MEDIA_EXTENSIONS.has(ext.toLowerCase())) continue;
           const base = path.basename(entry.name, ext);
           try {
             const stat = fs.statSync(fullPath);
@@ -275,6 +393,69 @@ function resolveImagePath(imagesDir, storedName) {
   const entry = cache.get(baseName);
   return entry ? entry.path : null;
 }
+// ── 旅记图标：优先复用图包里的既有资源（ItemIcon / Weapon-Icon 等），
+// 缺失的章节图标与奖励图标落到 <图包>/Quest，避免把图片塞进 public 随包发布。
+const QUEST_ASSET_REFERER = 'https://gi.yatta.moe/chs/archive/quest'
+const QUEST_ASSET_UA = 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/141.0.0.0 Safari/537.36'
+
+function invalidateImagePathCache(imagesDir) {
+  if (_imagePathCache) _imagePathCache.delete(imagesDir)
+}
+
+async function downloadQuestIcon(imagesDir, icon, kind) {
+  if (!icon || !/^UI_[A-Za-z0-9_]+$/.test(icon)) return 'invalid'
+  if (resolveImagePath(imagesDir, icon)) return 'exists'
+  const destDir = path.join(imagesDir, 'Quest')
+  const dest = path.join(destDir, `${icon}.png`)
+  if (fs.existsSync(dest) && fs.statSync(dest).size > 800) return 'exists'
+  const url = kind === 'chapter'
+    ? `https://gi.yatta.moe/assets/UI/chapter/${icon}.png`
+    : `https://gi.yatta.moe/assets/UI/${icon}.png`
+  for (let attempt = 1; attempt <= 3; attempt += 1) {
+    try {
+      const res = await net.fetch(url, { headers: { Referer: QUEST_ASSET_REFERER, 'User-Agent': QUEST_ASSET_UA } })
+      if (res.status === 404) return 'missing'
+      if (!res.ok) throw new Error(`HTTP ${res.status}`)
+      const buffer = Buffer.from(await res.arrayBuffer())
+      if (buffer.length < 800) return 'missing'
+      fs.mkdirSync(destDir, { recursive: true })
+      fs.writeFileSync(dest, buffer)
+      invalidateImagePathCache(imagesDir)
+      return 'saved'
+    } catch (e) {
+      if (attempt === 3) return 'failed'
+      await new Promise(r => setTimeout(r, 600 * attempt))
+    }
+  }
+  return 'failed'
+}
+
+async function ensureQuestImages({ chapterIcons = [], rewardIcons = [] } = {}) {
+  if (!dbDir) return { saved: 0, exists: 0, missing: 0, failed: 0, invalid: 0 }
+  const imagesDir = getImagesDir(dbDir)
+  const jobs = []
+  const seen = new Set()
+  for (const icon of chapterIcons) {
+    if (icon && !seen.has(`c:${icon}`)) { seen.add(`c:${icon}`); jobs.push({ icon, kind: 'chapter' }) }
+  }
+  for (const icon of rewardIcons) {
+    if (icon && !seen.has(`r:${icon}`)) { seen.add(`r:${icon}`); jobs.push({ icon, kind: 'reward' }) }
+  }
+  const stats = { saved: 0, exists: 0, missing: 0, failed: 0, invalid: 0 }
+  let cursor = 0
+  const worker = async () => {
+    while (cursor < jobs.length) {
+      const job = jobs[cursor]
+      cursor += 1
+      const result = await downloadQuestIcon(imagesDir, job.icon, job.kind)
+      stats[result] = (stats[result] || 0) + 1
+      await new Promise(r => setTimeout(r, 180))
+    }
+  }
+  await Promise.all(Array.from({ length: 3 }, worker))
+  return stats
+}
+
 function parseOfficialPackName(name) {
   const m = name.match(/^images-(extreme|medium|lite)$/i);
   return m ? m[1].toLowerCase() : null;
@@ -387,6 +568,95 @@ function getUserImagesDir(dir) {
   return imgDir;
 }
 
+// ── 阅览：书本文件都放在 user_images 内（导入的落到 reader/ 子目录）──
+const READER_DOC_EXTS = new Set(['.epub', '.pdf', '.txt', '.md', '.markdown']);
+const READER_DOC_DIR = 'reader';
+
+function getReaderDocDir() {
+  if (!dbDir) throw new Error('数据库未初始化');
+  const dir = path.join(getUserImagesDir(dbDir), READER_DOC_DIR);
+  if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
+  return dir;
+}
+
+function isReaderDocExt(file) {
+  return READER_DOC_EXTS.has(path.extname(String(file || '')).toLowerCase());
+}
+
+/** 解析 user_images 内的相对路径；只允许文档扩展名，且不能越出 user_images。 */
+function resolveReaderDoc(relPath) {
+  if (!dbDir) throw new Error('数据库未初始化');
+  const root = getUserImagesDir(dbDir);
+  const rel = String(relPath || '').replace(/\\/g, '/');
+  if (!rel || rel.includes('\0')) throw new Error('文件名无效');
+  const abs = path.resolve(root, rel);
+  if (abs !== root && !abs.startsWith(root + path.sep)) throw new Error('文件不在 user_images 内');
+  if (!isReaderDocExt(abs)) throw new Error('不支持的文档格式');
+  if (!fs.existsSync(abs) || !fs.statSync(abs).isFile()) throw new Error('文件不存在');
+  // 防止符号链接把读取范围带到 user_images 外
+  const realRoot = fs.realpathSync(root);
+  const realAbs = fs.realpathSync(abs);
+  if (realAbs !== realRoot && !realAbs.startsWith(realRoot + path.sep)) throw new Error('文件不在 user_images 内');
+  return {
+    root,
+    abs,
+    rel: path.relative(root, abs).split(path.sep).join('/'),
+    ext: path.extname(abs).toLowerCase(),
+    size: fs.statSync(abs).size,
+    mtimeMs: fs.statSync(abs).mtimeMs,
+  };
+}
+
+/** 递归扫描 user_images 里的文档；跳过 voice 子目录、隐藏文件与符号链接。 */
+function listReaderDocs() {
+  const root = getUserImagesDir(dbDir);
+  const out = [];
+  const walk = (dir, depth) => {
+    if (depth > 2) return;
+    let entries = [];
+    try { entries = fs.readdirSync(dir, { withFileTypes: true }); } catch (_) { return; }
+    for (const entry of entries) {
+      if (entry.name.startsWith('.')) continue;
+      if (depth === 0 && entry.name === 'voice') continue;
+      const fp = path.join(dir, entry.name);
+      if (entry.isSymbolicLink()) continue;
+      if (entry.isDirectory()) { walk(fp, depth + 1); continue; }
+      if (!entry.isFile() || !isReaderDocExt(entry.name)) continue;
+      let stat;
+      try { stat = fs.statSync(fp); } catch (_) { continue; }
+      out.push({
+        name: path.relative(root, fp).split(path.sep).join('/'),
+        size: stat.size,
+        mtimeMs: stat.mtimeMs,
+        format: path.extname(entry.name).slice(1).toLowerCase(),
+      });
+    }
+  };
+  walk(root, 0);
+  out.sort((a, b) => b.mtimeMs - a.mtimeMs || a.name.localeCompare(b.name, 'zh'));
+  return out;
+}
+
+/** 同名文件去重：demo.epub → demo (2).epub */
+function uniqueReaderDest(dir, filename) {
+  const ext = path.extname(filename);
+  const base = path.basename(filename, ext);
+  let candidate = path.join(dir, filename);
+  let n = 2;
+  while (fs.existsSync(candidate)) {
+    candidate = path.join(dir, `${base} (${n})${ext}`);
+    n += 1;
+  }
+  return candidate;
+}
+
+// 角色语音离线文件单独落 user_images/voice，避免和用户图库混在一起；
+// 协议与下载 IPC 都必须使用同一个目录。
+function getVoiceDownloadsDir() {
+  if (!dbDir) throw new Error('数据库未初始化');
+  return voiceDownloads.voiceRoot(getUserImagesDir(dbDir));
+}
+
 function getConfigPath() {
   return path.join(app.getPath('userData'), 'config.json');
 }
@@ -400,7 +670,7 @@ function loadConfig() {
 function saveConfig(dir) {
   const p = getConfigPath();
   fs.mkdirSync(path.dirname(p), { recursive: true });
-  fs.writeFileSync(p, JSON.stringify({ dbDir: dir, activeBaseDb }, null, 2));
+  atomicWriteFileSync(p, JSON.stringify({ dbDir: dir, activeBaseDb }, null, 2));
 }
 
 // ── 用户信息文件（存放在数据库文件夹中，独立于数据库文件）──
@@ -409,10 +679,100 @@ function getUserConfigPath() {
   return path.join(dbDir, 'user.json');
 }
 
+const AI_SECRET_ENC_PREFIX = 'safeStorage:v1:'
+
+// AI 供应商的 API Key 不落明文：写盘前用系统安全存储加密，读回时再解密。
+// safeStorage 在 Linux 无 keyring 等环境可能不可用，此时退回明文并留日志，避免直接丢失配置。
+function protectAiSecrets(config) {
+  if (!config || typeof config !== 'object') return config
+  const providers = config.aiSettings && config.aiSettings.providers
+  if (!providers || typeof providers !== 'object' || Array.isArray(providers)) return config
+  const nextProviders = {}
+  let changed = false
+  for (const [id, bucket] of Object.entries(providers)) {
+    if (!bucket || typeof bucket !== 'object' || Array.isArray(bucket)) {
+      nextProviders[id] = bucket
+      continue
+    }
+    const next = { ...bucket }
+    if (Object.prototype.hasOwnProperty.call(next, 'apiKey')) {
+      const key = typeof next.apiKey === 'string' ? next.apiKey : ''
+      delete next.apiKey
+      delete next.apiKeyEnc
+      if (key) {
+        try {
+          if (safeStorage.isEncryptionAvailable()) {
+            next.apiKeyEnc = AI_SECRET_ENC_PREFIX + safeStorage.encryptString(key).toString('base64')
+            changed = true
+          } else {
+            next.apiKey = key
+          }
+        } catch (e) {
+          console.warn('[ai-secrets] encrypt failed:', e.message)
+          next.apiKey = key
+        }
+      } else {
+        changed = true
+      }
+    }
+    nextProviders[id] = next
+  }
+  if (!changed) return config
+  return { ...config, aiSettings: { ...config.aiSettings, providers: nextProviders } }
+}
+
+function revealAiSecrets(config) {
+  if (!config || typeof config !== 'object') return config
+  const providers = config.aiSettings && config.aiSettings.providers
+  if (!providers || typeof providers !== 'object' || Array.isArray(providers)) return config
+  const nextProviders = {}
+  let changed = false
+  for (const [id, bucket] of Object.entries(providers)) {
+    if (!bucket || typeof bucket !== 'object' || Array.isArray(bucket)) {
+      nextProviders[id] = bucket
+      continue
+    }
+    const next = { ...bucket }
+    if (typeof next.apiKeyEnc === 'string' && next.apiKeyEnc.startsWith(AI_SECRET_ENC_PREFIX)) {
+      try {
+        const payload = Buffer.from(next.apiKeyEnc.slice(AI_SECRET_ENC_PREFIX.length), 'base64')
+        next.apiKey = safeStorage.decryptString(payload)
+        delete next.apiKeyEnc
+        delete next.apiKeyEncError
+        changed = true
+      } catch (e) {
+        console.warn('[ai-secrets] decrypt failed:', e.message)
+        next.apiKeyEncError = true
+      }
+    }
+    nextProviders[id] = next
+  }
+  if (!changed) return config
+  return { ...config, aiSettings: { ...config.aiSettings, providers: nextProviders } }
+}
+
+function hasPlaintextAiKey(config) {
+  const providers = config && config.aiSettings && config.aiSettings.providers
+  if (!providers || typeof providers !== 'object') return false
+  return Object.values(providers).some(bucket => (
+    bucket && typeof bucket === 'object' && typeof bucket.apiKey === 'string' && bucket.apiKey.trim()
+  ))
+}
+
 function loadUserConfig() {
   const p = getUserConfigPath();
   if (p && fs.existsSync(p)) {
-    try { return JSON.parse(fs.readFileSync(p, 'utf-8')); } catch (e) {
+    try {
+      const parsed = JSON.parse(fs.readFileSync(p, 'utf-8'));
+      const config = revealAiSecrets(parsed);
+      // 旧版本留下的明文 Key：读到后静默迁移为加密存储。
+      if (hasPlaintextAiKey(parsed) && safeStorage.isEncryptionAvailable()) {
+        // 迁移后的内存对象就是后续读写的唯一来源，避免稍后 loadUserConfig 再读回明文。
+        _userConfigCache = config;
+        saveUserConfig(config);
+      }
+      return config;
+    } catch (e) {
       // JSON 解析失败→备份损坏文件，避免静默丢失用户数据
       console.warn('[user-config] parse error, backing up corrupted user.json:', e.message);
       try { fs.renameSync(p, p + '.corrupted'); } catch (_) {}
@@ -435,10 +795,8 @@ function saveUserConfig(config) {
     const toSave = _userConfigPending
     _userConfigPending = null
     if (toSave) {
-      const tmp = p + '.tmp';
       try {
-        fs.writeFileSync(tmp, JSON.stringify(toSave, null, 2));
-        fs.renameSync(tmp, p);
+        atomicWriteFileSync(p, JSON.stringify(protectAiSecrets(toSave), null, 2));
       } catch (e) { console.warn('[user-config] write failed:', e.message); }
     }
   }, 500)
@@ -458,9 +816,20 @@ function openDb(dir) {
     console.log('[main] created new in-memory db');
   }
   db.exec('PRAGMA foreign_keys = OFF');
+  // 启动时做一次轻量完整性检查：损坏的库尽早暴露，而不是等写回时把坏数据扩散。
+  try {
+    const check = db.exec('PRAGMA quick_check');
+    const result = String(check?.[0]?.values?.[0]?.[0] || 'ok');
+    if (result.toLowerCase() !== 'ok') console.error('[main] base db quick_check failed:', result);
+  } catch (e) { console.warn('[main] base db quick_check error:', e.message); }
   migrateSchema();  // 增量迁移：为已有数据库补全新列
+  ensureEnemyArchive();  // 敌情档案建表 + 空表时导入随包基准数据
   // 尝试打开 user.db（可能不存在）
   openUserDb(dir);
+  // 清理敌情里已失效的标点关联（需要同时看基准库和 user.db 的实例）
+  pruneOrphanEnemyLocationLinks();
+  // 旅记正文库（可选，缺失时留空）
+  openQuestDb(dir);
   return dbPath;
 }
 
@@ -468,17 +837,18 @@ function closeDatabase() {
   if (!db) return;
   if (dbDir) {
     const data = db.export();
-    fs.writeFileSync(getDbPath(dbDir), Buffer.from(data));
+    atomicWriteFileSync(getDbPath(dbDir), Buffer.from(data));
   }
   db.close();
   db = null;
   // 同时关闭 user.db
   closeUserDb();
+  closeQuestDb();
 }
 
 function dbSave() {
   if (db && dbDir) {
-    fs.writeFileSync(getDbPath(dbDir), Buffer.from(db.export()));
+    atomicWriteFileSync(getDbPath(dbDir), Buffer.from(db.export()));
   }
 }
 
@@ -491,6 +861,11 @@ function openUserDb(dir) {
     const buf = fs.readFileSync(dbPath);
     userDb = new SQL.Database(buf);
     console.log('[main] opened existing user.db, size:', buf.length, 'bytes');
+    try {
+      const check = userDb.exec('PRAGMA quick_check');
+      const result = String(check?.[0]?.values?.[0]?.[0] || 'ok');
+      if (result.toLowerCase() !== 'ok') console.error('[main] user.db quick_check failed:', result);
+    } catch (e) { console.warn('[main] user.db quick_check error:', e.message); }
     // 确保 schema 完整（如果之前创建时出错，重新应用）
     ensureUserDbSchema();
   } else {
@@ -528,13 +903,14 @@ function closeUserDb() {
 function userDbSave() {
   if (userDb && dbDir) {
     const data = userDb.export();
-    fs.writeFileSync(getUserDbPath(dbDir), Buffer.from(data));
+    atomicWriteFileSync(getUserDbPath(dbDir), Buffer.from(data));
   }
 }
 
 function ensureUserDbSchema() {
   if (!userDb) return;
   try {
+    ensureCombatTables(userDb);
     // 使用 _user_delta 增量表替代完整表结构
     // 只存储被修改的字段 (table_name, row_id, column_name, new_value)
     userDb.exec(`CREATE TABLE IF NOT EXISTS _user_delta (
@@ -563,6 +939,12 @@ function ensureUserDbSchema() {
     try { userDb.exec('CREATE INDEX IF NOT EXISTS idx_related_source_user ON related_links(source_type, source_id)'); } catch (_) {}
     // 世界树：原神爬取数据归档表
     try { userDb.exec(`CREATE TABLE IF NOT EXISTS genshin_accounts (uid TEXT PRIMARY KEY, server TEXT NOT NULL, data_json TEXT NOT NULL, nickname TEXT, level INTEGER, avatar_url TEXT, updated_at TEXT DEFAULT (datetime('now','localtime')))`); } catch (_) {}
+    // GOOD 数据快照（GGScanner / yas 抓包或 OCR 导出）：原文保存，映射为派生视图
+    try { userDb.exec(`CREATE TABLE IF NOT EXISTS good_snapshots (id TEXT PRIMARY KEY, uid TEXT, source TEXT, text TEXT NOT NULL, stats TEXT, captured_at INTEGER, capture_started_at INTEGER, elapsed_ms INTEGER, created_at TEXT DEFAULT (datetime('now','localtime')))`); } catch (_) {}
+    try { userDb.exec('CREATE INDEX IF NOT EXISTS idx_good_snapshots_uid ON good_snapshots(uid, created_at DESC)'); } catch (_) {}
+    for (const col of ['captured_at INTEGER', 'capture_started_at INTEGER', 'elapsed_ms INTEGER']) {
+      try { userDb.exec(`ALTER TABLE good_snapshots ADD COLUMN ${col}`); } catch (_) {}
+    }
     // 祈愿数据表
     try { userDb.exec(`CREATE TABLE IF NOT EXISTS gacha_archives (uid TEXT PRIMARY KEY, server TEXT NOT NULL, nickname TEXT, updated_at TEXT DEFAULT (datetime('now','localtime')))`); } catch (_) {}
     try { userDb.exec(`CREATE TABLE IF NOT EXISTS gacha_items (id TEXT NOT NULL, uid TEXT NOT NULL, gacha_type INTEGER NOT NULL, item_id TEXT, count INTEGER, time TEXT NOT NULL, name TEXT NOT NULL, lang TEXT, item_type TEXT, rank_type INTEGER, PRIMARY KEY (id, uid))`); } catch (_) {}
@@ -578,8 +960,36 @@ function ensureUserDbSchema() {
     try { userDb.exec(`CREATE TABLE IF NOT EXISTS wish_analysis_plans (id TEXT PRIMARY KEY, data_json TEXT NOT NULL, created_at TEXT DEFAULT (datetime('now','localtime')), updated_at TEXT DEFAULT (datetime('now','localtime')))`); } catch (_) {}
     // 希穆兰卡（祈愿模拟器）：多存档表。data_json 含祈愿方案 + 剩余资源 + 抽取历史 + 保底状态
     try { userDb.exec(`CREATE TABLE IF NOT EXISTS wish_sim_archives (id TEXT PRIMARY KEY, name TEXT NOT NULL DEFAULT '未命名存档', data_json TEXT NOT NULL, created_at TEXT DEFAULT (datetime('now','localtime')), updated_at TEXT DEFAULT (datetime('now','localtime')))`); } catch (_) {}
+    // 神区话鉴：夯拉排行存档 + 自定义物品全局库
+    //   · 排行存档 data_json：可选范围 / 排行板 / 外观选择 / 版式；cover_json 为存档库缩略图快照
+    //   · 自定义物品只存名称与 user_images 文件名（图片文件本身由 import-user-image 复制）
+    try { userDb.exec(`CREATE TABLE IF NOT EXISTS shenqu_archives (id TEXT PRIMARY KEY, name TEXT NOT NULL DEFAULT '未命名话鉴', data_json TEXT NOT NULL, cover_json TEXT, created_at TEXT DEFAULT (datetime('now','localtime')), updated_at TEXT DEFAULT (datetime('now','localtime')))`); } catch (_) {}
+    try { userDb.exec(`CREATE TABLE IF NOT EXISTS shenqu_custom_items (id TEXT PRIMARY KEY, name TEXT NOT NULL, image TEXT, created_at TEXT DEFAULT (datetime('now','localtime')), updated_at TEXT DEFAULT (datetime('now','localtime')))`); } catch (_) {}
     // 世界树 · 圣遗物练度分析：每个角色的有效副词条组合与权重（按米游社角色ID）
     try { userDb.exec(`CREATE TABLE IF NOT EXISTS worldtree_build_configs (character_id INTEGER PRIMARY KEY, effective_subs TEXT NOT NULL, weights TEXT NOT NULL, updated_at TEXT DEFAULT (datetime('now','localtime')))`); } catch (_) {}
+    // 世界树 · 圣遗物分配方案（含实战分析配置）；按账号 UID + 角色 ID 存 user.db，
+    // 避免非开发者模式往 settings 表写数据时受 _user_delta 的数字 row_id 限制而丢失。
+    try { userDb.exec(`CREATE TABLE IF NOT EXISTS worldtree_artifact_plans (
+      account_uid TEXT NOT NULL,
+      character_id INTEGER NOT NULL,
+      plans_json TEXT NOT NULL,
+      updated_at TEXT DEFAULT (datetime('now','localtime')),
+      PRIMARY KEY (account_uid, character_id)
+    )`); } catch (_) {}
+    // 提瓦特实战分析局：同角色多套配装（角色基础值 / 武器 / 5 件圣遗物 / 面板微调 / 分析配置）
+    try { userDb.exec(`CREATE TABLE IF NOT EXISTS combat_lab_loadouts (
+      id TEXT PRIMARY KEY,
+      character_id INTEGER,
+      character_name TEXT,
+      name TEXT NOT NULL,
+      data_json TEXT NOT NULL,
+      created_at TEXT DEFAULT (datetime('now','localtime')),
+      updated_at TEXT DEFAULT (datetime('now','localtime'))
+    )`); } catch (_) {}
+    try { userDb.exec('CREATE INDEX IF NOT EXISTS idx_combat_lab_loadouts_char ON combat_lab_loadouts(character_id)'); } catch (_) {}
+    // 养成计算器：每个角色/武器一份计算状态（进度条区间 + 已有材料 + 合成加成选人）
+    // entity_key 形如 char_10000046 / weapon_13501 / ui（ui 存全局偏好与上次打开的实体）
+    try { userDb.exec(`CREATE TABLE IF NOT EXISTS traincalc_states (entity_key TEXT PRIMARY KEY, data_json TEXT NOT NULL, updated_at TEXT DEFAULT (datetime('now','localtime')))`); } catch (_) {}
     // AI 助手：会话记录（对话消息存于 data_json）
     try { userDb.exec(`CREATE TABLE IF NOT EXISTS ai_conversations (
       id TEXT PRIMARY KEY,
@@ -602,6 +1012,12 @@ function ensureUserDbSchema() {
       created_by_dev INTEGER DEFAULT 0,
       created_at TEXT DEFAULT (datetime('now','localtime'))
     )`); } catch (_) {}
+    // 老 user.db 兼容：后续版本给 map_marker_placements 补过 sort_order
+    for (const [col, ddl] of [
+      ['sort_order', 'INTEGER DEFAULT 0'],
+    ]) {
+      try { userDb.exec(`ALTER TABLE map_marker_placements ADD COLUMN ${col} ${ddl}`); } catch (_) {}
+    }
     // 标点模板存根表（用于支持 LEFT JOIN 查询，无种子数据）
     try { userDb.exec(`CREATE TABLE IF NOT EXISTS map_markers (
       id TEXT PRIMARY KEY,
@@ -764,6 +1180,18 @@ function _extractTableName(sql) {
   const deleteMatch = trimmed.match(/^\s*DELETE\s+FROM\s+['"`]?(\w+)['"`]?\s/i);
   if (deleteMatch) return deleteMatch[1];
   return null;
+}
+
+// 判断某个库连接里是否存在指定的表 / 视图
+function _sqliteHasTable(targetDb, tableName) {
+  if (!targetDb || !tableName) return false;
+  try {
+    const safe = String(tableName).replace(/'/g, "''");
+    const result = targetDb.exec(`SELECT 1 FROM sqlite_master WHERE type IN ('table','view') AND name = '${safe}' LIMIT 1`);
+    return !!(result.length && result[0].values && result[0].values.length);
+  } catch (_) {
+    return false;
+  }
 }
 
 // 从 SQL 中提取所有表名（包括 JOIN 的表）
@@ -1117,12 +1545,1676 @@ function dbExec(sql) {
 }
 
 // ── 数据库 Schema 迁移（增量更新已有数据库）──
-function migrateSchema() {
+
+// 实战分析 v2：增减益包 / 测试组合表。基准库与 user.db 使用同一结构；
+// 基准库中的包作为只读分发内容，开发者模式下可整系列转入/转出。
+// 测试组合按 character_id 绑定被分析角色，工作台只读当前角色的组合。
+function ensureCombatTables(targetDb) {
+  if (!targetDb) return;
+  const statements = [
+    `CREATE TABLE IF NOT EXISTS combat_buff_packages (
+      id TEXT PRIMARY KEY,
+      series_id TEXT NOT NULL,
+      name TEXT NOT NULL,
+      owner_type TEXT NOT NULL DEFAULT 'other',
+      owner_key TEXT,
+      owner_name TEXT,
+      owner_image TEXT,
+      config_json TEXT NOT NULL DEFAULT '{}',
+      base_variant INTEGER DEFAULT 0,
+      data_json TEXT NOT NULL,
+      created_at TEXT DEFAULT (datetime('now','localtime')),
+      updated_at TEXT DEFAULT (datetime('now','localtime'))
+    )`,
+    `CREATE INDEX IF NOT EXISTS idx_combat_pkg_series ON combat_buff_packages(series_id)`,
+    `CREATE TABLE IF NOT EXISTS combat_test_combinations (
+      id TEXT PRIMARY KEY,
+      character_id INTEGER,
+      character_name TEXT,
+      name TEXT NOT NULL,
+      data_json TEXT NOT NULL,
+      created_at TEXT DEFAULT (datetime('now','localtime')),
+      updated_at TEXT DEFAULT (datetime('now','localtime'))
+    )`,
+    `CREATE INDEX IF NOT EXISTS idx_combat_combo_char ON combat_test_combinations(character_id)`,
+  ];
+  for (const sql of statements) {
+    try { targetDb.exec(sql); } catch (e) { console.warn('[combat] ensure table failed:', e.message); }
+  }
+}
+
+// ═══════════════════════════════════════════════════════════
+// 北陆图书馆 / 角色语音：建表 + 内置基准数据自动补齐
+//
+// 这两块内容只存在于基准库（db），不属于 user.db 的字段级增量：
+//   · 词条正文是开发者分发的内容，非开发者模式只读；
+//   · 同步按钮由主进程再次校验 devMode，不能靠前端禁用绕过。
+// 老版本升级时 migrateSchema 会补表；表为空则从随包 JSON 灌入基准内容，
+// 这样用户升级后无需手动点「同步」就能看到智库。
+// ═══════════════════════════════════════════════════════════
+
+function electronAssetDirs() {
+  return [
+    path.join(process.resourcesPath || '', 'app.asar.unpacked', 'electron'),
+    path.join(__dirname, '..', 'electron'),
+    path.join(__dirname),
+  ]
+}
+
+/** 读取随包分发的 JSON；找不到时返回 null（不阻断启动） */
+function readBundledJson(filename) {
+  for (const dir of electronAssetDirs()) {
+    const fp = path.join(dir, filename);
+    if (!fs.existsSync(fp)) continue;
+    try { return JSON.parse(fs.readFileSync(fp, 'utf8')); } catch (e) {
+      console.warn(`[bundled] ${filename} 解析失败:`, e.message);
+    }
+  }
+  return null;
+}
+
+
+// ═══════════════════════════════════════════════════════════
+// 敌情档案：建表 + 随包基准数据
+//
+// 数据分工（详见 electron/enemy-crawl.cjs）：
+//   · 大世界敌人（alioth）是主档案，属性/抗性/机制都以常规版本为准；
+//   · 深境螺旋 / 幻想真境剧诗 / 幽境危战只写 enemy_appearances，
+//     作为同一敌人的「挑战版本出场」附加信息；
+//   · 摹忆中枢地图标点写 enemy_locations，保留坐标与 tooltip 原文。
+// 表为空时从 electron/enemy-archive.json 灌入，之后由页面里的
+// 「更新档案」按钮（开发者模式）走 crawl-enemies 增量刷新。
+// ═══════════════════════════════════════════════════════════
+
+function ensureEnemyTables() {
+  dbRun(`CREATE TABLE IF NOT EXISTS enemy_archive (
+    id TEXT PRIMARY KEY,
+    source TEXT DEFAULT 'alioth',
+    alioth_id INTEGER,
+    name_zh TEXT NOT NULL,
+    name_en TEXT,
+    title TEXT,
+    category TEXT,
+    subgroup TEXT,
+    element TEXT,
+    hp REAL,
+    hp_curve INTEGER,
+    atk REAL,
+    atk_curve INTEGER,
+    res_base TEXT,
+    res_states TEXT,
+    immune TEXT,
+    icon TEXT,
+    codex TEXT,
+    image_url TEXT,
+    local_image TEXT,
+    description TEXT,
+    guide TEXT,
+    tutorial TEXT,
+    summon TEXT,
+    drops TEXT,
+    map_kind TEXT,
+    base_id TEXT,
+    is_variant INTEGER DEFAULT 0,
+    sort_order INTEGER DEFAULT 0,
+    updated_at TEXT DEFAULT (datetime('now', 'localtime'))
+  )`);
+  dbRun('CREATE INDEX IF NOT EXISTS idx_enemy_archive_category ON enemy_archive(category, sort_order)');
+  dbRun('CREATE INDEX IF NOT EXISTS idx_enemy_archive_name ON enemy_archive(name_zh)');
+  dbRun(`CREATE TABLE IF NOT EXISTS enemy_appearances (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    enemy_id TEXT NOT NULL,
+    enemy_name TEXT,
+    mode TEXT NOT NULL,
+    phase TEXT,
+    version TEXT,
+    period TEXT,
+    location TEXT,
+    hp TEXT,
+    level TEXT,
+    note TEXT,
+    variant_json TEXT,
+    challenge_id INTEGER,
+    sort_order INTEGER DEFAULT 0
+  )`);
+  try {
+    const appCols = dbAll('PRAGMA table_info(enemy_appearances)', []);
+    if (!appCols.some(c => c.name === 'variant_json')) {
+      dbRun('ALTER TABLE enemy_appearances ADD COLUMN variant_json TEXT');
+    }
+    const monCols = dbAll('PRAGMA table_info(enemy_archive)', []);
+    if (!monCols.some(c => c.name === 'base_id')) dbRun('ALTER TABLE enemy_archive ADD COLUMN base_id TEXT');
+    if (!monCols.some(c => c.name === 'is_variant')) dbRun('ALTER TABLE enemy_archive ADD COLUMN is_variant INTEGER DEFAULT 0');
+  } catch (e) {
+    console.warn('[enemies] enemy_archive/appearances 迁移失败:', e.message);
+  }
+  dbRun('CREATE INDEX IF NOT EXISTS idx_enemy_appearances_enemy ON enemy_appearances(enemy_id, mode, sort_order)');
+  dbRun('CREATE INDEX IF NOT EXISTS idx_enemy_appearances_mode ON enemy_appearances(mode, version)');
+  dbRun('CREATE INDEX IF NOT EXISTS idx_enemy_appearances_challenge ON enemy_appearances(challenge_id)');
+  dbRun(`CREATE TABLE IF NOT EXISTS enemy_locations (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    enemy_id TEXT NOT NULL,
+    placement_id TEXT,
+    map_id TEXT,
+    map_name TEXT,
+    world_x REAL,
+    world_y REAL,
+    kind TEXT,
+    tooltip_title TEXT,
+    tooltip_body TEXT,
+    world_hp TEXT,
+    res_note TEXT,
+    achievements TEXT,
+    image TEXT
+  )`);
+  dbRun('CREATE INDEX IF NOT EXISTS idx_enemy_locations_enemy ON enemy_locations(enemy_id, kind)');
+  dbRun('CREATE INDEX IF NOT EXISTS idx_enemy_locations_placement ON enemy_locations(placement_id)');
+  dbRun('CREATE TABLE IF NOT EXISTS enemy_archive_meta (key TEXT PRIMARY KEY, value TEXT)');
+  dbRun(`CREATE TABLE IF NOT EXISTS enemy_overrides (
+    enemy_id TEXT PRIMARY KEY,
+    patch_json TEXT NOT NULL DEFAULT '{}',
+    updated_at TEXT DEFAULT (datetime('now', 'localtime'))
+  )`);
+  dbRun(`CREATE TABLE IF NOT EXISTS enemy_manual_locations (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    enemy_id TEXT NOT NULL,
+    placement_id TEXT NOT NULL,
+    note TEXT,
+    sort_order INTEGER DEFAULT 0,
+    created_at TEXT DEFAULT (datetime('now', 'localtime')),
+    UNIQUE(enemy_id, placement_id)
+  )`);
+  dbRun('CREATE INDEX IF NOT EXISTS idx_enemy_manual_locations_enemy ON enemy_manual_locations(enemy_id, sort_order)');
+  dbRun('CREATE INDEX IF NOT EXISTS idx_enemy_manual_locations_placement ON enemy_manual_locations(placement_id)');
+}
+
+function writeEnemyArchive(seed) {
+  const monStmt = db.prepare(`INSERT OR REPLACE INTO enemy_archive
+    (id, source, alioth_id, name_zh, name_en, title, category, subgroup, element,
+     hp, hp_curve, atk, atk_curve, res_base, res_states, immune, icon, codex,
+     image_url, local_image, description, guide, tutorial, summon, drops, map_kind,
+     base_id, is_variant, sort_order, updated_at)
+    VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,datetime('now','localtime'))`);
+  for (const m of seed.monsters || []) {
+    monStmt.run([
+      m.id, m.source || 'alioth', m.alioth_id ?? null, m.name_zh || '', m.name_en || null,
+      m.title || null, m.category || null, m.subgroup || null, m.element || null,
+      m.hp ?? null, m.hp_curve ?? null, m.atk ?? null, m.atk_curve ?? null,
+      JSON.stringify(m.res_base || []), JSON.stringify(m.res_states || []),
+      JSON.stringify(m.immune || []), m.icon || null, m.codex || null,
+      m.image_url || null, m.local_image || null, m.description || null,
+      m.guide ? JSON.stringify(m.guide) : null,
+      JSON.stringify(m.tutorial || []), JSON.stringify(m.summon || []),
+      JSON.stringify(m.drops || []), m.map_kind || null,
+      m.base_id ?? null, Number(m.is_variant) || 0, Number(m.sort_order) || 0,
+    ]);
+  }
+  monStmt.free();
+
+  const appStmt = db.prepare(`INSERT INTO enemy_appearances
+    (enemy_id, enemy_name, mode, phase, version, period, location, hp, level, note, variant_json, challenge_id, sort_order)
+    VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)`);
+  for (const a of seed.appearances || []) {
+    appStmt.run([
+      a.enemy_id || '', a.enemy_name || null, a.mode || 'spiral_abyss', a.phase || null,
+      a.version || null, a.period || null, a.location || null, a.hp || null,
+      a.level || null, a.note || null, a.variant ? JSON.stringify(a.variant) : null,
+      a.challenge_id ?? null, Number(a.sort_order) || 0,
+    ]);
+  }
+  appStmt.free();
+
+  const locStmt = db.prepare(`INSERT INTO enemy_locations
+    (enemy_id, placement_id, map_id, map_name, world_x, world_y, kind, tooltip_title,
+     tooltip_body, world_hp, res_note, achievements, image)
+    VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)`);
+  for (const l of seed.locations || []) {
+    locStmt.run([
+      l.enemy_id || '', l.placement_id || null, l.map_id || null, l.map_name || null,
+      l.world_x ?? null, l.world_y ?? null, l.kind || null, l.tooltip_title || null,
+      l.tooltip_body || null, JSON.stringify(l.world_hp || []), l.res_note || null,
+      JSON.stringify(l.achievements || []), l.image || null,
+    ]);
+  }
+  locStmt.free();
+  const meta = seed.meta || {};
+  const setMeta = db.prepare('INSERT OR REPLACE INTO enemy_archive_meta (key, value) VALUES (?, ?)');
+  setMeta.run(['archive_rev', String(meta.generated_at || new Date().toISOString())]);
+  setMeta.run(['archive_version', String(meta.version || '')]);
+  setMeta.free();
+}
+
+function ensureEnemyArchive() {
+  const ok = ensureEnemyArchiveSeed();
+  if (ok) maintainChallengeEnemyData();
+  return ok;
+}
+
+function ensureEnemyArchiveSeed() {
+  if (!db) return false;
+  try {
+    ensureEnemyTables();
+    const count = Number(dbAll('SELECT COUNT(*) AS n FROM enemy_archive', [])[0]?.n || 0);
+    const seed = readBundledJson('enemy-archive.json');
+    const seedRev = String(seed?.meta?.generated_at || '');
+    let dbRev = '';
+    try { dbRev = String(dbAll("SELECT value FROM enemy_archive_meta WHERE key = 'archive_rev'", [])[0]?.value || ''); } catch (_) {}
+    // 随包快照比库里的更新（或旧库没有版本标记）才重导；用户刚爬到的较新数据不会被覆盖。
+    if (count > 0 && (!seedRev || (dbRev && dbRev >= seedRev))) return true;
+    if (!seed || !Array.isArray(seed.monsters)) {
+      console.warn('[enemies] enemy-archive.json 缺失或格式错误，跳过内置档案');
+      return false;
+    }
+    dbRun('BEGIN');
+    try {
+      dbRun('DELETE FROM enemy_archive');
+      dbRun('DELETE FROM enemy_appearances');
+      dbRun('DELETE FROM enemy_locations');
+      writeEnemyArchive(seed);
+      dbRun('COMMIT');
+    } catch (e) {
+      try { dbRun('ROLLBACK'); } catch (_) {}
+      throw e;
+    }
+    const variantCount = seed.monsters.filter(m => Number(m.is_variant)).length;
+    console.log(`[enemies] 内置敌情档案已导入：${seed.monsters.length} 条（${seed.monsters.length - variantCount} 基础 + ${variantCount} 变体）/ ${(seed.appearances || []).length} 条出场 / ${(seed.locations || []).length} 处标点`);
+    return true;
+  } catch (e) {
+    console.warn('[enemies] 建表/导入失败:', e.message);
+    return false;
+  }
+}
+
+// 去掉旧字符串里的 HP 尾巴（"名字 Lv.95 / HP: 890.492" → "名字 Lv.95"），
+// 对象格式则去掉 hp 字段；note 里的护盾 {"HP":…} 不受影响。
+function stripStoredHpFromRefs(raw) {
+  let list;
+  try { list = JSON.parse(raw || '[]'); } catch (_) { return raw; }
+  if (!Array.isArray(list)) return raw;
+  let changed = false;
+  const next = list.map(item => {
+    if (item && typeof item === 'object') {
+      if (!Object.prototype.hasOwnProperty.call(item, 'hp')) return item;
+      const { hp, ...rest } = item;
+      changed = true;
+      return rest;
+    }
+    if (typeof item !== 'string') return item;
+    const cleaned = item
+      .replace(/\s*\/?\s*HP\s*[:：]?\s*[\d.,]+/gi, '')
+      .replace(/\s+/g, ' ')
+      .trim();
+    if (cleaned !== item) changed = true;
+    return cleaned;
+  });
+  return changed ? JSON.stringify(next) : raw;
+}
+
+// 未开期数且没有玉璃出场记录时，深渊血量只可能来自 nanoka 测试服默认值，清掉不展示。
+// 一次性迁移，避免每次启动都删用户后来手工填的血量。
+function pruneUntrustedAbyssHp() {
+  let done = false;
+  try {
+    done = !!dbAll("SELECT value FROM enemy_archive_meta WHERE key = 'abyss_hp_prune_v1'", [])[0]?.value;
+  } catch (_) {}
+  if (done) return false;
+  const rows = dbAll(`SELECT c.id FROM challenges c
+    WHERE c.type = 'spiral_abyss'
+      AND c.start_date IS NOT NULL
+      AND date(replace(c.start_date, '/', '-')) > date('now', 'localtime')
+      AND NOT EXISTS (SELECT 1 FROM enemy_appearances a WHERE a.challenge_id = c.id)`, []);
+  let cleaned = 0;
+  for (const row of rows) {
+    const floors = dbAll('SELECT id, enemies_data FROM spiral_abyss_floors WHERE challenge_id = ?', [row.id]);
+    for (const floor of floors) {
+      const next = stripStoredHpFromRefs(floor.enemies_data);
+      if (next !== floor.enemies_data) {
+        dbRun('UPDATE spiral_abyss_floors SET enemies_data = ? WHERE id = ?', [next, floor.id]);
+        cleaned++;
+      }
+    }
+  }
+  dbRun("INSERT OR REPLACE INTO enemy_archive_meta (key, value) VALUES ('abyss_hp_prune_v1', ?)", [new Date().toISOString()]);
+  if (cleaned) console.log(`[enemies] 已清理 ${cleaned} 条无玉璃来源的深渊血量（nanoka 测试服默认值不可信）`);
+  return true;
+}
+
+// 启动时维护挑战敌情数据：
+// 1) 深渊出场记录按起止日期重挂 challenge_id（同版本两期不能用 version 猜）；
+// 2) 清理不可信的深渊 HP。
+function maintainChallengeEnemyData() {
   if (!db) return;
   try {
+    const hasChallenges = dbAll("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'challenges'", []).length > 0;
+    if (!hasChallenges) return;
+    const challenges = dbAll('SELECT id, type, version, start_date, end_date FROM challenges', []);
+    if (!challenges.length) return;
+    const matchChallenge = enemyCrawl.buildChallengeMatcher(challenges);
+    const rows = dbAll("SELECT id, mode, version, period, challenge_id FROM enemy_appearances WHERE mode = 'spiral_abyss'", []);
+    let remapped = 0;
+    for (const row of rows) {
+      const target = matchChallenge(row.mode, row.version, row.period);
+      if (target != null && String(target) !== String(row.challenge_id ?? '')) {
+        dbRun('UPDATE enemy_appearances SET challenge_id = ? WHERE id = ?', [target, row.id]);
+        remapped++;
+      }
+    }
+    if (remapped) console.log(`[enemies] 深渊出场记录按日期重挂：${remapped} 条`);
+    const pruned = pruneUntrustedAbyssHp();
+    if (remapped || pruned) {
+      try { dbSave(); } catch (e) { console.warn('[enemies] 维护结果落盘失败:', e.message); }
+    }
+  } catch (e) {
+    console.warn('[enemies] 维护挑战敌情数据失败:', e.message);
+  }
+}
+
+function createNorthlandTables() {
+  dbRun(`CREATE TABLE IF NOT EXISTS northland_entries (
+    entry_key TEXT PRIMARY KEY,
+    parent_key TEXT,
+    level INTEGER NOT NULL DEFAULT 1,
+    title TEXT NOT NULL,
+    subtitle TEXT,
+    path TEXT NOT NULL,
+    content TEXT,
+    summary TEXT,
+    sort_order INTEGER NOT NULL DEFAULT 0,
+    anchor TEXT,
+    source_url TEXT,
+    updated_at TEXT DEFAULT (datetime('now','localtime'))
+  )`);
+  dbRun('CREATE INDEX IF NOT EXISTS idx_northland_parent ON northland_entries(parent_key, sort_order)');
+  dbRun('CREATE INDEX IF NOT EXISTS idx_northland_level ON northland_entries(level, sort_order)');
+  dbRun(`CREATE TABLE IF NOT EXISTS northland_meta (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    source_page TEXT,
+    source_url TEXT,
+    revision TEXT,
+    entry_count INTEGER DEFAULT 0,
+    intro TEXT,
+    last_synced_at TEXT,
+    seed_version INTEGER DEFAULT 0
+  )`);
+  // 老库补列：内置种子版本，用于只修正旧版「详见词条」占位
+  try {
+    const metaCols = dbAll('PRAGMA table_info(northland_meta)', []);
+    if (metaCols.length > 0 && !metaCols.some(col => col.name === 'seed_version')) {
+      dbRun('ALTER TABLE northland_meta ADD COLUMN seed_version INTEGER DEFAULT 0');
+    }
+  } catch (e) { console.warn('[northland] add seed_version failed:', e.message); }
+}
+
+function insertNorthlandEntries(entries) {
+  const stmt = db.prepare(`INSERT OR REPLACE INTO northland_entries
+    (entry_key, parent_key, level, title, subtitle, path, content, summary, sort_order, anchor, source_url, updated_at)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, datetime('now','localtime'))`);
+  try {
+    for (const entry of entries || []) {
+      if (!entry || !entry.key) continue;
+      stmt.run([
+        entry.key, entry.parent_key || '', Number(entry.level) || 1, entry.title || '',
+        entry.subtitle || '', entry.path || entry.title || '', entry.content || '',
+        entry.summary || '', Number(entry.sort_order) || 0, entry.anchor || '',
+        entry.source_url || northlandCrawl.PAGE_URL,
+      ]);
+    }
+  } finally {
+    stmt.free();
+  }
+}
+
+/** 判断正文是否还停留在 {{#section-h}} / 指针句未展开的占位 */
+function hasUnresolvedNorthlandRef(content) {
+  return northlandCrawl.hasUnresolvedNorthlandPointer(content);
+}
+
+/**
+ * 只修正旧版内置种子里「转写未展开」的条目，不覆盖开发者同步/手工更新的其它正文。
+ * 返回实际修正的条数。
+ */
+function repairNorthlandFromBundledSeed(seed, seedVersion) {
+  const existingRows = dbAll('SELECT entry_key, content FROM northland_entries', []);
+  const existingByKey = new Map(existingRows.map(row => [row.entry_key, row]));
+  let changed = 0;
+
+  db.exec('BEGIN');
+  try {
+    for (const entry of seed.entries || []) {
+      if (!entry || !entry.key) continue;
+      const current = existingByKey.get(entry.key);
+      if (!current) {
+        insertNorthlandEntries([entry]);
+        changed++;
+        continue;
+      }
+      const currentContent = String(current.content || '');
+      const nextContent = String(entry.content || '');
+      const currentUnresolved = hasUnresolvedNorthlandRef(currentContent);
+      const nextUnresolved = hasUnresolvedNorthlandRef(nextContent);
+      const grew = nextContent.length > currentContent.length + 40;
+      const needsRepair =
+        (!currentContent.trim() && nextContent.trim()) ||
+        // 指针句已展开成正文：旧正文有指针、新种子里没有了
+        (currentUnresolved && !nextUnresolved && grew) ||
+        // 旧正文只是很短的一句占位（如「详见至冬」）：只要新种子明显更完整就替换
+        (currentUnresolved && currentContent.trim().length < 60 && grew);
+      if (!needsRepair) continue;
+      dbRun(
+        `UPDATE northland_entries
+            SET content = ?, summary = ?, updated_at = datetime('now','localtime')
+          WHERE entry_key = ?`,
+        [nextContent, entry.summary || '', entry.key],
+      );
+      changed++;
+    }
+
+    const meta = dbAll('SELECT id FROM northland_meta WHERE id = 1', [])[0];
+    if (meta) {
+      dbRun('UPDATE northland_meta SET seed_version = ? WHERE id = 1', [seedVersion]);
+    } else {
+      dbRun(
+        `INSERT INTO northland_meta (id, source_page, source_url, revision, entry_count, intro, last_synced_at, seed_version)
+         VALUES (1, ?, ?, ?, ?, ?, ?, ?)`,
+        [
+          seed.source?.page || northlandCrawl.PAGE_TITLE,
+          seed.source?.url || northlandCrawl.PAGE_URL,
+          seed.source?.revid || '',
+          seed.entries?.length || 0,
+          seed.intro || '',
+          seed.generated_at || '',
+          seedVersion,
+        ],
+      );
+    }
+    db.exec('COMMIT');
+    return changed;
+  } catch (e) {
+    try { db.exec('ROLLBACK'); } catch (_) {}
+    throw e;
+  }
+}
+
+/** 北陆图书馆：建表；空库导入内置词条，版本升级时修正旧版未展开的转写 */
+function ensureNorthlandLibrary() {
+  createNorthlandTables();
+  const seed = readBundledJson('northland-seed.json');
+  const existing = dbAll('SELECT COUNT(*) AS cnt FROM northland_entries', [])[0]?.cnt || 0;
+
+  if (existing === 0) {
+    if (!seed || !Array.isArray(seed.entries) || seed.entries.length === 0) return false;
+    const seedVersion = Number(seed.seed_version) || 0;
+    db.exec('BEGIN');
+    try {
+      insertNorthlandEntries(seed.entries);
+      dbRun(
+        `INSERT OR REPLACE INTO northland_meta (id, source_page, source_url, revision, entry_count, intro, last_synced_at, seed_version)
+         VALUES (1, ?, ?, ?, ?, ?, ?, ?)`,
+        [
+          seed.source?.page || northlandCrawl.PAGE_TITLE,
+          seed.source?.url || northlandCrawl.PAGE_URL,
+          seed.source?.revid || '',
+          seed.entries.length,
+          seed.intro || '',
+          seed.generated_at || '',
+          seedVersion,
+        ],
+      );
+      db.exec('COMMIT');
+      console.log(`[northland] 内置基准词条已导入：${seed.entries.length} 条（种子 v${seedVersion}）`);
+      return true;
+    } catch (e) {
+      try { db.exec('ROLLBACK'); } catch (_) {}
+      console.warn('[northland] 内置词条导入失败:', e.message);
+      return false;
+    }
+  }
+
+  if (!seed || !Array.isArray(seed.entries) || seed.entries.length === 0) return false;
+  const seedVersion = Number(seed.seed_version) || 0;
+  const meta = dbAll('SELECT seed_version FROM northland_meta WHERE id = 1', [])[0];
+  const appliedVersion = Number(meta?.seed_version) || 0;
+  if (seedVersion <= appliedVersion) return false;
+
+  try {
+    const changed = repairNorthlandFromBundledSeed(seed, seedVersion);
+    console.log(`[northland] 内置种子 v${appliedVersion} → v${seedVersion}：修正未展开转写 ${changed} 条`);
+    return true;
+  } catch (e) {
+    console.warn('[northland] 内置种子修正失败:', e.message);
+    return false;
+  }
+}
+
+
+// ─────────────────────────────────────────────────────────────
+// 智慧宫 · 日月全事：内置离线快照 + 开发者模式在线同步
+// 数据源：genshinlore.makotowu.cn（VitePress 静态站）
+// ─────────────────────────────────────────────────────────────
+function createWisehallTables() {
+  dbRun(`CREATE TABLE IF NOT EXISTS wisehall_pages (
+    page_key TEXT PRIMARY KEY,
+    module TEXT NOT NULL DEFAULT '',
+    kind TEXT DEFAULT '',
+    title TEXT NOT NULL,
+    subtitle TEXT,
+    nation TEXT,
+    icon TEXT,
+    order_index INTEGER NOT NULL DEFAULT 0,
+    summary TEXT,
+    source_url TEXT,
+    word_count INTEGER NOT NULL DEFAULT 0,
+    section_count INTEGER NOT NULL DEFAULT 0,
+    footnote_count INTEGER NOT NULL DEFAULT 0,
+    updated_at TEXT DEFAULT (datetime('now', 'localtime'))
+  )`);
+  dbRun('CREATE INDEX IF NOT EXISTS idx_wisehall_pages_module ON wisehall_pages(module, order_index)');
+
+  dbRun(`CREATE TABLE IF NOT EXISTS wisehall_sections (
+    section_key TEXT PRIMARY KEY,
+    page_key TEXT NOT NULL,
+    parent_key TEXT,
+    level INTEGER NOT NULL DEFAULT 1,
+    title TEXT,
+    anchor TEXT,
+    content TEXT,
+    summary TEXT,
+    sort_order INTEGER NOT NULL DEFAULT 0,
+    word_count INTEGER NOT NULL DEFAULT 0
+  )`);
+  dbRun('CREATE INDEX IF NOT EXISTS idx_wisehall_sections_page ON wisehall_sections(page_key, sort_order)');
+
+  dbRun(`CREATE TABLE IF NOT EXISTS wisehall_footnotes (
+    page_key TEXT NOT NULL,
+    n INTEGER NOT NULL,
+    text TEXT,
+    PRIMARY KEY (page_key, n)
+  )`);
+
+  dbRun(`CREATE TABLE IF NOT EXISTS wisehall_timeline (
+    row_index INTEGER NOT NULL,
+    col_start INTEGER NOT NULL,
+    colspan INTEGER NOT NULL DEFAULT 1,
+    nation TEXT,
+    period TEXT,
+    period_span INTEGER NOT NULL DEFAULT 1,
+    subperiod TEXT,
+    heading TEXT,
+    items_json TEXT DEFAULT '[]',
+    empty INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (row_index, col_start)
+  )`);
+  dbRun('CREATE INDEX IF NOT EXISTS idx_wisehall_timeline_nation ON wisehall_timeline(nation, row_index)');
+
+  dbRun(`CREATE TABLE IF NOT EXISTS wisehall_meta (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    site_title TEXT,
+    source_url TEXT,
+    canonical TEXT,
+    fetched_at TEXT,
+    seed_version INTEGER NOT NULL DEFAULT 0,
+    nations_json TEXT DEFAULT '[]',
+    topics_json TEXT DEFAULT '[]',
+    timeline_columns_json TEXT DEFAULT '[]',
+    periods_json TEXT DEFAULT '[]',
+    last_synced_at TEXT,
+    page_count INTEGER NOT NULL DEFAULT 0,
+    section_count INTEGER NOT NULL DEFAULT 0,
+    source_kind TEXT NOT NULL DEFAULT 'seed'
+  )`);
+}
+
+/** 把一份日月全事种子写进五张表（调用方负责事务与清表） */
+function insertWisehallSeed(seed, options = {}) {
+  const seedVersion = Number(options.seedVersion != null ? options.seedVersion : seed.seed_version) || 0;
+  const sourceKind = options.sourceKind || 'seed';
+  const pages = Array.isArray(seed.pages) ? seed.pages : [];
+  const pageStmt = db.prepare(`INSERT OR REPLACE INTO wisehall_pages
+    (page_key, module, kind, title, subtitle, nation, icon, order_index, summary, source_url, word_count, section_count, footnote_count)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`);
+  const sectionStmt = db.prepare(`INSERT OR REPLACE INTO wisehall_sections
+    (section_key, page_key, parent_key, level, title, anchor, content, summary, sort_order, word_count)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`);
+  const footnoteStmt = db.prepare('INSERT OR REPLACE INTO wisehall_footnotes (page_key, n, text) VALUES (?, ?, ?)');
+  const timelineStmt = db.prepare(`INSERT OR REPLACE INTO wisehall_timeline
+    (row_index, col_start, colspan, nation, period, period_span, subperiod, heading, items_json, empty)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`);
+  let sectionCount = 0;
+  try {
+    for (const page of pages) {
+      const sections = Array.isArray(page.sections) ? page.sections : [];
+      pageStmt.run([
+        page.page_key,
+        page.module || '',
+        page.kind || '',
+        page.title || page.page_key,
+        page.subtitle || '',
+        page.nation || '',
+        page.icon || '',
+        Number(page.order_index) || 0,
+        page.summary || '',
+        page.source_url || '',
+        Number(page.word_count) || 0,
+        Number(page.section_count) || sections.length,
+        Number(page.footnote_count) || 0,
+      ]);
+      for (const section of sections) {
+        sectionStmt.run([
+          section.section_key,
+          section.page_key || page.page_key,
+          section.parent_key || '',
+          Number(section.level) || 1,
+          section.title || '',
+          section.anchor || '',
+          section.content || '',
+          section.summary || '',
+          Number(section.sort_order) || 0,
+          Number(section.word_count) || 0,
+        ]);
+        sectionCount += 1;
+      }
+      for (const footnote of Array.isArray(page.footnotes) ? page.footnotes : []) {
+        footnoteStmt.run([page.page_key, Number(footnote.n) || 0, footnote.text || '']);
+      }
+    }
+
+    const timeline = seed.timeline || {};
+    for (const row of Array.isArray(timeline.rows) ? timeline.rows : []) {
+      for (const cell of Array.isArray(row.cells) ? row.cells : []) {
+        timelineStmt.run([
+          Number(row.row_index) || 0,
+          Number(cell.col_start) || 0,
+          Number(cell.colspan) || 1,
+          cell.nation || '',
+          row.period || '',
+          Number(row.period_span) || 1,
+          row.subperiod || '',
+          cell.heading || '',
+          JSON.stringify(Array.isArray(cell.items) ? cell.items : []),
+          cell.empty ? 1 : 0,
+        ]);
+      }
+    }
+
+    dbRun(
+      `INSERT OR REPLACE INTO wisehall_meta
+       (id, site_title, source_url, canonical, fetched_at, seed_version, nations_json, topics_json, timeline_columns_json, periods_json, last_synced_at, page_count, section_count, source_kind)
+       VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      [
+        seed.site_title || '日月全事',
+        seed.source?.url || wisehallCrawl.SITE,
+        seed.source?.canonical || '',
+        seed.generated_at || seed.source?.fetched_at || '',
+        seedVersion,
+        JSON.stringify(Array.isArray(seed.nations) ? seed.nations : []),
+        JSON.stringify(Array.isArray(seed.topics) ? seed.topics : []),
+        JSON.stringify(Array.isArray(timeline.columns) ? timeline.columns : []),
+        JSON.stringify(Array.isArray(timeline.periods) ? timeline.periods : []),
+        seed.generated_at || new Date().toISOString(),
+        pages.length,
+        sectionCount,
+        sourceKind,
+      ],
+    );
+  } finally {
+    pageStmt.free();
+    sectionStmt.free();
+    footnoteStmt.free();
+    timelineStmt.free();
+  }
+  return { pages: pages.length, sections: sectionCount };
+}
+
+function replaceWisehallData(seed, options = {}) {
+  db.exec('BEGIN');
+  try {
+    dbRun('DELETE FROM wisehall_sections');
+    dbRun('DELETE FROM wisehall_footnotes');
+    dbRun('DELETE FROM wisehall_timeline');
+    dbRun('DELETE FROM wisehall_pages');
+    dbRun('DELETE FROM wisehall_meta');
+    const stats = insertWisehallSeed(seed, options);
+    db.exec('COMMIT');
+    return stats;
+  } catch (e) {
+    try { db.exec('ROLLBACK'); } catch (_) {}
+    throw e;
+  }
+}
+
+/**
+ * 智慧宫·日月全事：建表；空库导入内置快照。
+ * 开发者模式在线同步后 source_kind='sync'，此时不再被内置快照覆盖；
+ * 只有内置快照本身（source_kind='seed'）才会随 seed_version 升级重建。
+ */
+function ensureWisehallLibrary() {
+  createWisehallTables();
+  const seed = readBundledJson('wisehall-seed.json');
+  if (!seed || !Array.isArray(seed.pages) || seed.pages.length === 0) return false;
+  const seedVersion = Number(seed.seed_version) || 0;
+  const existing = dbAll('SELECT COUNT(*) AS cnt FROM wisehall_pages', [])[0]?.cnt || 0;
+
+  if (existing === 0) {
+    try {
+      const stats = replaceWisehallData(seed, { seedVersion, sourceKind: 'seed' });
+      console.log(`[wisehall] 内置日月全事已导入：${stats.pages} 篇 / ${stats.sections} 节（种子 v${seedVersion}）`);
+      return true;
+    } catch (e) {
+      console.warn('[wisehall] 内置日月全事导入失败:', e.message);
+      return false;
+    }
+  }
+
+  const meta = dbAll('SELECT seed_version, source_kind FROM wisehall_meta WHERE id = 1', [])[0];
+  if (!meta) return false;
+  if (meta.source_kind === 'sync') return false;
+  const appliedVersion = Number(meta.seed_version) || 0;
+  if (seedVersion <= appliedVersion) return false;
+
+  try {
+    const stats = replaceWisehallData(seed, { seedVersion, sourceKind: 'seed' });
+    console.log(`[wisehall] 内置快照 v${appliedVersion} → v${seedVersion}：${stats.pages} 篇 / ${stats.sections} 节`);
+    return true;
+  } catch (e) {
+    console.warn('[wisehall] 内置快照升级失败:', e.message);
+    return false;
+  }
+}
+
+// ═════════════════════════════════════════════════════════════════
+// 旅记 · 任务档案
+// -----------------------------------------------------------------
+// 目录（章节标题/图标/统计）在基准库 quest_catalog；
+// 海量正文放在独立的 quest.db（用户可删、不受版本管理、不随基准库升级）。
+// quest.db 不存在时板块仍可用，只提示未装载。
+// ═════════════════════════════════════════════════════════════════
+
+let questDb = null;
+// 「章节 × 说话人」聚合索引的会话缓存（见 buildQuestSpeakerIndex）
+let questSpeakerIndexCache = null;
+
+function getQuestDbPath(dir) { return path.join(dir, 'quest.db'); }
+function questDbTablesSql() {
+  return [
+    `CREATE TABLE IF NOT EXISTS quest_meta (
+      id INTEGER PRIMARY KEY CHECK (id = 1),
+      source_url TEXT,
+      fetched_at TEXT,
+      chapter_count INTEGER NOT NULL DEFAULT 0,
+      quest_count INTEGER NOT NULL DEFAULT 0,
+      step_count INTEGER NOT NULL DEFAULT 0,
+      line_count INTEGER NOT NULL DEFAULT 0,
+      char_count INTEGER NOT NULL DEFAULT 0
+    )`,
+    `CREATE TABLE IF NOT EXISTS quest_chapters (
+      id INTEGER PRIMARY KEY,
+      type TEXT NOT NULL DEFAULT 'oq',
+      chapter_num TEXT DEFAULT '',
+      title TEXT NOT NULL DEFAULT '',
+      icon TEXT DEFAULT '',
+      route TEXT DEFAULT '',
+      quest_count INTEGER NOT NULL DEFAULT 0,
+      step_count INTEGER NOT NULL DEFAULT 0,
+      line_count INTEGER NOT NULL DEFAULT 0,
+      char_count INTEGER NOT NULL DEFAULT 0,
+      synced_at TEXT DEFAULT ''
+    )`,
+    `CREATE TABLE IF NOT EXISTS quests (
+      id INTEGER PRIMARY KEY,
+      chapter_id INTEGER NOT NULL,
+      title TEXT NOT NULL DEFAULT '',
+      description TEXT DEFAULT '',
+      reward_json TEXT DEFAULT '[]',
+      npc_json TEXT DEFAULT '[]',
+      sort_index INTEGER NOT NULL DEFAULT 0,
+      line_count INTEGER NOT NULL DEFAULT 0,
+      char_count INTEGER NOT NULL DEFAULT 0
+    )`,
+    `CREATE TABLE IF NOT EXISTS quest_steps (
+      step_key TEXT PRIMARY KEY,
+      chapter_id INTEGER NOT NULL,
+      quest_id INTEGER NOT NULL,
+      step_index INTEGER NOT NULL DEFAULT 0,
+      title TEXT DEFAULT '',
+      description TEXT DEFAULT '',
+      hidden INTEGER NOT NULL DEFAULT 0,
+      lines_json TEXT DEFAULT '[]',
+      line_count INTEGER NOT NULL DEFAULT 0,
+      char_count INTEGER NOT NULL DEFAULT 0
+    )`,
+    'CREATE INDEX IF NOT EXISTS idx_quests_chapter ON quests(chapter_id)',
+    'CREATE INDEX IF NOT EXISTS idx_quest_steps_quest ON quest_steps(quest_id)',
+  ];
+}
+
+function runOnQuestDb(sql, params = []) {
+  const replaced = _replaceParams(sql, params);
+  const stmt = questDb.prepare(replaced);
+  try { stmt.step(); } finally { stmt.free(); }
+  return questDb.getRowsModified();
+}
+
+function createQuestDbTables() {
+  if (!questDb) return;
+  for (const sql of questDbTablesSql()) runOnQuestDb(sql);
+  try {
+    const cols = questDbAll('PRAGMA table_info(quests)', []);
+    if (cols.length && !cols.some(c => c.name === 'sort_index')) {
+      runOnQuestDb('ALTER TABLE quests ADD COLUMN sort_index INTEGER NOT NULL DEFAULT 0');
+      console.log('[quest] added sort_index to quests');
+    }
+  } catch (_) {}
+}
+
+function saveQuestDb() {
+  if (questDb && dbDir) {
+    fs.writeFileSync(getQuestDbPath(dbDir), Buffer.from(questDb.export()));
+  }
+}
+
+function closeQuestDb() {
+  // 对话人索引跟着 quest.db 走：换库 / 同步 / 移除正文库后必须重算
+  questSpeakerIndexCache = null;
+  if (!questDb) return;
+  try { saveQuestDb(); } catch (e) { console.warn('[quest] save failed:', e.message); }
+  try { questDb.close(); } catch (_) {}
+  questDb = null;
+}
+
+function openQuestDb(dir) {
+  closeQuestDb();
+  if (!dir) return;
+  const p = getQuestDbPath(dir);
+  if (!fs.existsSync(p)) { questDb = null; return; }
+  try {
+    const buf = fs.readFileSync(p);
+    questDb = new SQL.Database(buf);
+    createQuestDbTables();
+    console.log('[quest] opened quest.db, size:', buf.length, 'bytes');
+  } catch (e) {
+    console.warn('[quest] open quest.db failed:', e.message);
+    questDb = null;
+  }
+}
+
+function questDbAll(sql, params = []) {
+  if (!questDb) throw new Error('旅记数据库未装载');
+  const replaced = _replaceParams(sql, params);
+  const results = [];
+  const stmt = questDb.prepare(replaced);
+  try {
+    while (stmt.step()) results.push(stmt.getAsObject());
+  } finally { stmt.free(); }
+  return results;
+}
+
+function questDbTotals() {
+  if (!questDb) return { installed: false };
+  const meta = questDbAll('SELECT * FROM quest_meta WHERE id = 1', [])[0] || null;
+  const chapterCount = questDbAll('SELECT COUNT(*) AS cnt FROM quest_chapters', [])[0]?.cnt || 0;
+  const questCount = questDbAll('SELECT COUNT(*) AS cnt FROM quests', [])[0]?.cnt || 0;
+  const stepCount = questDbAll('SELECT COUNT(*) AS cnt FROM quest_steps', [])[0]?.cnt || 0;
+  return { installed: true, meta, chapterCount, questCount, stepCount };
+}
+
+// ── 对话人索引（旅记目录搜索 / 全局搜索共用）──
+// 说话人名只存在于 quest_steps.lines_json 里，基准库没有对应列，因此按需求
+// 「章节 × 说话人」聚合一次台词数：全量 28 万条台词解析约 200–300ms，
+// 结果按应用会话缓存，同步正文 / 换库 / 移除正文库后失效（见 closeQuestDb）。
+function buildQuestSpeakerIndex() {
+  if (questSpeakerIndexCache) return questSpeakerIndexCache;
+  if (!questDb) return { installed: false, rows: [] };
+  const chapterById = new Map();
+  for (const row of questDbAll('SELECT id, title FROM quest_chapters', [])) {
+    chapterById.set(String(row.id), row);
+  }
+  const byPair = new Map();
+  const stmt = questDb.prepare('SELECT chapter_id, quest_id, lines_json FROM quest_steps');
+  try {
+    while (stmt.step()) {
+      const row = stmt.getAsObject();
+      let lines = [];
+      try { lines = JSON.parse(row.lines_json || '[]'); } catch (_) { continue; }
+      if (!Array.isArray(lines) || lines.length === 0) continue;
+      const chapterId = String(row.chapter_id || '');
+      const questId = String(row.quest_id || '');
+      if (!chapterId) continue;
+      for (const line of lines) {
+        const role = line && typeof line.role === 'string' ? line.role.trim() : '';
+        if (!role) continue;
+        const key = `${chapterId}\u0000${role}`;
+        let entry = byPair.get(key);
+        if (!entry) {
+          entry = { chapterId, role, lineCount: 0, quests: new Set() };
+          byPair.set(key, entry);
+        }
+        entry.lineCount += 1;
+        if (questId) entry.quests.add(questId);
+      }
+    }
+  } finally { stmt.free(); }
+  const rows = [...byPair.values()].map(entry => {
+    const chapter = chapterById.get(entry.chapterId) || {};
+    return {
+      chapterId: entry.chapterId,
+      chapterTitle: String(chapter.title || ''),
+      role: entry.role,
+      lineCount: entry.lineCount,
+      questCount: entry.quests.size,
+    };
+  }).sort((a, b) => b.lineCount - a.lineCount || a.chapterId.localeCompare(b.chapterId, 'zh-Hans-CN') || a.role.localeCompare(b.role, 'zh-Hans-CN'));
+  questSpeakerIndexCache = { installed: true, rows };
+  console.log('[quest] speaker index:', rows.length, 'rows');
+  return questSpeakerIndexCache;
+}
+
+// ── 目录（基准库）──
+function createQuestCatalogTable() {
+  dbRun(`CREATE TABLE IF NOT EXISTS quest_catalog (
+    id INTEGER PRIMARY KEY,
+    type TEXT NOT NULL DEFAULT 'oq',
+    chapter_num TEXT DEFAULT '',
+    title TEXT NOT NULL DEFAULT '',
+    icon TEXT DEFAULT '',
+    image_title TEXT DEFAULT '',
+    route TEXT DEFAULT '',
+    sort_order INTEGER NOT NULL DEFAULT 0,
+    quest_titles_json TEXT DEFAULT '[]',
+    quest_count INTEGER NOT NULL DEFAULT 0,
+    step_count INTEGER NOT NULL DEFAULT 0,
+    line_count INTEGER NOT NULL DEFAULT 0,
+    char_count INTEGER NOT NULL DEFAULT 0,
+    updated_at TEXT DEFAULT ''
+  )`);
+  dbRun('CREATE INDEX IF NOT EXISTS idx_quest_catalog_type ON quest_catalog(type, sort_order)');
+}
+
+function insertQuestCatalog(chapters) {
+  const stmt = db.prepare(`INSERT OR REPLACE INTO quest_catalog
+    (id, type, chapter_num, title, icon, image_title, route, sort_order, quest_titles_json, quest_count, step_count, line_count, char_count, updated_at)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`);
+  try {
+    for (const c of chapters) {
+      const titles = Array.isArray(c.quest_titles) ? c.quest_titles : [];
+      stmt.run([
+        Number(c.id) || 0, String(c.type || 'oq'), String(c.chapterNum || ''), String(c.chapterTitle || ''),
+        String(c.chapterIcon || ''), String(c.chapterImageTitle || ''), String(c.route || ''),
+        Number(c.sort_order) || 0, JSON.stringify(titles), Number(c.quest_count) || 0,
+        Number(c.step_count) || 0, Number(c.line_count) || 0, Number(c.char_count) || 0,
+        new Date().toISOString(),
+      ]);
+    }
+  } finally { stmt.free(); }
+}
+
+/**
+ * 旅记目录：从 electron/quest-catalog.json 补齐缺失章节。
+ * 只在表为空时全量导入已经不够：新版本剧情会往目录里加章节，
+ * 老用户的基准库必须也能拿到新增行，否则同步正文时根本不会抓新章节。
+ * 已有行的统计（同步回填的 quest_count / step_count 等）保持不动。
+ */
+function ensureQuestLibrary() {
+  createQuestCatalogTable();
+  let seededCatalog = false;
+  const seed = readBundledJson('quest-catalog.json');
+  const chapters = Array.isArray(seed?.chapters) ? seed.chapters : [];
+  if (chapters.length) {
+    const existing = new Set(dbAll('SELECT id FROM quest_catalog', []).map(row => Number(row.id)));
+    const missing = chapters.filter(chapter => !existing.has(Number(chapter.id)));
+    if (missing.length) {
+      try {
+        db.run('BEGIN');
+        insertQuestCatalog(missing);
+        db.run('COMMIT');
+        seededCatalog = true;
+        console.log(`[quest] 旅记目录已补齐：新增 ${missing.length} 章（目录共 ${chapters.length} 章）`);
+      } catch (e) {
+        try { db.run('ROLLBACK'); } catch (_) {}
+        console.warn('[quest] 旅记目录补齐失败:', e.message);
+      }
+    }
+  }
+
+  let seededBody = false;
+  if (!questDb && dbDir && !fs.existsSync(getQuestDbPath(dbDir))) {
+    const seed = readBundledJson('quest-seed.json');
+    if (seed && Array.isArray(seed.chapters) && seed.chapters.length) {
+      try {
+        const tmp = new SQL.Database();
+        questDb = tmp;
+        createQuestDbTables();
+        insertQuestChaptersToQuestDb(seed.chapters, seed.source || {});
+        saveQuestDb();
+        questDb.close();
+        questDb = null;
+        openQuestDb(dbDir);
+        seededBody = true;
+        console.log(`[quest] 内置旅记正文已生成 quest.db：${seed.chapters.length} 章`);
+      } catch (e) {
+        console.warn('[quest] 内置旅记正文导入失败:', e.message);
+        if (questDb) { try { questDb.close(); } catch (_) {} questDb = null; }
+      }
+    }
+  }
+  return { seededCatalog, seededBody };
+}
+
+// 旅记奖励名称：站点只给 icon/id，没有 name；从基准库反查
+const QUEST_REWARD_PSEUDO_NAMES = new Map([
+  ['101', '角色经验'],
+  ['102', '冒险阅历'],
+  ['201', '原石'],
+  ['202', '摩拉'],
+])
+let questRewardNameIndex = null
+function normalizeRewardIconKey(value) {
+  return String(value || '')
+    .replace(/^UI_Gacha_/, '')
+    .replace(/^UI_/, '')
+    .replace(/\.(png|webp|jpe?g)$/i, '')
+}
+function getQuestRewardNameIndex() {
+  if (questRewardNameIndex) return questRewardNameIndex
+  const index = new Map(QUEST_REWARD_PSEUDO_NAMES)
+  const add = (name, image) => {
+    const key = normalizeRewardIconKey(image)
+    if (name && key && !index.has(key)) index.set(key, name)
+  }
+  try {
+    for (const row of dbAll('SELECT name_zh, image FROM materials WHERE image IS NOT NULL')) add(row.name_zh, row.image)
+  } catch (_) {}
+  try {
+    for (const row of dbAll('SELECT name_zh, image FROM weapons WHERE image IS NOT NULL')) add(row.name_zh, row.image)
+  } catch (_) {}
+  try {
+    for (const row of dbAll('SELECT name_zh, image FROM foods WHERE image IS NOT NULL')) add(row.name_zh, row.image)
+  } catch (_) {}
+  try {
+    for (const row of dbAll('SELECT name_zh, image FROM books WHERE image IS NOT NULL')) add(row.name_zh, row.image)
+  } catch (_) {}
+  try {
+    for (const row of dbAll('SELECT name_zh, image FROM artifacts WHERE image IS NOT NULL')) add(row.name_zh, row.image)
+  } catch (_) {}
+  try {
+    for (const row of dbAll('SELECT name_zh, image FROM food_variants WHERE image IS NOT NULL')) add(row.name_zh, row.image)
+  } catch (_) {}
+  try {
+    for (const row of dbAll('SELECT name_zh, card_art FROM characters WHERE card_art IS NOT NULL')) {
+      add(row.name_zh, row.card_art)
+      const key = normalizeRewardIconKey(row.card_art)
+      if (key) add(row.name_zh, key + '_Card')
+    }
+  } catch (_) {}
+  questRewardNameIndex = index
+  return index
+}
+function resolveQuestRewardName(item) {
+  if (!item) return ''
+  if (item.name) return item.name
+  const index = getQuestRewardNameIndex()
+  return index.get(normalizeRewardIconKey(item.icon)) || index.get(String(item.id || '')) || ''
+}
+function enrichQuestRewardList(list) {
+  if (!Array.isArray(list)) return []
+  return list.map(item => (item && typeof item === 'object')
+    ? { ...item, name: resolveQuestRewardName(item) }
+    : item)
+}
+
+function insertQuestChaptersToQuestDb(chapters, source = {}) {
+  const chapterStmt = questDb.prepare(`INSERT OR REPLACE INTO quest_chapters
+    (id, type, chapter_num, title, icon, route, quest_count, step_count, line_count, char_count, synced_at)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`);
+  const questStmt = questDb.prepare(`INSERT OR REPLACE INTO quests
+    (id, chapter_id, title, description, reward_json, npc_json, sort_index, line_count, char_count)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`);
+  const stepStmt = questDb.prepare(`INSERT OR REPLACE INTO quest_steps
+    (step_key, chapter_id, quest_id, step_index, title, description, hidden, lines_json, line_count, char_count)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`);
+  const now = new Date().toISOString();
+  let questTotal = 0, stepTotal = 0, lineTotal = 0, charTotal = 0;
+  try {
+    for (const chapter of chapters) {
+      const quests = Array.isArray(chapter.quests) ? chapter.quests : [];
+      let cLines = 0, cChars = 0, cSteps = 0;
+      for (let qi = 0; qi < quests.length; qi++) {
+        const quest = quests[qi];
+        const steps = Array.isArray(quest.steps) ? quest.steps : [];
+        questStmt.run([
+          Number(quest.id) || 0, Number(chapter.id) || 0, String(quest.title || ''),
+          String(quest.description || ''), JSON.stringify(enrichQuestRewardList(quest.reward)), JSON.stringify(quest.npcList || []),
+          Number.isFinite(Number(quest.sortIndex)) ? Number(quest.sortIndex) : qi,
+          Number(quest.lineCount) || 0, Number(quest.charCount) || 0,
+        ]);
+        for (let i = 0; i < steps.length; i++) {
+          const step = steps[i];
+          const lines = Array.isArray(step.lines) ? step.lines : [];
+          stepStmt.run([
+            `${chapter.id}:${quest.id}:${i}`, Number(chapter.id) || 0, Number(quest.id) || 0, i,
+            String(step.title || ''), String(step.description || ''), step.hidden ? 1 : 0,
+            JSON.stringify(lines), lines.length, Number(step.charCount) || 0,
+          ]);
+          cLines += lines.length; cChars += Number(step.charCount) || 0; cSteps += 1;
+        }
+        questTotal += 1; stepTotal += steps.length;
+      }
+      lineTotal += cLines; charTotal += cChars;
+      chapterStmt.run([
+        Number(chapter.id) || 0, String(chapter.type || 'oq'), String(chapter.chapterNum || ''),
+        String(chapter.chapterTitle || ''), String(chapter.chapterIcon || ''), String(chapter.route || ''),
+        quests.length, cSteps, cLines, cChars, now,
+      ]);
+    }
+    const metaStmt = questDb.prepare(`INSERT OR REPLACE INTO quest_meta
+      (id, source_url, fetched_at, chapter_count, quest_count, step_count, line_count, char_count)
+      VALUES (1, ?, ?, ?, ?, ?, ?, ?)`);
+    try {
+      // 增量同步只写入缺失章节，meta 必须按库内现有数据重算，不能再用本批统计，
+      // 否则已有章节的统计会被整批覆盖掉。
+      const totals = questDbAll(`SELECT
+        (SELECT COUNT(*) FROM quest_chapters) AS chapters,
+        (SELECT COUNT(*) FROM quests) AS quests,
+        (SELECT COUNT(*) FROM quest_steps) AS steps,
+        (SELECT COALESCE(SUM(line_count), 0) FROM quest_steps) AS lines,
+        (SELECT COALESCE(SUM(char_count), 0) FROM quest_steps) AS chars`, [])[0] || {};
+      metaStmt.run([
+        String(source.url || `${questCrawl.SITE}/chs/archive/quest`), now,
+        Number(totals.chapters) || 0, Number(totals.quests) || 0,
+        Number(totals.steps) || 0, Number(totals.lines) || 0, Number(totals.chars) || 0,
+      ]);
+    } finally { metaStmt.free(); }
+  } finally {
+    chapterStmt.free(); questStmt.free(); stepStmt.free();
+  }
+  return { chapters: chapters.length, quests: questTotal, steps: stepTotal, lines: lineTotal, chars: charTotal };
+}
+
+async function fetchQuestJson(url, timeoutMs = 45000) {
+  const text = await fetchText(url, timeoutMs);
+  try { return JSON.parse(text); }
+  catch (e) { throw new Error(`返回不是合法 JSON（${text.slice(0, 80)}…）`); }
+}
+
+/**
+ * 同步前先拉一次线上目录索引，把 yatta 新发布的章节补进基准库。
+ * 只插入本地没有的 id，避免覆盖已有章节的同步统计；索引请求带 vh
+ * 时间戳，绕过 yatta CDN 对同一 URL 长达 16 天的缓存。
+ */
+async function refreshQuestCatalogFromSite() {
+  if (!db) throw new Error('基准库尚未初始化');
+  createQuestCatalogTable();
+  const payload = await fetchQuestJson(questCrawl.questIndexUrl(), 90000);
+  const index = questCrawl.parseQuestIndex(payload);
+  if (!index.total) throw new Error('线上目录为空');
+  const existing = dbAll('SELECT id FROM quest_catalog', []).map(row => Number(row.id));
+  const added = questCrawl.selectNewCatalogChapters(index.chapters, existing);
+  if (added.length) {
+    dbRun('BEGIN');
+    try {
+      insertQuestCatalog(added);
+      dbRun('COMMIT');
+    } catch (e) {
+      try { dbRun('ROLLBACK'); } catch (_) {}
+      throw e;
+    }
+    dbSave();
+    console.log(`[quest] 线上目录新增 ${added.length} 章（共 ${index.total} 章）`);
+  }
+  return { total: index.total, added: added.length, counts: index.counts };
+}
+
+/**
+ * 开发者模式：抓取章节正文写入 quest.db。
+ * 默认只补正文库缺失的章节（已同步的章节不重复下载）；
+ * options.full === true 时全量重爬并覆盖 quest.db（失败会保留旧库）。
+ * 两种模式都会先检查线上目录，确保 yatta 新章节能进入本次同步范围。
+ */
+async function syncQuestArchive(onProgress, options = {}) {
+  const full = options.full === true;
+  let catalog = { refreshed: false, total: 0, added: 0 };
+  try {
+    onProgress?.({ phase: 'catalog' });
+    catalog = { ...(await refreshQuestCatalogFromSite()), refreshed: true };
+    onProgress?.({ phase: 'catalog', done: true, added: catalog.added, total: catalog.total });
+  } catch (e) {
+    // 目录检查失败不阻断正文同步：本地已有目录仍可补齐缺失正文。
+    catalog.error = e.message;
+    console.warn('[quest] 线上目录检查失败:', e.message);
+  }
+  const rows = dbAll('SELECT id FROM quest_catalog ORDER BY sort_order', []);
+  if (!rows.length) throw new Error('旅记目录为空，请先导入 electron/quest-catalog.json');
+
+  // 已同步章节以 quest.db 的 quest_chapters 为准；正文库未装载时全部视为缺失。
+  let syncedIds = new Set();
+  if (!full && questDb) {
+    try {
+      syncedIds = new Set(questDbAll('SELECT id FROM quest_chapters', []).map(row => Number(row.id)));
+    } catch (_) {}
+  }
+  const { targets, upToDate } = questCrawl.selectQuestSyncTargets(rows, syncedIds, { full });
+  if (upToDate) {
+    return {
+      success: true, mode: 'missing', upToDate: true,
+      chapters: 0, quests: 0, steps: 0, lines: 0, chars: 0,
+      failures: 0, total: 0, assets: {}, catalog,
+    };
+  }
+
+  const total = targets.length;
+  const mode = full ? 'full' : 'missing';
+  onProgress?.({ phase: 'chapters', mode, done: 0, total, fetched: 0, failures: 0 });
+  const chapters = [];
+  let failures = 0;
+
+  const prevQuestDb = questDb;
+  let nextDb;
+  try {
+    if (!full) {
+      // 在现有正文库上合并：优先导出内存中的库，避免读到尚未落盘的旧文件。
+      const existing = questDb
+        ? questDb.export()
+        : (dbDir && fs.existsSync(getQuestDbPath(dbDir)) ? fs.readFileSync(getQuestDbPath(dbDir)) : null);
+      nextDb = existing ? new SQL.Database(existing) : new SQL.Database();
+    } else {
+      nextDb = new SQL.Database();
+    }
+    questDb = nextDb;
+    createQuestDbTables();
+    // 并发抓取：单章约 40KB，串行会拖到 20 分钟以上；4 路并发 + 短间隔
+    const CONCURRENCY = 4;
+    let cursor = 0;
+    let completed = 0;
+    const worker = async () => {
+      while (true) {
+        const index = cursor;
+        cursor += 1;
+        if (index >= targets.length) return;
+        const id = Number(targets[index].id);
+        try {
+          const payload = await fetchQuestJson(`${questCrawl.SITE}/api/v2/chs/quest/${id}`);
+          chapters.push(questCrawl.parseQuestDetail(payload));
+        } catch (e) {
+          failures += 1;
+          console.warn(`[quest] 章节 ${id} 抓取失败:`, e.message);
+        }
+        completed += 1;
+        if (completed % 5 === 0 || completed === total) {
+          try { onProgress?.({ done: completed, total, fetched: chapters.length, failures, mode }); } catch (_) {}
+        }
+        await new Promise(r => setTimeout(r, 40));
+      }
+    };
+    await Promise.all(Array.from({ length: CONCURRENCY }, worker));
+
+    if (!chapters.length) {
+      throw new Error(`全部章节抓取失败（${failures}/${total}），已中止，未改动现有正文库`);
+    }
+    // 全量重爬要防止上游异常导致大半个库被清空；增量只要求至少成功一章。
+    if (full && chapters.length < Math.min(30, Math.floor(total * 0.5))) {
+      throw new Error(`成功章节过少（${chapters.length}/${total}），已中止，未覆盖旧库`);
+    }
+    const stats = insertQuestChaptersToQuestDb(chapters, { url: `${questCrawl.SITE}/chs/archive/quest` });
+
+    // 目录统计回填
+    const upd = db.prepare('UPDATE quest_catalog SET quest_count = ?, step_count = ?, line_count = ?, char_count = ?, quest_titles_json = ?, updated_at = ? WHERE id = ?');
+    try {
+      for (const chapter of chapters) {
+        upd.run([
+          chapter.stats.questCount, chapter.stats.stepCount, chapter.stats.lineCount, chapter.stats.charCount,
+          JSON.stringify(chapter.quests.map(q => q.title).filter(Boolean)), new Date().toISOString(), chapter.id,
+        ]);
+      }
+    } finally { upd.free(); }
+
+    const data = nextDb.export();
+    fs.writeFileSync(getQuestDbPath(dbDir), Buffer.from(data));
+    try { nextDb.close(); } catch (_) {}
+    questDb = null;
+    openQuestDb(dbDir);
+    dbSave();
+    // 同步正文时一并把章节 / 奖励图标补进图包（已有资源直接复用）。
+    const chapterIcons = [...new Set(chapters.map(c => c.chapterIcon).filter(Boolean))]
+    const rewardIcons = [...new Set(chapters.flatMap(c => (c.quests || []).flatMap(q => (q.reward || []).map(r => r.icon))).filter(Boolean))]
+    const assets = await ensureQuestImages({ chapterIcons, rewardIcons }).catch(e => ({ error: e.message }))
+    return { success: true, mode, upToDate: false, ...stats, failures, total, assets, catalog }
+  } catch (e) {
+    try { if (nextDb) nextDb.close(); } catch (_) {}
+    questDb = prevQuestDb;
+    throw e;
+  }
+}
+
+ipcMain.handle('quest-catalog-list', () => {
+  const rows = dbAll('SELECT * FROM quest_catalog ORDER BY sort_order', []);
+  return { chapters: rows };
+});
+
+ipcMain.handle('quest-db-status', () => {
+  const totals = questDbTotals();
+  // 目录里尚未同步正文的章节数：目录页据此显示「待补 N 章」并决定默认同步范围。
+  let catalogCount = 0;
+  let missingCount = 0;
+  try {
+    const catalog = dbAll('SELECT id FROM quest_catalog', []);
+    catalogCount = catalog.length;
+    const synced = new Set(questDb ? questDbAll('SELECT id FROM quest_chapters', []).map(row => Number(row.id)) : []);
+    missingCount = catalog.reduce((sum, row) => sum + (synced.has(Number(row.id)) ? 0 : 1), 0);
+  } catch (_) {}
+  return { ...totals, catalogCount, missingCount, path: dbDir ? getQuestDbPath(dbDir) : '' };
+});
+
+// 旅记对话人索引：目录页搜索「说话人」、全局搜索的「对话人」结果都读它。
+// 正文不在内存索引里（28 万条台词），这里只返回聚合后的小表（约 1 万行）。
+ipcMain.handle('quest-speaker-index', () => {
+  try {
+    return buildQuestSpeakerIndex();
+  } catch (e) {
+    console.warn('[quest] speaker index failed:', e.message);
+    return { installed: !!questDb, rows: [] };
+  }
+});
+
+// 旅记正文检索：全局搜索每次敲字按需扫 quest.db，不把 640 万字塞进内存索引。
+// 返回的是「章节 / 步骤 / 任务简介」的小结果集，正文片段已在主进程截好。
+ipcMain.handle('quest-content-search', (_event, payload = {}) => {
+  const query = typeof payload?.query === 'string' ? payload.query : '';
+  if (!questDb) return { installed: false, query, terms: [], hits: [], truncated: false };
+  try {
+    return questContentSearch.search(questDbAll, query, { limit: payload?.limit });
+  } catch (e) {
+    console.warn('[quest] content search failed:', e.message);
+    return { installed: true, query, terms: [], hits: [], truncated: false, error: e.message };
+  }
+});
+
+ipcMain.handle('quest-detail', (event, chapterId) => {
+  const id = Number(chapterId) || 0;
+  if (!questDb) return { installed: false, chapter: null, quests: [] };
+  const chapter = questDbAll('SELECT * FROM quest_chapters WHERE id = ?', [id])[0] || null;
+  if (!chapter) return { installed: true, chapter: null, quests: [] };
+  const quests = questDbAll('SELECT * FROM quests WHERE chapter_id = ? ORDER BY sort_index, id', [id]).map(q => {
+    try {
+      q.reward_json = JSON.stringify(enrichQuestRewardList(JSON.parse(q.reward_json || '[]')))
+    } catch (_) {}
+    return q
+  });
+  const steps = questDbAll('SELECT * FROM quest_steps WHERE chapter_id = ? ORDER BY quest_id, step_index', [id]);
+  const byQuest = new Map();
+  for (const step of steps) {
+    const list = byQuest.get(step.quest_id) || [];
+    list.push(step);
+    byQuest.set(step.quest_id, list);
+  }
+  return {
+    installed: true,
+    chapter,
+    quests: quests.map(q => ({ ...q, steps: byQuest.get(q.id) || [] })),
+  };
+});
+
+ipcMain.handle('quest-sync', async (event, options = {}) => {
+  if (!devMode) return { success: false, error: '仅开发者模式可从 gi.yatta.moe 同步任务正文' };
+  if (!dbDir) return { success: false, error: '数据库目录尚未初始化' };
+  const full = !!(options && typeof options === 'object' && options.full === true);
+  try {
+    const result = await syncQuestArchive((progress) => {
+      try { event.sender.send('quest-sync-progress', progress); } catch (_) {}
+    }, { full });
+    return result;
+  } catch (e) {
+    return { success: false, error: e.message };
+  }
+});
+
+ipcMain.handle('quest-ensure-images', async (_event, payload = {}) => {
+  if (!dbDir) return { success: false, error: '数据库目录尚未初始化' }
+  try {
+    const stats = await ensureQuestImages(payload || {})
+    return { success: true, ...stats }
+  } catch (e) {
+    return { success: false, error: e.message }
+  }
+});
+
+ipcMain.handle('quest-db-remove', () => {
+  if (!devMode) return { success: false, error: '仅开发者模式可移除旅记数据库' };
+  if (!dbDir) return { success: false, error: '数据库目录尚未初始化' };
+  try {
+    closeQuestDb();
+    const p = getQuestDbPath(dbDir);
+    if (fs.existsSync(p)) fs.unlinkSync(p);
+    return { success: true };
+  } catch (e) {
+    return { success: false, error: e.message };
+  }
+});
+
+/** AI 专用：只读查询 quest.db（独立库，不能与基准库 JOIN）。 */
+ipcMain.handle('quest-query', (event, sql, options = {}) => {
+  if (!questDb) return { ok: false, error: '旅记数据库未装载（旅记 → 同步或导入 quest.db 后可用）' };
+  try {
+    const safeSql = validateAiQuery(sql);
+    const rows = questDbAll(safeSql);
+    const capped = capQueryRows(rows, options.maxCellChars);
+    return { ok: true, rows: capped.rows, truncated: capped.truncated, rowCount: rows.length };
+  } catch (e) {
+    return { ok: false, error: e.message };
+  }
+});
+
+/** 联网抓取并组装一份日月全事种子（供开发者模式同步使用） */
+async function fetchWisehallSeed() {
+  const { SITE, PAGE_SPECS, chunkPathFromHtml, parseArticlePage, buildSeed } = wisehallCrawl;
+  const fetchedAt = new Date().toISOString();
+
+  async function loadLanding(urlPath) {
+    const html = await fetchText(`${SITE}${urlPath}`, 45000);
+    let chunk = '';
+    const chunkUrl = chunkPathFromHtml(html);
+    if (chunkUrl) {
+      try { chunk = await fetchText(chunkUrl, 45000); } catch (e) {
+        console.warn('[wisehall] 首页 chunk 抓取失败:', e.message);
+      }
+    }
+    return { html, chunk };
+  }
+
+  const basiclore = await loadLanding('/basiclore.html');
+  const nations = await loadLanding('/nations.html');
+  const articles = [];
+  for (const spec of PAGE_SPECS) {
+    if (spec.kind === 'timeline') continue;
+    const html = await fetchText(`${SITE}${spec.url_path}`, 45000);
+    const chunkUrl = chunkPathFromHtml(html);
+    let chunk = '';
+    if (chunkUrl) {
+      try { chunk = await fetchText(chunkUrl, 45000); } catch (e) {
+        console.warn(`[wisehall] ${spec.page_key} chunk 抓取失败（脚注正文缺失）:`, e.message);
+      }
+    }
+    const page = parseArticlePage(html, spec, chunk);
+    if (!page.title || !page.sections.length) throw new Error(`${spec.page_key} 解析为空`);
+    articles.push({ page });
+    console.log(`[wisehall] ✓ ${spec.page_key} ${page.title} ${page.sections.length} 节`);
+    await new Promise(resolve => setTimeout(resolve, 220));
+  }
+
+  const timelineHtml = await fetchText(`${SITE}/timeline.html`, 45000);
+  const seed = buildSeed({
+    articles,
+    basicloreHtml: basiclore.html,
+    basicloreChunk: basiclore.chunk,
+    nationsHtml: nations.html,
+    timelineHtml,
+    generatedAt: fetchedAt,
+  });
+  seed.seed_version = 0;
+  seed.source.fetched_at = fetchedAt;
+  return seed;
+}
+
+// ═══════════════════════════════════════════════════════════
+// 角色语音在线音频（米游社观测枢）
+// 音频表优先读构建期产物 character-voice-audio-seed.json：
+//   { characters: [{ name, entry_page_id, source_url, languages, voices: [{ title, key, audio: { zh, ja, en, ko } }] }] }
+// 种子没有的新角色，运行期按角色名从观测枢补抓，并写入
+// <userData>/character-voice-audio-cache.json；下次打开直接命中缓存。
+// ═══════════════════════════════════════════════════════════
+let _voiceAudioSeed = null;
+let _voiceAudioByName = null;
+let _voiceAudioCache = null;
+const _voiceAudioFetching = new Map();
+
+function getVoiceAudioSeed() {
+  if (_voiceAudioSeed !== null) return _voiceAudioSeed;
+  const seed = readBundledJson('character-voice-audio-seed.json');
+  if (seed && Array.isArray(seed.characters)) {
+    _voiceAudioSeed = seed;
+    _voiceAudioByName = new Map(seed.characters.map(item => [String(item.name || '').trim(), item]));
+  } else {
+    _voiceAudioSeed = false;
+  }
+  return _voiceAudioSeed;
+}
+
+function getVoiceAudioCachePath() {
+  return voiceAudioOnline.voiceAudioCacheFile(app.getPath('userData'));
+}
+
+function getVoiceAudioCache() {
+  if (_voiceAudioCache) return _voiceAudioCache;
+  _voiceAudioCache = voiceAudioOnline.readVoiceAudioCache(getVoiceAudioCachePath());
+  return _voiceAudioCache;
+}
+
+function saveVoiceAudioCache() {
+  try {
+    voiceAudioOnline.writeVoiceAudioCache(getVoiceAudioCachePath(), getVoiceAudioCache());
+  } catch (e) {
+    console.warn('[voice-audio] 缓存写入失败:', e.message);
+  }
+}
+
+function getCharacterVoiceAudio(characterName) {
+  const name = String(characterName || '').trim();
+  if (!name) return null;
+  const seed = getVoiceAudioSeed();
+  const seedEntry = seed ? _voiceAudioByName?.get(name) : null;
+  const cacheEntry = voiceAudioOnline.getVoiceAudioCacheEntry(getVoiceAudioCache(), name);
+  return voiceAudioOnline.pickVoiceAudioEntry(seedEntry, cacheEntry, seed?.generated_at);
+}
+
+/** 运行期补抓一个角色；无本地语音时按标题索引，有本地语音时按标题+台词对齐。 */
+async function fetchAndCacheCharacterVoiceAudio(characterName, localVoices = [], options = {}) {
+  const name = String(characterName || '').trim();
+  if (!name) throw new Error('角色名不能为空');
+  const fetchOnce = async () => {
+    const entry = await voiceAudioOnline.fetchCharacterVoiceAudio({
+      name,
+      localVoices,
+      fetchImpl: (targetUrl, init) => net.fetch(targetUrl, init),
+      timeoutMs: options.timeoutMs || 30000,
+      retries: options.retries ?? 2,
+    });
+    if (voiceAudioOnline.putVoiceAudioCacheEntry(getVoiceAudioCache(), entry)) {
+      saveVoiceAudioCache();
+    }
+    return entry;
+  };
+
+  // 页面打开时的自动补抓按角色名合并并发；爬虫带本地语音时各自抓各自的。
+  if (Array.isArray(localVoices) && localVoices.length > 0) return fetchOnce();
+  const pending = _voiceAudioFetching.get(name);
+  if (pending) return pending;
+  const promise = fetchOnce().finally(() => _voiceAudioFetching.delete(name));
+  _voiceAudioFetching.set(name, promise);
+  return promise;
+}
+
+function createCharacterVoiceTable() {
+  dbRun(`CREATE TABLE IF NOT EXISTS character_voices (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    character_id INTEGER NOT NULL REFERENCES characters(id) ON DELETE CASCADE,
+    category TEXT NOT NULL DEFAULT '角色语音',
+    title TEXT NOT NULL,
+    content TEXT NOT NULL,
+    sort_order INTEGER DEFAULT 0,
+    source_url TEXT
+  )`);
+  dbRun('CREATE INDEX IF NOT EXISTS idx_character_voices_char ON character_voices(character_id, sort_order)');
+  dbRun('CREATE INDEX IF NOT EXISTS idx_character_voices_category ON character_voices(character_id, category)');
+}
+
+/** 角色语音：建表；表为空时导入内置基准语音文字 */
+function ensureCharacterVoices() {
+  createCharacterVoiceTable();
+  const existing = dbAll('SELECT COUNT(*) AS cnt FROM character_voices', [])[0]?.cnt || 0;
+  if (existing > 0) return false;
+  const seed = readBundledJson('character-voices-seed.json');
+  if (!seed || !Array.isArray(seed.characters) || seed.characters.length === 0) return false;
+  const chars = dbAll('SELECT id, name_zh FROM characters', []);
+  const byName = new Map(chars.map(c => [c.name_zh, c.id]));
+  let inserted = 0;
+
+  db.exec('BEGIN');
+  try {
+    const stmt = db.prepare('INSERT INTO character_voices (character_id, category, title, content, sort_order, source_url) VALUES (?, ?, ?, ?, ?, ?)');
+    try {
+      for (const item of seed.characters) {
+        const characterId = byName.get(item.name);
+        if (!characterId) continue;
+        for (const voice of item.voices || []) {
+          if (!voice || !voice.content) continue;
+          stmt.run([characterId, voice.category || '角色语音', voice.title || '未命名', voice.content, voice.sort_order || 0, item.source_url || '']);
+          inserted++;
+        }
+      }
+    } finally {
+      stmt.free();
+    }
+    db.exec('COMMIT');
+    console.log(`[voices] 内置角色语音已导入：${inserted} 条`);
+    return true;
+  } catch (e) {
+    try { db.exec('ROLLBACK'); } catch (_) {}
+    console.warn('[voices] 内置语音导入失败:', e.message);
+    return false;
+  }
+}
+
+/** 去掉 wiki 富文本标记，只保留文字（挑战 Buff 等纯文本字段用） */
+function stripPlainMarkup(text) {
+  if (!text || typeof text !== 'string') return text || '';
+  return text
+    .replace(/\[color=(?:#[0-9a-fA-F]{3,8}|[a-zA-Z]+)\]/g, '')
+    .replace(/\[\/color\]/g, '')
+    .replace(/\[b\]/g, '').replace(/\[\/b\]/g, '')
+    .replace(/\[i\]/g, '').replace(/\[\/i\]/g, '')
+    .replace(/\[note="[^"]*"\]/g, '').replace(/\[\/note\]/g, '');
+}
+
+function migrateSchema() {
+  if (!db) return;  try {
     // 确保表已存在（全新内存数据库在 schema.sql 执行前还没有表）
     const tableExists = dbAll("SELECT name FROM sqlite_master WHERE type='table' AND name='game_data'", []).length > 0;
     if (!tableExists) return;
+    ensureCombatTables(db);
+
+    // 老库补列：perilous_trail_bosses.resistances 是后加字段（幽境危战抗性），
+    // 全新库由 schema.sql 创建；老库如果直接从 seed 升级会报 no column。
+    try {
+      const perilousCols = dbAll('PRAGMA table_info(perilous_trail_bosses)', []);
+      if (perilousCols.length) {
+        for (const [name, type] of [['resistances', 'TEXT'], ['hidden_info', 'TEXT']]) {
+          if (!perilousCols.some((col) => col.name === name)) {
+            console.log(`[migrate] adding ${name} column to perilous_trail_bosses`);
+            dbRun(`ALTER TABLE perilous_trail_bosses ADD COLUMN ${name} ${type}`);
+          }
+        }
+      }
+    } catch (e) {
+      console.warn('[migrate] perilous_trail_bosses columns:', e.message);
+    }
 
     // 检查 game_data 表是否有 images 列，没有则添加
     const cols = dbAll('PRAGMA table_info(game_data)', []);
@@ -1487,6 +3579,65 @@ function migrateSchema() {
         console.log('[migrate] added sort_order to map_marker_placements');
       }
     } catch (_) {}
+
+    // 旧版爬虫把 {LINK#T1491} 这类标记原样写进了数据库（只认识 S/P/N 前缀），
+    // 这里按同一套转换规则补洗一遍，老库无需重新爬取即可恢复干净文本。
+    try {
+      let cleaned = 0;
+      for (const [table, column] of [
+        ['character_constellations', 'description_zh'],
+        ['character_talents', 'description_zh'],
+        ['character_related_effects', 'content'],
+      ]) {
+        try {
+          const rows = dbAll(`SELECT rowid AS rid, ${column} AS text FROM ${table} WHERE ${column} LIKE '%{LINK#%'`);
+          for (const row of rows) {
+            const next = convertColorMarkup(row.text);
+            if (next !== row.text) {
+              dbRun(`UPDATE ${table} SET ${column} = ? WHERE rowid = ?`, [next, row.rid]);
+              cleaned += 1;
+            }
+          }
+        } catch (_) { /* 老库可能没有该表，跳过 */ }
+      }
+      if (cleaned) {
+        console.log(`[migrate] cleaned LINK markup in ${cleaned} row(s)`);
+        try { dbSave(); } catch (e) { console.warn('[migrate] LINK 清洗落盘失败:', e.message); }
+      }
+    } catch (e) {
+      console.warn('[migrate] LINK 清洗失败:', e.message);
+    }
+
+    // 挑战的渊月祝福 / 上下半 Buff 在编辑表单里是纯文本，历史爬虫却写进了
+    // nanoka 转出的 [color]/[b]/[i] 标记；这里清掉标记、保留文字。
+    try {
+      const rows = dbAll(`SELECT id, moon_blessing, upper_buff, lower_buff FROM challenges
+        WHERE moon_blessing LIKE '%[%' OR upper_buff LIKE '%[%' OR lower_buff LIKE '%[%'`, []);
+      let cleaned = 0;
+      for (const row of rows) {
+        const next = [row.moon_blessing, row.upper_buff, row.lower_buff].map(stripPlainMarkup);
+        if (next[0] !== row.moon_blessing || next[1] !== row.upper_buff || next[2] !== row.lower_buff) {
+          dbRun('UPDATE challenges SET moon_blessing = ?, upper_buff = ?, lower_buff = ? WHERE id = ?', [...next, row.id]);
+          cleaned += 1;
+        }
+      }
+      if (cleaned) {
+        console.log(`[migrate] cleaned challenge buff markup in ${cleaned} row(s)`);
+        try { dbSave(); } catch (e) { console.warn('[migrate] 挑战 Buff 清洗落盘失败:', e.message); }
+      }
+    } catch (e) {
+      console.warn('[migrate] 挑战 Buff 标记清洗失败:', e.message);
+    }
+
+    // 老库补：北陆图书馆 / 角色语音表（表为空时顺带导入内置基准数据）
+    // 首次导入后立刻落盘：否则用户若在退出钩子前强杀，下一次启动会重复导入。
+    const seededNorthland = ensureNorthlandLibrary();
+    const seededWisehall = ensureWisehallLibrary();
+    const seededVoices = ensureCharacterVoices();
+    const seededQuest = ensureQuestLibrary();
+    if (seededNorthland || seededWisehall || seededVoices || seededQuest.seededCatalog) {
+      try { dbSave(); } catch (e) { console.warn('[migrate] 内置数据落盘失败:', e.message); }
+    }
   } catch (e) {
     console.error('[migrate] error:', e.message);
   }
@@ -1514,9 +3665,16 @@ function isDbPopulated() {
   }
 }
 
+// 测试时把主窗口放到后台：不显示、不抢焦点、不占任务栏，webContents 仍然正常渲染。
+// 开关：SILVERMOON_TEST_BACKGROUND=1（或 npm run test:hidden -- ...）。
+function isTestBackgroundMode() {
+  return /^(1|true|yes|on)$/i.test(String(process.env.SILVERMOON_TEST_BACKGROUND || '').trim());
+}
+
 // ── 创建窗口 ──
 function createWindow() {
   const isMac = process.platform === 'darwin';
+  const backgroundTest = isTestBackgroundMode();
   mainWindow = new BrowserWindow({
     width: 1400, height: 900,
     minWidth: 750, minHeight: 600,
@@ -1524,12 +3682,27 @@ function createWindow() {
     titleBarStyle: isMac ? 'hiddenInset' : undefined,
     frame: isMac,  // Mac 保留原生框（红绿灯）, Windows 无边框
     backgroundColor: '#020617',
+    show: !backgroundTest,
+    focusable: !backgroundTest,
+    skipTaskbar: backgroundTest,
     webPreferences: {
       preload: path.join(__dirname, 'preload.js'),
       contextIsolation: true,
       nodeIntegration: false,
+      // 后台测试时不要让 Chromium 把渲染节流掉，否则 capturePage / 动画断言会拿到旧帧
+      backgroundThrottling: !backgroundTest,
+      // 只有从 --safe-mode 启动时才告诉渲染进程；用于关闭毛玻璃与动效做排查
+      additionalArguments: process.argv.includes('--safe-mode') ? ['--silvermoon-safe-mode'] : [],
     },
   });
+  if (backgroundTest) {
+    try { mainWindow.setIgnoreMouseEvents(true); } catch (_) {}
+    try { mainWindow.setAlwaysOnTop(false); } catch (_) {}
+    // macOS 上连 Dock 图标也收起来，测试时不在用户眼前闪一下
+    if (process.platform === 'darwin' && app.dock && typeof app.dock.hide === 'function') {
+      try { app.dock.hide(); } catch (_) {}
+    }
+  }
 
   // 隐藏的缩略图工作窗口会让 window-all-closed 延迟到它也被关闭之后。
   // 主窗口关闭即视为退出意图：先销毁工作窗口，再走正常退出流程。
@@ -1538,8 +3711,79 @@ function createWindow() {
     app.quit();
   });
 
+  // 渲染进程崩溃（OOM、GPU 进程连带、页面被系统杀掉）时，Electron 默认只留一个空白窗口。
+  // 这里先落日志，再给用户一个明确出口；15 秒内重复崩溃不重复弹窗，避免连环崩溃刷屏。
+  let lastRendererCrashAt = 0;
+  mainWindow.webContents.on('render-process-gone', (_event, details) => {
+    appendCrashLog('render-process-gone', details);
+    if (details.reason === 'clean-exit') return;
+    if (backgroundTest || appQuitting) return;
+    if (!mainWindow || mainWindow.isDestroyed()) return;
+    const now = Date.now();
+    if (now - lastRendererCrashAt < 15000) return;
+    lastRendererCrashAt = now;
+    const choice = dialog.showMessageBoxSync(mainWindow, {
+      type: 'error',
+      title: '界面进程异常退出',
+      message: '界面进程刚刚异常退出，崩溃日志已记录。',
+      detail: `原因：${details.reason}（exitCode ${details.exitCode}）\n\n可以先重新加载界面；如果反复出现，用安全模式重启（关闭毛玻璃与动效）。`,
+      buttons: ['重新加载界面', '安全模式重启', '退出'],
+      defaultId: 0,
+      cancelId: 2,
+      noLink: true,
+    });
+    if (choice === 0) mainWindow.reload();
+    else if (choice === 1) relaunchSafeMode();
+    else app.quit();
+  });
+
+  // 主文档加载失败（打包后 dist 缺失、开发服务器没起、磁盘错误）也要留证据
+  mainWindow.webContents.on('did-fail-load', (_event, errorCode, errorDescription, validatedURL, isMainFrame) => {
+    if (!isMainFrame) return;
+    appendCrashLog('did-fail-load', { errorCode, errorDescription, validatedURL });
+  });
+
+  // 安全基线：主窗口只允许停留在应用自身页面。
+  // 外部链接统一交给系统浏览器；新窗口一律拒绝（应用本身没有第二个渲染窗口。
+  const devServerUrl = process.env.SILVERMOON_DEV_SERVER_URL || 'http://localhost:5173';
+  const distIndexUrl = url.pathToFileURL(path.join(__dirname, '..', 'dist', 'index.html'));
+  const isAllowedAppUrl = (target) => {
+    try {
+      const parsed = new URL(target);
+      if (isDev) {
+        const dev = new URL(devServerUrl);
+        return parsed.origin === dev.origin;
+      }
+      if (parsed.protocol !== 'file:') return false;
+      return decodeURIComponent(parsed.pathname) === decodeURIComponent(distIndexUrl.pathname);
+    } catch (_) { return false; }
+  };
+  const openExternalIfSafe = (target) => {
+    if (isSafeExternalUrl(target)) shell.openExternal(target).catch(() => {});
+  };
+
+  mainWindow.webContents.setWindowOpenHandler(({ url: target }) => {
+    openExternalIfSafe(target);
+    return { action: 'deny' };
+  });
+  mainWindow.webContents.on('will-navigate', (event, target) => {
+    if (isAllowedAppUrl(target)) return;
+    event.preventDefault();
+    appendCrashLog('blocked-navigation', { target });
+    openExternalIfSafe(target);
+  });
+  mainWindow.webContents.on('will-redirect', (event, target) => {
+    if (isAllowedAppUrl(target)) return;
+    event.preventDefault();
+    appendCrashLog('blocked-redirect', { target });
+  });
+  mainWindow.webContents.on('will-attach-webview', (event) => {
+    event.preventDefault();
+    appendCrashLog('blocked-webview-attach', {});
+  });
+
   if (isDev) {
-    mainWindow.loadURL(process.env.SILVERMOON_DEV_SERVER_URL || 'http://localhost:5173');
+    mainWindow.loadURL(devServerUrl);
     if (process.env.SILVERMOON_DISABLE_DEVTOOLS !== '1') {
       mainWindow.webContents.openDevTools({ mode: 'detach' });
     }
@@ -1549,7 +3793,66 @@ function createWindow() {
 }
 
 // ── 应用启动 ──
+// ── 引擎子进程的生命周期 ────────────────────────────────────────────────────
+//
+// Electron 退出时**不会**自动收拾 spawn 出来的子进程。实测有用户重启应用后，
+// 上一次运行的引擎仍在跑：38 分钟、5.25 GB、占满一个核，父进程已变成 launchd，
+// 却还在和新运行抢资源 —— 表现是「解包很慢」，但界面完全正常，很难查。
+//
+// 两道防线：
+//   1. 退出时杀掉所有子进程（先 SIGTERM，800ms 后 SIGKILL）；
+//   2. 启动时清理父进程已死的遗留进程（崩溃/被强杀的情况，第 1 条兜不住）。
+let xigouQuitting = false;
+app.on('before-quit', (e) => {
+  if (xigouQuitting) return;
+  const mgr = peekXigouManager();
+  if (!mgr) return;
+  const n = mgr.killAllChildren(false);
+  if (n === 0) return;
+
+  // 留给引擎一点时间优雅退出，然后再放行退出流程
+  xigouQuitting = true;
+  e.preventDefault();
+  setTimeout(() => {
+    try { mgr.killAllChildren(true); } catch { /* 忽略 */ }
+    app.quit();
+  }, 800);
+});
+
+// Ctrl-C / kill 主进程时也要收拾干净
+for (const sig of ['SIGINT', 'SIGTERM']) {
+  process.on(sig, () => {
+    try { peekXigouManager()?.killAllChildren(true); } catch { /* 忽略 */ }
+    process.exit(0);
+  });
+}
+
+// 主进程的未捕获异常 / 未处理 Promise：只做日志，不改变 Node 原本的退出行为。
+// uncaughtExceptionMonitor 是 Node 的只读钩子，记录完仍然走默认的崩溃流程。
+process.on('uncaughtExceptionMonitor', (err, origin) => {
+  appendCrashLog('main-uncaught', {
+    origin,
+    message: err && err.message,
+    stack: err && err.stack,
+  });
+});
+process.on('unhandledRejection', (reason) => {
+  appendCrashLog('main-rejection', (reason && reason.stack) || String(reason));
+});
+
 app.whenReady().then(async () => {
+  // 清理上一次运行遗留的引擎进程。放在这里而不是 before-quit 的补位 ——
+  // 应用被强杀 / 崩溃时 before-quit 根本不会执行，只能靠下次启动来收尾。
+  // 判据很严：父进程必须是 launchd（PPID=1）且命令行含本程序的 sidecar 目录。
+  try {
+    const r = await getXigouManager().cleanupOrphanEngines();
+    if (r.killed > 0) {
+      console.log(`[xigou] 清理了 ${r.killed} 个上次遗留的引擎进程: ${r.pids.join(', ')}`);
+    }
+  } catch (e) {
+    console.warn('[xigou] 孤儿进程清理失败（不影响使用）:', e.message);
+  }
+
   // 注册本地媒体协议（绕过 HTTP→file:// 跨域限制，用于视频播放 / 标点图片）
   protocol.handle('local-media', (request) => {
     const rawPath = decodeURIComponent(request.url.slice('local-media://'.length)).trim();
@@ -1557,6 +3860,54 @@ app.whenReady().then(async () => {
     const fp = imagesDir ? resolveImagePath(imagesDir, rawPath) : null;
     if (!fp || !fs.existsSync(fp)) return new Response('Not Found', { status: 404 });
     return net.fetch(url.pathToFileURL(fp).toString());
+  });
+
+  // 角色语音离线文件：只允许读 user_images/voice 内的文件。
+  // URL 形如 voice-media://c-123%2F<sha1>.mp3，decode 后做 realpath 级别的包含性校验。
+  protocol.handle('voice-media', (request) => {
+    try {
+      if (!dbDir) return new Response('Not Found', { status: 404 });
+      const raw = decodeURIComponent(request.url.slice('voice-media://'.length)).trim();
+      if (!raw) return new Response('Bad Request', { status: 400 });
+      const root = path.resolve(getVoiceDownloadsDir());
+      const fp = path.resolve(root, raw.replace(/^[/\\]+/, ''));
+      if (fp !== root && !fp.startsWith(root + path.sep)) {
+        return new Response('Forbidden', { status: 403 });
+      }
+      if (!fs.existsSync(fp) || !fs.statSync(fp).isFile()) {
+        return new Response('Not Found', { status: 404 });
+      }
+      // 解析软链后仍然必须在 voice 目录内
+      const realRoot = fs.realpathSync(root);
+      const realFile = fs.realpathSync(fp);
+      if (realFile !== realRoot && !realFile.startsWith(realRoot + path.sep)) {
+        return new Response('Forbidden', { status: 403 });
+      }
+      return net.fetch(url.pathToFileURL(realFile).toString());
+    } catch (e) {
+      return new Response(`Error: ${e.message}`, { status: 500 });
+    }
+  });
+
+  // 析构万理：导出目录内的媒体直读。
+  //
+  // 为什么不用现有的 local-media：那个协议被限定在图片目录内（resolveImagePath），
+  // 无法用于任意导出目录。这里改为「按登记根目录做包含性校验」——
+  // 只有用户显式选择过的导出目录才可读，且用 realpath 解析软链后再比较，
+  // 避免通过符号链接绕过前缀检查读到根目录之外的文件。
+  protocol.handle('xigou-media', (request) => {
+    try {
+      const raw = decodeURIComponent(request.url.slice('xigou-media://'.length)).trim();
+      if (!raw) return new Response('Bad Request', { status: 400 });
+
+      const mgr = getXigouManager();
+      if (!mgr.isMediaAllowed(raw)) return new Response('Forbidden', { status: 403 });
+      if (!fs.existsSync(raw)) return new Response('Not Found', { status: 404 });
+
+      return net.fetch(url.pathToFileURL(raw).toString());
+    } catch (e) {
+      return new Response(`Error: ${e.message}`, { status: 500 });
+    }
   });
 
   // 关闭 Chromium Autofill（Electron 不支持，避免终端报 Autofill.enable 错误）
@@ -1580,6 +3931,13 @@ app.whenReady().then(async () => {
 
   createWindow();
 
+  // 启动后延迟检查成就目录更新：不阻塞首屏，失败只记录状态，不影响已有内置数据。
+  try {
+    getAchievementStore().startAutoSync({ delayMs: 12000 });
+  } catch (e) {
+    console.warn('[achievements] 自动更新初始化失败:', e.message);
+  }
+
   // macOS 保留标准菜单，Windows 移除菜单栏
   if (process.platform === 'darwin') {
     Menu.setApplicationMenu(Menu.buildFromTemplate([
@@ -1600,7 +3958,13 @@ app.whenReady().then(async () => {
 });
 
 // 退出前先销毁隐藏的缩略图工作窗口，避免它阻止窗口全部关闭
-app.on('before-quit', () => { destroyRendererThumbnailWorker(); });
+app.on('before-quit', () => {
+  destroyRendererThumbnailWorker();
+  // 强杀仍在运行的解包侧车进程，避免退出终端后残留 dotnet 子进程
+  try { getXigouManager().disposeAll(); } catch (_) {}
+  // 停掉 IPA 构建，避免残留 vite / xcrun / codesign 子进程
+  try { stopIpaBuild(true); } catch (_) {}
+});
 
 app.on('window-all-closed', () => {
   // 隐藏的缩略图工作窗口必须先销毁，否则它会让 window-all-closed 永不触发
@@ -1627,6 +3991,16 @@ ipcMain.handle('window-get-position', () => {
 });
 ipcMain.handle('window-set-position', (_event, x, y) => {
   if (mainWindow) mainWindow.setPosition(x, y);
+});
+
+// ── 崩溃兜底：渲染进程错误落盘 + 安全模式重启 ──
+ipcMain.handle('log-renderer-error', (_event, payload) => {
+  appendCrashLog('renderer-error', payload);
+  return true;
+});
+ipcMain.handle('relaunch-safe-mode', () => {
+  relaunchSafeMode();
+  return true;
 });
 
 ipcMain.handle('select-db-location', async () => {
@@ -1726,7 +4100,7 @@ ipcMain.handle('select-album-folder', async () => {
 // ── 读取/保存相册标签文件（image_tag.json）──
 ipcMain.handle('read-album-tags', () => {
   try {
-    const cfg = loadUserConfig();
+    const cfg = _getUserConfigCache();
     const p = cfg?.albumFolderPath ? path.join(cfg.albumFolderPath, 'image_tag.json') : null;
     if (!p || !fs.existsSync(p)) return { success: true, data: {} };
     return { success: true, data: JSON.parse(fs.readFileSync(p, 'utf-8')) };
@@ -1737,7 +4111,7 @@ ipcMain.handle('read-album-tags', () => {
 
 ipcMain.handle('save-album-tags', (_event, data) => {
   try {
-    const cfg = loadUserConfig();
+    const cfg = _getUserConfigCache();
     const p = cfg?.albumFolderPath ? path.join(cfg.albumFolderPath, 'image_tag.json') : null;
     if (!p) return { error: '无相册路径' };
     fs.writeFileSync(p, JSON.stringify(data, null, 2));
@@ -2181,7 +4555,7 @@ ipcMain.handle('delete-extra-files', (_event, packPath, filePaths) => {
 ipcMain.handle('set-active-image-pack', (_event, packName) => {
   try {
     if (!dbDir) return { success: false, error: '数据库未初始化' };
-    const userConfig = loadUserConfig();
+    const userConfig = _getUserConfigCache();
     userConfig.activeImagePack = packName;
     saveUserConfig(userConfig);
     clearSizeCache();
@@ -2195,7 +4569,7 @@ ipcMain.handle('set-active-image-pack', (_event, packName) => {
 ipcMain.handle('clear-active-image-pack', () => {
   try {
     if (!dbDir) return { success: false, error: '数据库未初始化' };
-    const userConfig = loadUserConfig();
+    const userConfig = _getUserConfigCache();
     delete userConfig.activeImagePack;
     saveUserConfig(userConfig);
     clearSizeCache();
@@ -2425,6 +4799,13 @@ function seedDatabase() {
     db.run('COMMIT');
     db.exec('PRAGMA foreign_keys = ON');
 
+    // 全新库：migrateSchema 在 schema.sql 之前跑过（game_data 还不存在会提前返回），
+    // 所以内置的北陆图书馆 / 角色语音要在这里补一次。
+    ensureNorthlandLibrary();
+    ensureWisehallLibrary();
+    ensureCharacterVoices();
+    ensureQuestLibrary();
+
     const afterCount = dbAll(
       'SELECT SUM(cnt) as total FROM (' + countTables.map(t => `SELECT COUNT(*) as cnt FROM ${t}`).join(' UNION ALL ') + ')',
       []
@@ -2481,8 +4862,15 @@ ipcMain.handle('update-database', () => {
     // 备份 related_links 和 websites 数据（更新种子数据会清空基准库）
     let relatedBackup = null
     let websitesBackup = null
+    // 北陆图书馆 / 角色语音属于可爬取的派生数据：更新基准数据不应把用户同步到的最新内容重置回随包版本
+    let northlandBackup = null
+    let northlandMetaBackup = null
+    let voicesBackup = null
     try { relatedBackup = dbAll('SELECT * FROM related_links', []) } catch (_) {}
     try { websitesBackup = dbAll('SELECT * FROM websites', []) } catch (_) {}
+    try { northlandBackup = dbAll('SELECT * FROM northland_entries', []) } catch (_) {}
+    try { northlandMetaBackup = dbAll('SELECT * FROM northland_meta', []) } catch (_) {}
+    try { voicesBackup = dbAll('SELECT * FROM character_voices', []) } catch (_) {}
     // 只关闭基准库（不碰 user.db — userDbSave 会额外改写 user.db 文件）
     const basePath = getDbPath(dbDir);
     if (db) { db.close(); db = null; }
@@ -2512,6 +4900,38 @@ ipcMain.handle('update-database', () => {
         }
         console.log('[update-database] restored', websitesBackup.length, 'websites')
       } catch (e) { console.warn('[update-database] failed to restore websites:', e.message) }
+    }
+    // 恢复北陆图书馆（可能是开发者同步到的最新版本）
+    if (northlandBackup && northlandBackup.length > 0) {
+      try {
+        dbRun('DELETE FROM northland_entries')
+        for (const row of northlandBackup) {
+          dbRun(`INSERT OR REPLACE INTO northland_entries
+            (entry_key, parent_key, level, title, subtitle, path, content, summary, sort_order, anchor, source_url, updated_at)
+            VALUES (?,?,?,?,?,?,?,?,?,?,?,?)`,
+            [row.entry_key, row.parent_key, row.level, row.title, row.subtitle, row.path, row.content,
+              row.summary, row.sort_order, row.anchor, row.source_url, row.updated_at])
+        }
+        if (northlandMetaBackup && northlandMetaBackup.length > 0) {
+          const m = northlandMetaBackup[0]
+          dbRun(`INSERT OR REPLACE INTO northland_meta
+            (id, source_page, source_url, revision, entry_count, intro, last_synced_at, seed_version) VALUES (1,?,?,?,?,?,?,?)`,
+            [m.source_page, m.source_url, m.revision, m.entry_count, m.intro, m.last_synced_at, m.seed_version ?? 0])
+        }
+        console.log('[update-database] restored', northlandBackup.length, 'northland entries')
+      } catch (e) { console.warn('[update-database] failed to restore northland entries:', e.message) }
+    }
+    // 恢复角色语音（按角色批量爬取的结果）
+    if (voicesBackup && voicesBackup.length > 0) {
+      try {
+        dbRun('DELETE FROM character_voices')
+        for (const row of voicesBackup) {
+          dbRun(`INSERT INTO character_voices
+            (character_id, category, title, content, sort_order, source_url) VALUES (?,?,?,?,?,?)`,
+            [row.character_id, row.category, row.title, row.content, row.sort_order, row.source_url])
+        }
+        console.log('[update-database] restored', voicesBackup.length, 'character voices')
+      } catch (e) { console.warn('[update-database] failed to restore character voices:', e.message) }
     }
     dbSave();
     return result;
@@ -3239,6 +5659,75 @@ ipcMain.handle('map-list-tiles', (_event, mapId) => {
   }
 });
 
+// 把数组切成固定大小的批次，避免 SQLite 变量数量超限
+function chunkArray(list, size) {
+  const chunks = [];
+  for (let i = 0; i < list.length; i += size) chunks.push(list.slice(i, i + size));
+  return chunks;
+}
+
+// 删除敌情页里引用这些摹忆中枢实例的关联（自动 enemy_locations + 手动 enemy_manual_locations）。
+// 关联表没有外键，数据库又开了 PRAGMA foreign_keys=OFF，所以必须显式清理。
+function deleteEnemyLocationLinks(placementIds) {
+  if (!db) return 0;
+  const ids = [...new Set((placementIds || []).map(id => String(id || '')).filter(Boolean))];
+  if (ids.length === 0) return 0;
+  let deleted = 0;
+  for (const chunk of chunkArray(ids, 400)) {
+    const placeholders = chunk.map(() => '?').join(',');
+    for (const table of ['enemy_locations', 'enemy_manual_locations']) {
+      try {
+        deleted += dbRun(`DELETE FROM ${table} WHERE placement_id IN (${placeholders})`, chunk).changes;
+      } catch (_) { /* 旧库可能还没有敌情关联表 */ }
+    }
+  }
+  return deleted;
+}
+
+// 启动时清理历史遗留：敌情关联指向的标点实例已经不存在。
+// 只处理有 placement_id 的关联；没有 placement_id 的旧自动记录保持原样。
+function pruneOrphanEnemyLocationLinks() {
+  if (!db) return 0;
+  try {
+    const tables = new Set(dbAll("SELECT name FROM sqlite_master WHERE type = 'table'", []).map(row => String(row.name)));
+    if (!tables.has('enemy_locations') && !tables.has('enemy_manual_locations')) return 0;
+    const validPlacements = new Set();
+    try {
+      for (const row of dbAll('SELECT id FROM map_marker_placements', [])) validPlacements.add(String(row.id));
+    } catch (_) {}
+    if (userDb) {
+      try {
+        for (const row of dbAllOnDb(userDb, 'SELECT id FROM map_marker_placements', [])) validPlacements.add(String(row.id));
+      } catch (_) {}
+    }
+    let deleted = 0;
+    for (const table of ['enemy_locations', 'enemy_manual_locations']) {
+      if (!tables.has(table)) continue;
+      let rows = [];
+      try {
+        rows = dbAll(`SELECT id, placement_id FROM ${table} WHERE placement_id IS NOT NULL AND placement_id != ''`, []);
+      } catch (_) { continue; }
+      const orphanIds = rows
+        .filter(row => !validPlacements.has(String(row.placement_id)))
+        .map(row => row.id);
+      for (const chunk of chunkArray(orphanIds, 400)) {
+        const placeholders = chunk.map(() => '?').join(',');
+        try {
+          deleted += dbRun(`DELETE FROM ${table} WHERE id IN (${placeholders})`, chunk).changes;
+        } catch (_) {}
+      }
+    }
+    if (deleted > 0) {
+      dbSave();
+      console.log(`[enemies] 已清理 ${deleted} 条失效标点关联`);
+    }
+    return deleted;
+  } catch (e) {
+    console.warn('[enemies] 清理失效标点关联失败:', e.message);
+    return 0;
+  }
+}
+
 // 删除地图（含切片文件和数据库记录）
 ipcMain.handle('map-delete', async (_event, mapId) => {
   try {
@@ -3250,7 +5739,20 @@ ipcMain.handle('map-delete', async (_event, mapId) => {
     for (const t of tiles) {
       try { fs.unlinkSync(t.filepath); } catch (_) {}
     }
-    // 删除数据库记录（CASCADE 自动清理关联表）
+    // 清理敌情里引用该地图标点的关联；foreign_keys=OFF，CASCADE 不能依赖
+    const placementIds = [];
+    try {
+      for (const row of dbAll('SELECT id FROM map_marker_placements WHERE map_id = ?', [mapId])) placementIds.push(row.id);
+    } catch (_) {}
+    if (userDb) {
+      try {
+        for (const row of dbAllOnDb(userDb, 'SELECT id FROM map_marker_placements WHERE map_id = ?', [mapId])) placementIds.push(row.id);
+      } catch (_) {}
+    }
+    deleteEnemyLocationLinks(placementIds);
+    // 有些旧自动关联没有 placement_id，按 map_id 兜底清理
+    try { dbRun('DELETE FROM enemy_locations WHERE map_id = ?', [mapId]); } catch (_) {}
+    // 删除数据库记录
     dbRun("DELETE FROM map_maps WHERE id = ?", [mapId]);
     dbSave();
     return { success: true };
@@ -3279,13 +5781,35 @@ ipcMain.handle('map-update-marker-category', (_event, markerId, category) => {
   } catch (e) { return { error: e.message }; }
 });
 
-// 删除标点模板
+// 删除标点模板（同时清掉基准库与 user.db 中的实例）
+// 注意：数据库连接设置了 PRAGMA foreign_keys = OFF，不能依赖 ON DELETE CASCADE。
 ipcMain.handle('map-delete-marker', (_event, markerId) => {
   try {
     if (!db) throw new Error('数据库未初始化');
+    // 先收集实例 ID，删完 placement 后就无法再按 marker_id 反查敌情关联了
+    const placementIds = [];
+    try {
+      for (const row of dbAll("SELECT id FROM map_marker_placements WHERE marker_id = ?", [markerId])) placementIds.push(row.id);
+    } catch (_) {}
+    if (userDb) {
+      try {
+        for (const row of dbAllOnDb(userDb, "SELECT id FROM map_marker_placements WHERE marker_id = ?", [markerId])) placementIds.push(row.id);
+      } catch (_) {}
+    }
+    let deletedPlacements = 0;
+    if (userDb) {
+      try {
+        const userRes = dbRunOnDb(userDb, "DELETE FROM map_marker_placements WHERE marker_id = ?", [markerId]);
+        deletedPlacements += userRes.changes;
+        if (userRes.changes > 0) userDbSave();
+      } catch (_) { /* userDb 无此表，跳过 */ }
+    }
+    const baseRes = dbRun("DELETE FROM map_marker_placements WHERE marker_id = ?", [markerId]);
+    deletedPlacements += baseRes.changes;
     dbRun("DELETE FROM map_markers WHERE id = ?", [markerId]);
+    const deletedEnemyLinks = deleteEnemyLocationLinks(placementIds);
     dbSave();
-    return { success: true };
+    return { success: true, deletedPlacements, deletedEnemyLinks };
   } catch (e) { return { error: e.message }; }
 });
 
@@ -3350,12 +5874,52 @@ ipcMain.handle('map-delete-placement', (_event, placementId) => {
     if (userDb) {
       try {
         const res = dbRunOnDb(userDb, "DELETE FROM map_marker_placements WHERE id = ?", [placementId]);
-        if (res.changes > 0) { userDbSave(); return { success: true }; }
+        if (res.changes > 0) {
+          const deletedEnemyLinks = deleteEnemyLocationLinks([placementId]);
+          if (deletedEnemyLinks > 0) dbSave();
+          userDbSave();
+          return { success: true, deletedEnemyLinks };
+        }
       } catch (_) { /* userDb 无此表，fallback 到基准库 */ }
     }
     dbRun("DELETE FROM map_marker_placements WHERE id = ?", [placementId]);
+    const deletedEnemyLinks = deleteEnemyLocationLinks([placementId]);
     dbSave();
-    return { success: true };
+    return { success: true, deletedEnemyLinks };
+  } catch (e) { return { error: e.message }; }
+});
+
+// 批量删除已放置标点（标点管理器清理实例用）
+ipcMain.handle('map-delete-placements', (_event, placementIds) => {
+  try {
+    if (!db && !userDb) throw new Error('数据库未初始化');
+    const ids = Array.isArray(placementIds)
+      ? [...new Set(placementIds.filter(id => typeof id === 'string' && id))]
+      : [];
+    if (ids.length === 0) return { success: true, deleted: 0, deletedEnemyLinks: 0 };
+    // SQLite 的变量数量有上限（默认 999），实例多的标点必须分批删。
+    const chunkSize = 400;
+    const chunks = [];
+    for (let i = 0; i < ids.length; i += chunkSize) chunks.push(ids.slice(i, i + chunkSize));
+    let deleted = 0;
+    if (userDb) {
+      try {
+        for (const chunk of chunks) {
+          const placeholders = chunk.map(() => '?').join(',');
+          const userRes = dbRunOnDb(userDb, `DELETE FROM map_marker_placements WHERE id IN (${placeholders})`, chunk);
+          deleted += userRes.changes;
+        }
+        userDbSave();
+      } catch (_) { /* userDb 无此表，跳过 */ }
+    }
+    for (const chunk of chunks) {
+      const placeholders = chunk.map(() => '?').join(',');
+      const baseRes = dbRun(`DELETE FROM map_marker_placements WHERE id IN (${placeholders})`, chunk);
+      deleted += baseRes.changes;
+    }
+    const deletedEnemyLinks = deleteEnemyLocationLinks(ids);
+    dbSave();
+    return { success: true, deleted, deletedEnemyLinks };
   } catch (e) { return { error: e.message }; }
 });
 
@@ -3459,6 +6023,41 @@ ipcMain.handle('map-reset-user-config', (_event, mapId) => {
     userDbSave();
     return { success: true };
   } catch (e) { return { success: true }; }
+});
+
+// ── 基准库 settings（随基准库走的默认值，如画廊卡片大小）──
+//
+// 为什么不直接用 db-query 读写 settings：
+//   ① 写：非开发者模式下 db-query 会把写操作转成 user.db 增量，而 user.db 没有 settings 表，
+//      写会静默失败；这里明确只改基准库，与开发者模式开关无关。
+//   ② 读：settings 没有 id 列，_user_delta 合并逻辑（applyTableDeltas 按 row.id 匹配）
+//      对它本就无效，基准库是唯一来源 —— 干脆走专用通道，语义一目了然。
+// 注意：settings 行会被「更新数据库」用 seed.sql 重建（INSERT OR IGNORE），
+// 所以随版本发布的默认值必须同时写进 seed.sql，读取侧也要有内置兜底。
+
+// 读取单个键（不存在时 value 为 null，调用方回落到内置默认）
+ipcMain.handle('settings-get-baseline', (_event, key) => {
+  try {
+    if (!db) return { value: null };
+    const rows = dbAll('SELECT value FROM settings WHERE key = ?', [String(key)]);
+    return { value: rows.length ? rows[0].value : null };
+  } catch (e) {
+    console.error('[settings] get-baseline error:', e.message);
+    return { error: e.message };
+  }
+});
+
+// 写入单个键到基准库并落盘
+ipcMain.handle('settings-set-baseline', (_event, key, value) => {
+  try {
+    if (!db) throw new Error('数据库未初始化');
+    dbRun('INSERT OR REPLACE INTO settings (key, value) VALUES (?, ?)', [String(key), String(value)]);
+    dbSave();
+    return { success: true };
+  } catch (e) {
+    console.error('[settings] set-baseline error:', e.message);
+    return { error: e.message };
+  }
 });
 
 // 在指定数据库上执行 dbAll
@@ -3595,6 +6194,11 @@ ipcMain.handle('delete-image', (_event, filename) => {
     }
     return { success: true, deleted: false };
   } catch (e) { return { error: e.message }; }
+});
+
+// 预热缩略图隐藏窗口（大图板块进入时调用，避免首张 4K 壁纸等待窗口创建）
+ipcMain.handle('warm-thumb-worker', () => {
+  try { warmRendererThumbnail(); return true; } catch (_) { return false; }
 });
 
 ipcMain.handle('read-image', async (_event, filename, maxWidth) => {
@@ -4013,6 +6617,103 @@ ipcMain.handle('delete-user-image', (_event, filename) => {
   } catch (e) { return { error: e.message }; }
 });
 
+// ── 阅览：文档导入 / 列表 / 读取 / 删除 ──
+async function copyReaderDocs(sources) {
+  const dir = getReaderDocDir();
+  const imported = [];
+  for (const src of sources) {
+    try {
+      if (typeof src !== 'string' || !isReaderDocExt(src)) continue;
+      const stat = await fsPromises.stat(src);
+      if (!stat.isFile()) continue;
+      const filename = path.basename(src).replace(/[\\/:*?"<>|]/g, '_');
+      const dest = uniqueReaderDest(dir, filename);
+      await fsPromises.copyFile(src, dest);
+      const copied = await fsPromises.stat(dest);
+      imported.push({
+        name: path.relative(getUserImagesDir(dbDir), dest).split(path.sep).join('/'),
+        size: copied.size,
+        mtimeMs: copied.mtimeMs,
+        format: path.extname(dest).slice(1).toLowerCase(),
+      });
+    } catch (_) {
+      // 单个文件失败不影响其它文件。
+    }
+  }
+  return imported;
+}
+
+ipcMain.handle('list-reader-docs', () => {
+  try {
+    if (!dbDir) throw new Error('数据库未初始化');
+    return { success: true, docs: listReaderDocs(), dir: getReaderDocDir() };
+  } catch (e) { return { error: e.message }; }
+});
+
+ipcMain.handle('import-reader-docs', async () => {
+  try {
+    const result = await dialog.showOpenDialog(mainWindow, {
+      title: '导入书籍到阅览',
+      properties: ['openFile', 'multiSelections'],
+      filters: [
+        { name: '电子书 / 文档', extensions: ['epub', 'pdf', 'txt', 'md', 'markdown'] },
+        { name: '所有文件', extensions: ['*'] },
+      ],
+    });
+    if (result.canceled || !result.filePaths.length) return { success: true, canceled: true, imported: [] };
+    const imported = await copyReaderDocs(result.filePaths);
+    return { success: true, imported };
+  } catch (e) { return { error: e.message }; }
+});
+
+ipcMain.handle('import-reader-doc-paths', async (_event, paths) => {
+  try {
+    if (!Array.isArray(paths) || !paths.length) return { success: true, imported: [] };
+    const imported = await copyReaderDocs(paths.slice(0, 50));
+    return { success: true, imported };
+  } catch (e) { return { error: e.message }; }
+});
+
+ipcMain.handle('read-reader-doc', async (_event, relPath) => {
+  try {
+    const info = resolveReaderDoc(relPath);
+    // 50MB 上限：避免一次 IPC 把渲染进程卡死
+    if (info.size > 50 * 1024 * 1024) throw new Error('文件超过 50MB，暂不支持');
+    const data = await fsPromises.readFile(info.abs);
+    return {
+      success: true,
+      name: info.rel,
+      format: info.ext.slice(1),
+      size: info.size,
+      mtimeMs: info.mtimeMs,
+      data: data.buffer.slice(data.byteOffset, data.byteOffset + data.byteLength),
+    };
+  } catch (e) { return { error: e.message }; }
+});
+
+ipcMain.handle('delete-reader-doc', async (_event, relPath) => {
+  try {
+    const info = resolveReaderDoc(relPath);
+    await fsPromises.unlink(info.abs);
+    return { success: true };
+  } catch (e) { return { error: e.message }; }
+});
+
+ipcMain.handle('reveal-reader-doc', async (_event, relPath) => {
+  try {
+    const info = resolveReaderDoc(relPath);
+    shell.showItemInFolder(info.abs);
+    return { success: true };
+  } catch (e) { return { error: e.message }; }
+});
+
+ipcMain.handle('open-reader-folder', async () => {
+  try {
+    const err = await shell.openPath(getReaderDocDir());
+    return err ? { error: err } : { success: true };
+  } catch (e) { return { error: e.message }; }
+});
+
 ipcMain.handle('rename-user-image', (_event, oldName, newName) => {
   try {
     if (!dbDir) throw new Error('数据库未初始化');
@@ -4087,6 +6788,51 @@ ipcMain.handle('backup-database', async () => {
   }
 });
 
+/**
+ * 导入前校验候选库，避免把空文件 / 别的数据库 / 损坏文件覆盖到现库。
+ * base 库要求核心表齐全；user 库要求带用户库标记表（老版本至少要有 related_links）。
+ */
+function inspectDatabaseFile(srcPath, isBase) {
+  const buf = fs.readFileSync(srcPath);
+  if (buf.length < 1024) throw new Error('文件过小，不是有效的 SQLite 数据库');
+  let testDb = null;
+  try {
+    testDb = new SQL.Database(buf);
+    const tables = new Set();
+    const res = testDb.exec("SELECT name FROM sqlite_master WHERE type='table'");
+    for (const row of (res?.[0]?.values || [])) tables.add(String(row[0]));
+    if (!tables.size) throw new Error('数据库里没有任何数据表');
+
+    if (isBase) {
+      const required = ['characters', 'weapons', 'artifacts', 'materials', 'foods', 'books'];
+      const missing = required.filter(t => !tables.has(t));
+      if (missing.length) throw new Error(`缺少必要的数据表：${missing.join('、')}，可能选错了数据库类型`);
+    } else {
+      const userMarkers = ['_user_delta', '_app_identity', 'related_links', 'ai_conversations'];
+      if (!userMarkers.some(t => tables.has(t))) {
+        throw new Error('不像是用户数据库（缺少 _user_delta 等用户表），可能选错了数据库类型');
+      }
+    }
+
+    const check = testDb.exec('PRAGMA quick_check');
+    const checkResult = String(check?.[0]?.values?.[0]?.[0] || 'ok');
+    if (checkResult.toLowerCase() !== 'ok') throw new Error(`数据库完整性检查未通过：${checkResult}`);
+    return { buf, tableCount: tables.size };
+  } finally {
+    try { testDb?.close(); } catch (_) {}
+  }
+}
+
+/** 导入前把当前库复制到 backups/，返回备份路径；当前库不存在时返回 null。 */
+function backupBeforeImport(isBase) {
+  const src = isBase ? getDbPath(dbDir) : getUserDbPath(dbDir);
+  if (!fs.existsSync(src)) return null;
+  const backupsDir = getBackupsDir();
+  const dest = path.join(backupsDir, `import-before_${beijingISO()}_${isBase ? 'base' : 'user'}.db`);
+  fs.copyFileSync(src, dest);
+  return dest;
+}
+
 // ── 导入数据库：用户选择导入基准库还是用户库 ──
 ipcMain.handle('import-database', async () => {
   try {
@@ -4116,32 +6862,53 @@ ipcMain.handle('import-database', async () => {
     if (!fs.existsSync(srcPath)) {
       return { success: false, error: '文件不存在' };
     }
-    // 验证是有效的 SQLite 文件
-    const buf = fs.readFileSync(srcPath);
-    try {
-      const testDb = new SQL.Database(buf);
-      testDb.close();
-    } catch (_) {
-      return { success: false, error: '所选文件不是有效的 SQLite 数据库' };
+    if (!dbDir) {
+      return { success: false, error: '数据库路径未设置' };
     }
 
-    if (isBase) {
-      // 导入基准库
-      closeDatabase();
-      const destPath = getDbPath(dbDir);
-      fs.copyFileSync(srcPath, destPath);
-      openDb(dbDir);
-    } else {
-      // 导入用户库
-      if (userDb) {
+    // 先检查候选库，再动现有数据；校验失败时什么都不改。
+    let inspected;
+    try {
+      inspected = inspectDatabaseFile(srcPath, isBase);
+    } catch (e) {
+      return { success: false, error: `所选文件无法导入：${e.message}` };
+    }
+
+    // 导入前自动备份，给用户留一条退路（备份可在 设置 → 高级 → 备份 里恢复）。
+    const backupPath = backupBeforeImport(isBase);
+    const destPath = isBase ? getDbPath(dbDir) : getUserDbPath(dbDir);
+
+    try {
+      if (isBase) {
+        closeDatabase();
+      } else if (userDb) {
         closeUserDb();
       }
-      const destPath = getUserDbPath(dbDir);
-      fs.copyFileSync(srcPath, destPath);
-      // 重新打开 user.db
-      openUserDb(dbDir);
+      // 用校验过的内存内容原子写入，避免 copy 到一半崩溃留下半个库。
+      atomicWriteFileSync(destPath, inspected.buf);
+      if (isBase) openDb(dbDir);
+      else openUserDb(dbDir);
+    } catch (e) {
+      // 写入或打开失败：用导入前备份回滚，避免应用停在一个打不开的库上。
+      if (backupPath) {
+        try {
+          atomicWriteFileSync(destPath, fs.readFileSync(backupPath));
+          if (isBase) { try { openDb(dbDir); } catch (_) {} }
+          else { try { openUserDb(dbDir); } catch (_) {} }
+        } catch (_) {}
+      }
+      return {
+        success: false,
+        error: `导入失败${backupPath ? '（已回滚到导入前备份）' : ''}：${e.message}`,
+      };
     }
-    return { success: true, dbType: isBase ? 'base' : 'user' };
+
+    return {
+      success: true,
+      dbType: isBase ? 'base' : 'user',
+      backup: backupPath ? path.basename(backupPath) : null,
+      tableCount: inspected.tableCount,
+    };
   } catch (e) {
     return { success: false, error: e.message };
   }
@@ -4249,13 +7016,13 @@ ipcMain.handle('restore-backup', (_event, filename) => {
       // 恢复用户库
       if (userDb) closeUserDb();
       const destPath = getUserDbPath(dbDir);
-      fs.copyFileSync(srcPath, destPath);
+      atomicWriteFileSync(destPath, buf);
       openUserDb(dbDir);
     } else {
       // 恢复基准库
       closeDatabase(); // 同时关闭 user.db
       const destPath = getDbPath(dbDir);
-      fs.copyFileSync(srcPath, destPath);
+      atomicWriteFileSync(destPath, buf);
       openDb(dbDir); // 重新打开两个库
     }
     return { success: true, dbType: isUserDb ? 'user' : 'base' };
@@ -4274,6 +7041,261 @@ ipcMain.handle('delete-backup', (_event, filename) => {
       return { success: false, error: '备份文件不存在' };
     }
     fs.unlinkSync(filePath);
+    return { success: true };
+  } catch (e) {
+    return { success: false, error: e.message };
+  }
+});
+
+
+
+// ═══════════════════════════════════════════
+// iOS 查询版 IPA 构建 / 导出
+// ═══════════════════════════════════════════
+
+let ipaBuildState = null;
+
+function getIpaProjectRoot() {
+  return isDev ? path.resolve(__dirname, '..') : null;
+}
+
+function getIpaPaths() {
+  const root = getIpaProjectRoot();
+  if (!root) return { root: null, script: null, ipa: null };
+  return {
+    root,
+    script: path.join(root, 'scripts', 'mobile', 'build-ios.sh'),
+    ipa: path.join(root, 'mobile', 'build', 'SilverMoonTerminal-unsigned.ipa'),
+  };
+}
+
+function findXcodeDeveloperDir() {
+  const candidates = [
+    process.env.DEVELOPER_DIR,
+    '/Applications/Xcode.app/Contents/Developer',
+    '/Applications/Xcode-beta.app/Contents/Developer',
+  ].filter(Boolean);
+  return candidates.find(dir => fs.existsSync(path.join(dir, 'usr/bin/xcodebuild'))) || null;
+}
+
+function getIpaBuildInfo() {
+  const { root, script, ipa } = getIpaPaths();
+  const info = {
+    platform: process.platform,
+    isDev: Boolean(isDev),
+    projectRoot: root,
+    script: script,
+    ipaPath: ipa,
+    ipaExists: false,
+    ipaSize: 0,
+    ipaModified: null,
+    canBuild: false,
+    busy: Boolean(ipaBuildState),
+    xcodeAvailable: false,
+    reason: '',
+  };
+
+  if (ipa && fs.existsSync(ipa)) {
+    try {
+      const stat = fs.statSync(ipa);
+      info.ipaExists = true;
+      info.ipaSize = stat.size;
+      info.ipaModified = stat.mtimeMs;
+    } catch (_) {}
+  }
+
+  const xcodeDir = findXcodeDeveloperDir();
+  info.xcodeAvailable = Boolean(xcodeDir);
+  info.developerDir = xcodeDir;
+
+  if (process.platform !== 'darwin') {
+    info.reason = 'IPA 构建仅支持 macOS。';
+  } else if (!root) {
+    info.reason = '当前是安装版，未包含移动端源码。请在项目源码目录中运行开发版后再生成 IPA。';
+  } else if (!fs.existsSync(script)) {
+    info.reason = '未找到 scripts/mobile/build-ios.sh，请确认项目文件完整。';
+  } else if (!fs.existsSync(path.join(root, 'mobile', 'ios', 'App', 'WebViewController.swift'))) {
+    info.reason = '未找到 mobile/ios 源码目录，请确认项目文件完整。';
+  } else if (!xcodeDir) {
+    info.reason = '未检测到 Xcode。请先安装 Xcode，并在 Xcode → Settings → Locations 中安装 iOS SDK。';
+  } else {
+    info.canBuild = true;
+  }
+  return info;
+}
+
+function sendIpaBuildProgress(payload) {
+  if (mainWindow && !mainWindow.isDestroyed()) {
+    mainWindow.webContents.send('ipa-build-progress', payload);
+  }
+}
+
+function stopIpaBuild(silent = false) {
+  const state = ipaBuildState;
+  if (!state) return false;
+  state.cancelled = true;
+  clearTimeout(state.timer);
+  try { process.kill(-state.child.pid, 'SIGTERM'); }
+  catch (_) { try { state.child.kill('SIGTERM'); } catch (_) {} }
+  const child = state.child;
+  setTimeout(() => {
+    try { process.kill(-child.pid, 'SIGKILL'); } catch (_) {}
+  }, 4000).unref?.();
+  if (!silent) {
+    sendIpaBuildProgress({ type: 'cancelling' });
+  }
+  return true;
+}
+
+ipcMain.handle('ipa-build-info', () => {
+  try {
+    return { success: true, info: getIpaBuildInfo() };
+  } catch (e) {
+    return { success: false, error: e.message };
+  }
+});
+
+ipcMain.handle('ipa-build', async () => {
+  if (ipaBuildState) return { success: false, error: '已有 IPA 构建任务正在进行。' };
+  const info = getIpaBuildInfo();
+  if (!info.canBuild) return { success: false, error: info.reason || '当前环境无法构建 IPA。' };
+
+  const { spawn } = require('child_process');
+  const extraPaths = ['/usr/local/bin', '/opt/homebrew/bin', '/usr/bin', '/bin', '/usr/sbin', '/sbin'];
+  const env = {
+    ...process.env,
+    DEVELOPER_DIR: info.developerDir,
+    PATH: [...new Set([...extraPaths, ...String(process.env.PATH || '').split(':').filter(Boolean)])].join(':'),
+    LANG: process.env.LANG || 'zh_CN.UTF-8',
+  };
+
+  let child;
+  try {
+    child = spawn('/bin/bash', [info.script], {
+      cwd: info.projectRoot,
+      env,
+      detached: true,
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+  } catch (e) {
+    return { success: false, error: e.message };
+  }
+
+  const state = {
+    child,
+    cancelled: false,
+    startedAt: Date.now(),
+    log: [],
+    timer: null,
+    finished: false,
+  };
+  ipaBuildState = state;
+
+  const pushLog = (text, stream) => {
+    const line = String(text || '').replace(/\r$/, '').slice(0, 800);
+    if (!line.trim()) return;
+    const entry = { type: 'log', text: line, stream: stream || 'out', time: Date.now() };
+    state.log.push(entry);
+    if (state.log.length > 300) state.log.splice(0, state.log.length - 300);
+    sendIpaBuildProgress(entry);
+  };
+
+  const attach = (stream, name) => {
+    let buffer = '';
+    stream.setEncoding('utf8');
+    stream.on('data', chunk => {
+      buffer += chunk;
+      let idx;
+      while ((idx = buffer.indexOf('\n')) >= 0) {
+        pushLog(buffer.slice(0, idx), name);
+        buffer = buffer.slice(idx + 1);
+      }
+      if (buffer.length > 2000) {
+        pushLog(buffer, name);
+        buffer = '';
+      }
+    });
+    stream.on('end', () => {
+      if (buffer.trim()) pushLog(buffer, name);
+      buffer = '';
+    });
+  };
+  attach(child.stdout, 'out');
+  attach(child.stderr, 'err');
+
+  const finish = (success, extra = {}) => {
+    if (state.finished) return;
+    state.finished = true;
+    clearTimeout(state.timer);
+    if (ipaBuildState === state) ipaBuildState = null;
+    sendIpaBuildProgress({
+      type: 'done',
+      success,
+      cancelled: state.cancelled,
+      elapsedMs: Date.now() - state.startedAt,
+      info: getIpaBuildInfo(),
+      log: state.log.slice(-100),
+      ...extra,
+    });
+  };
+
+  child.on('error', err => {
+    pushLog(err.message, 'err');
+    finish(false, { error: err.message });
+  });
+
+  child.on('close', (code, signal) => {
+    if (state.cancelled) {
+      finish(false, { error: '构建已取消。' });
+      return;
+    }
+    if (code === 0 && fs.existsSync(info.ipaPath)) {
+      pushLog('IPA 构建完成。');
+      finish(true, { ipaPath: info.ipaPath });
+    } else {
+      const suffix = signal ? `（signal: ${signal}）` : `（退出码: ${code}）`;
+      finish(false, { error: `IPA 构建失败${suffix}` });
+    }
+  });
+
+  state.timer = setTimeout(() => {
+    pushLog('构建超过 20 分钟，已自动终止。', 'err');
+    state.cancelled = true;
+    try { process.kill(-child.pid, 'SIGTERM'); } catch (_) {}
+  }, 20 * 60 * 1000);
+
+  sendIpaBuildProgress({ type: 'start', info, startedAt: state.startedAt });
+  return { success: true, started: true };
+});
+
+ipcMain.handle('ipa-build-cancel', () => {
+  const ok = stopIpaBuild();
+  return ok ? { success: true } : { success: false, error: '当前没有正在运行的构建任务。' };
+});
+
+ipcMain.handle('ipa-export', async () => {
+  try {
+    const info = getIpaBuildInfo();
+    if (!info.ipaExists) return { success: false, error: '还没有可导出的 IPA，请先生成。' };
+    const result = await dialog.showSaveDialog(mainWindow, {
+      title: '导出 iOS 查询版 IPA',
+      defaultPath: path.join(app.getPath('downloads'), 'SilverMoonTerminal-unsigned.ipa'),
+      filters: [{ name: 'iOS App', extensions: ['ipa'] }],
+    });
+    if (result.canceled || !result.filePath) return { success: false, message: '已取消' };
+    await fs.promises.copyFile(info.ipaPath, result.filePath);
+    const stat = await fs.promises.stat(result.filePath);
+    return { success: true, path: result.filePath, size: stat.size };
+  } catch (e) {
+    return { success: false, error: e.message };
+  }
+});
+
+ipcMain.handle('ipa-reveal', () => {
+  try {
+    const info = getIpaBuildInfo();
+    if (!info.ipaExists) return { success: false, error: 'IPA 文件不存在。' };
+    shell.showItemInFolder(info.ipaPath);
     return { success: true };
   } catch (e) {
     return { success: false, error: e.message };
@@ -4307,11 +7329,14 @@ function convertColorMarkup(text) {
     // 同时处理可能的其他 HTML 标签
     .replace(/<i>/g, '[i]').replace(/<\/i>/g, '[/i]')
     .replace(/<b>/g, '[b]').replace(/<\/b>/g, '[/b]');
-  // 3. 转换 LINK 附注标记
-  // S/P 前缀（技能/被动引用）：去掉 LINK 标签，保留文本
-  // N 前缀（附注）：转换为 [note="ID"]text[/note]
-  result = result.replace(/\{LINK#([SP]\d+)\}([\s\S]*?)\{\/LINK\}/g, '$2');
+  // 3. 转换 LINK 标记
+  // N 前缀（附注）：转换为 [note="ID"]text[/note]，必须排在通用规则之前
   result = result.replace(/\{LINK#(N\d+)\}([\s\S]*?)\{\/LINK\}/g, '[note="$1"]$2[/note]');
+  // 其余前缀（S/P 技能被动、T/TE 术语、以及未来新增的未知前缀）：
+  // 去掉 LINK 标签只保留文本；T1491 这类空链接会整体消失
+  result = result.replace(/\{LINK#[^{}]*\}([\s\S]*?)\{\/LINK\}/g, '$1');
+  // 兜底：清掉不成对或残留的 LINK 标记，避免原样显示给用户
+  result = result.replace(/\{LINK#[^{}]*\}/g, '').replace(/\{\/LINK\}/g, '');
   return result;
 }
 
@@ -4324,10 +7349,13 @@ function convertColorMarkup(text) {
  * 实测：不带 Referer → 567；带上 → 200。UA 换不换都一样。
  */
 const WIKI_REFERER = 'https://wiki.biligame.com/ys/';
+/** 观测枢静态接口同样校验来源：不带 Referer 时 search 接口回 403（纯文本 Forbidden）。 */
+const MIHOYO_REFERER = 'https://baike.mihoyo.com/';
 function extraHeadersFor(url) {
   try {
     const host = new URL(url).hostname;
     if (/(^|\.)biligame\.com$/i.test(host)) return { Referer: WIKI_REFERER };
+    if (/(^|\.)mihoyo\.com$/i.test(host)) return { Referer: MIHOYO_REFERER };
   } catch (_) { /* 非法 URL 交给下游报错 */ }
   return {};
 }
@@ -4339,7 +7367,7 @@ function httpError(status) {
 }
 
 // 通过 https 获取 JSON（Electron 主进程可用 Node.js http/https）
-async function fetchJson(url, timeoutMs = 90000) {
+async function fetchJson(url, timeoutMs = 90000, extraHeaders = {}) {
   // 优先使用 Chromium 网络栈（与浏览器行为一致：跟随系统代理、HTTP/2、连接复用），
   // 解决部分网络环境下 Node https 直连超时而浏览器正常的问题
   if (app.isReady() && net && typeof net.fetch === 'function') {
@@ -4351,6 +7379,7 @@ async function fetchJson(url, timeoutMs = 90000) {
           'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36',
           'Accept': 'application/json,*/*',
           ...extraHeadersFor(url),
+          ...extraHeaders,
         },
         signal: controller.signal,
       });
@@ -4372,6 +7401,7 @@ async function fetchJson(url, timeoutMs = 90000) {
         'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36',
         'Accept': 'application/json,*/*',
         ...extraHeadersFor(url),
+        ...extraHeaders,
       }
     }, (res) => {
       if (res.statusCode !== 200) {
@@ -4412,7 +7442,7 @@ async function fetchWithRetry(url, retries = 2, retryDelayMs = 1000) {
   throw lastErr;
 }
 
-async function fetchText(url, timeoutMs = 90000) {
+async function fetchText(url, timeoutMs = 90000, extraHeaders = {}) {
   // 优先使用 Chromium 网络栈（与浏览器行为一致），失败回退 Node https
   if (app.isReady() && net && typeof net.fetch === 'function') {
     const controller = new AbortController();
@@ -4423,6 +7453,7 @@ async function fetchText(url, timeoutMs = 90000) {
           'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36',
           'Accept': 'text/html,application/json,*/*',
           ...extraHeadersFor(url),
+          ...extraHeaders,
         },
         signal: controller.signal,
       });
@@ -4444,6 +7475,7 @@ async function fetchText(url, timeoutMs = 90000) {
         'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36',
         'Accept': 'text/html,application/json,*/*',
         ...extraHeadersFor(url),
+        ...extraHeaders,
       }
     }, (res) => {
       if (res.statusCode !== 200) {
@@ -4654,7 +7686,7 @@ let _lastGoodVersion = null;        // 最近一次真的取到过数据的版�
 function loadCachedDataVersion() {
   if (_lastGoodVersion) return _lastGoodVersion;
   try {
-    const cfg = loadUserConfig();
+    const cfg = _getUserConfigCache();
     const v = cfg && cfg.nanokaDataVersion;
     if (typeof v === 'string' && /^\d+(\.\d+)*$/.test(v)) _lastGoodVersion = v;
   } catch (_) {}
@@ -4665,7 +7697,7 @@ function rememberDataVersion(v) {
   if (!v || v === _lastGoodVersion) return;
   _lastGoodVersion = v;
   try {
-    const cfg = loadUserConfig();
+    const cfg = _getUserConfigCache();
     cfg.nanokaDataVersion = v;
     saveUserConfig(cfg);
   } catch (_) {}
@@ -4931,6 +7963,214 @@ async function scrapeCharacterStatsFromPage(characterId, existingWin = null) {
   }
 }
 
+// ── 国服卡池开池日（角色「上线日期」的校正锚点）──
+// wishes.start_date 记的就是国服开池日，而 nanoka 给的是游戏数据里的日期，两者并不总一致：
+// 51 名角色早一天、3 名晚一天、49 名本来就对（对照统计见 electron/release-date.cjs）。
+// 这里读出**生效**的开池日：基准库 + user.db 里用户对 wishes 的字段级增量
+// （非开发者模式下编辑落在 _user_delta 里，不合并的话会拿旧日历去校正）。
+function getBannerStartDates() {
+  if (!db) return new Set();
+  let rows = [];
+  try {
+    rows = dbAll('SELECT id, start_date FROM wishes');
+  } catch (e) {
+    console.warn('[getBannerStartDates] 读取 wishes 失败，上线日期不做校正：', e.message);
+    return new Set();
+  }
+  const byId = new Map(rows.map(r => [r.id, r.start_date]));
+  for (const d of getUserDeltas('wishes')) {
+    if (d.column_name !== 'start_date') continue;
+    if (d.op_type === 'delete') byId.delete(d.row_id);
+    else byId.set(d.row_id, d.new_value);
+  }
+  return collectBannerStartDates(byId.values());
+}
+
+// ── 角色语音：从 wiki 的「<角色名>语音」页面取中文语音文字 ──
+// 语音页失败不能影响角色主体数据，因此这里单独 try/catch，由调用方决定是否记录错误。
+async function fetchCharacterVoicePage(characterName) {
+  const base = String(characterName || '').replace(/（[^）]*）\s*$/, '').trim();
+  const candidates = [...new Set([characterName, base].filter(Boolean))];
+  let lastError = null;
+  for (const name of candidates) {
+    const pageTitle = name + '语音';
+    const url = 'https://wiki.biligame.com/ys/api.php?action=parse'
+      + '&page=' + encodeURIComponent(pageTitle)
+      + '&prop=wikitext&format=json&formatversion=2';
+    try {
+      const data = await fetchWithRetry(url, 2, 800);
+      if (data && data.error) throw new Error(data.error.code || data.error.info || 'parse error');
+      const wikitext = data && data.parse && data.parse.wikitext;
+      if (!wikitext) throw new Error('页面不存在');
+      const sourceUrl = 'https://wiki.biligame.com/ys/' + encodeURIComponent(pageTitle);
+      const parsed = characterVoiceCrawl.parseCharacterVoicePage(wikitext, name, sourceUrl);
+      if (parsed.voices.length > 0) {
+        return { ...parsed, page_title: pageTitle };
+      }
+      lastError = new Error('没有可用的语音模板');
+    } catch (e) {
+      lastError = e;
+    }
+  }
+  return {
+    voices: [], categories: [], source_url: '', page_title: '', has_voice_page: false,
+    error: lastError ? lastError.message : '',
+  };
+}
+
+// 只取角色语音文字（wiki 页面解析）；给开发者工具/测试一个不依赖 nanoka 的入口
+ipcMain.handle('crawl-character-voices', async (_event, characterName) => {
+  try {
+    const data = await fetchCharacterVoicePage(characterName);
+    if (!data.voices.length) {
+      return { success: false, error: data.error || `未找到角色语音页: ${characterName}` };
+    }
+    return { success: true, data };
+  } catch (e) {
+    console.error('[crawl-character-voices] error:', e.message);
+    return { success: false, error: e.message };
+  }
+});
+
+// 角色语音在线音频：按角色名返回米游社观测枢的四语言音频表。
+// 先查构建期种子 / 运行时缓存；没有时现场补抓并落缓存（新角色首次打开即可用）。
+ipcMain.handle('get-character-voice-audio', async (_event, characterName) => {
+  const name = String(characterName || '').trim();
+  if (!name) return { success: false, error: '角色名不能为空' };
+  try {
+    let data = getCharacterVoiceAudio(name);
+    if (!data) {
+      try {
+        data = await fetchAndCacheCharacterVoiceAudio(name, [], { timeoutMs: 15000, retries: 1 });
+      } catch (e) {
+        console.warn('[get-character-voice-audio] 在线补抓失败:', name, e.message);
+        return { success: false, error: `没有角色语音音频数据: ${name}（在线补抓失败：${e.message}）` };
+      }
+    }
+    if (!data) {
+      return { success: false, error: `没有角色语音音频数据: ${name}` };
+    }
+    return { success: true, data };
+  } catch (e) {
+    console.error('[get-character-voice-audio] error:', e.message);
+    return { success: false, error: e.message };
+  }
+});
+
+// 爬虫保存语音文字后调用：带本次抓到的文字，按标题 + 台词做精确对齐并补抓音频。
+ipcMain.handle('crawl-character-voice-audio', async (_event, characterName, localVoices) => {
+  try {
+    const data = await fetchAndCacheCharacterVoiceAudio(
+      characterName,
+      Array.isArray(localVoices) ? localVoices : [],
+      { timeoutMs: 30000, retries: 2 },
+    );
+    return { success: true, data };
+  } catch (e) {
+    console.error('[crawl-character-voice-audio] error:', e.message);
+    return { success: false, error: e.message };
+  }
+});
+
+// 角色语音在线音频连接检测：HEAD 只探测可达性，不下载音频内容。
+// 走主进程 net.fetch，遵循系统代理，也不受渲染层 CORS 限制。
+ipcMain.handle('probe-voice-audio-connection', async (_event, targetUrl) => {
+  const startedAt = Date.now();
+  try {
+    const url = new URL(String(targetUrl || ''));
+    if (url.protocol !== 'https:' || !voiceDownloads.isAllowedAudioUrl(url.toString())) {
+      throw new Error('检测地址无效');
+    }
+    if (!net || typeof net.fetch !== 'function') {
+      throw new Error('网络模块不可用');
+    }
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 6000);
+    try {
+      const response = await net.fetch(url.toString(), {
+        method: 'HEAD',
+        cache: 'no-store',
+        redirect: 'follow',
+        signal: controller.signal,
+      });
+      return {
+        success: true,
+        data: {
+          status: response.status,
+          latencyMs: Math.max(0, Date.now() - startedAt),
+          checkedAt: Date.now(),
+        },
+      };
+    } finally {
+      clearTimeout(timer);
+    }
+  } catch (e) {
+    const raw = String(e?.message || '');
+    const timedOut = e?.name === 'AbortError' || /ERR_ABORTED|ERR_TIMED_OUT|aborted/i.test(raw);
+    const message = timedOut
+      ? '连接超时'
+      : /ERR_NAME_NOT_RESOLVED|ERR_INTERNET_DISCONNECTED|ERR_NETWORK_CHANGED|ERR_CONNECTION|ERR_ADDRESS_UNREACHABLE|ERR_FAILED/i.test(raw)
+        ? '网络不可达'
+        : (raw || '连接检测失败');
+    return { success: false, error: message };
+  }
+});
+
+// 角色语音离线下载：单条 / 整个分类共用。进度通过 voice-download-progress 回传。
+ipcMain.handle('download-voice-audio', async (event, payload = {}) => {
+  try {
+    if (!dbDir) throw new Error('数据库未初始化');
+    const result = await voiceDownloads.downloadBatch({
+      userImagesDir: getUserImagesDir(dbDir),
+      payload,
+      fetchImpl: (targetUrl, options) => net.fetch(targetUrl, options),
+      onProgress: (progress) => {
+        try {
+          if (!event.sender.isDestroyed()) event.sender.send('voice-download-progress', progress);
+        } catch (_) { /* 窗口关闭时忽略 */ }
+      },
+    });
+    return { success: true, data: result };
+  } catch (e) {
+    console.error('[download-voice-audio] error:', e.message);
+    return { success: false, error: e.message };
+  }
+});
+
+// 移除离线语音：按稳定 key 删除 manifest 条目与对应音频文件。
+ipcMain.handle('remove-voice-downloads', async (_event, keys) => {
+  try {
+    if (!dbDir) throw new Error('数据库未初始化');
+    const data = await voiceDownloads.removeDownloads(getUserImagesDir(dbDir), keys);
+    return { success: true, data };
+  } catch (e) {
+    console.error('[remove-voice-downloads] error:', e.message);
+    return { success: false, error: e.message };
+  }
+});
+
+// 「我的下载」列表：读取 manifest 并剔除已不存在的本地文件。
+ipcMain.handle('get-voice-downloads', async () => {
+  try {
+    if (!dbDir) throw new Error('数据库未初始化');
+    const data = voiceDownloads.listDownloads(getUserImagesDir(dbDir));
+    return { success: true, data };
+  } catch (e) {
+    console.error('[get-voice-downloads] error:', e.message);
+    return { success: false, error: e.message };
+  }
+});
+
+// nanoka 对「启玄加强」类技能 / 被动 / 命座会同时给出两份文本：
+//   desc         —— 加强前的旧文本（长期不变）
+//   special_desc —— 加强后的完整文本（7.3 起甘雨、刻晴、胡桃等一批角色才有）
+// 旧版爬虫只读 desc，于是重爬只会写回旧文本，界面上看起来「加强没有爬到」。
+// special 为 true 且带 special_desc 时以加强后的文本为准；只有 desc 的条目不受影响。
+function pickTalentDescription(item) {
+  if (!item) return '';
+  return item.special_desc || item.desc || '';
+}
+
 ipcMain.handle('crawl-character', async (_event, characterName, options = {}) => {
   try {
     // 1. 查找角色ID
@@ -4964,6 +8204,12 @@ ipcMain.handle('crawl-character', async (_event, characterName, options = {}) =>
       if (rawType === '武器突破素材') return '武器突破';
       return rawType;
     }
+    // 上线日期按本地卡池日历校正：nanoka 的游戏数据日期不总是国服开池日
+    const releaseInfo = normalizeReleaseDate(ch.release_date, getBannerStartDates());
+    if (isCorrected(releaseInfo)) {
+      console.log(`[crawl-character] 上线日期校正 ${info.zh}: ${releaseInfo.raw} → ${releaseInfo.date}（${describeAction(releaseInfo.action)}）`);
+    }
+
     const result = {
       name_zh: info.zh,
       name_en: info.en,
@@ -4978,7 +8224,7 @@ ipcMain.handle('crawl-character', async (_event, characterName, options = {}) =>
       region_id: mapRegionId(ch.region),
       birthday: ch.birth && ch.birth[0] && ch.birth[1] ? `${String(ch.birth[0]).padStart(2,'0')}-${String(ch.birth[1]).padStart(2,'0')}` : '',
       affiliation: ch.native || '',
-      release_date: ch.release_date ? ch.release_date.split(' ')[0] : '',
+      release_date: releaseInfo.date,
       constellation_zh: ch.constellation || '',
       description_zh: convertColorMarkup(detail.desc || ''),
       // 基础属性（根据 stats_modifier 计算各级数值）
@@ -4994,6 +8240,9 @@ ipcMain.handle('crawl-character', async (_event, characterName, options = {}) =>
       ascension_materials: [],
       talent_materials: [],
       stories: [],
+      // 角色语音（只含中文文字：分类 + 语音类型 + 正文）
+      voices: [],
+      voice_source_url: '',
       // 时装
       outfits: [],
       // 特殊料理
@@ -5164,7 +8413,7 @@ ipcMain.handle('crawl-character', async (_event, characterName, options = {}) =>
       result.talents.push({
         type: skillTypeMap[idx] || 'normal_attack',
         name_zh: s.name || '',
-        description_zh: convertColorMarkup(s.desc || ''),
+        description_zh: convertColorMarkup(pickTalentDescription(s)),
         icon: (s.promote && s.promote['0'] && s.promote['0'].icon) ? s.promote['0'].icon : '',
         sort_order: idx + 1,
         skill_table: skillTable.rows.length > 0 ? skillTable : null,
@@ -5176,7 +8425,7 @@ ipcMain.handle('crawl-character', async (_event, characterName, options = {}) =>
       result.passives.push({
         type: 'passive',
         name_zh: p.name || '',
-        description_zh: convertColorMarkup(p.desc || ''),
+        description_zh: convertColorMarkup(pickTalentDescription(p)),
         icon: p.icon || '',
         sort_order: result.talents.length + idx + 1,
         skill_table: null,
@@ -5188,7 +8437,7 @@ ipcMain.handle('crawl-character', async (_event, characterName, options = {}) =>
       result.constellations.push({
         level: idx + 1,
         name_zh: c.name || '',
-        description_zh: convertColorMarkup(c.desc || ''),
+        description_zh: convertColorMarkup(pickTalentDescription(c)),
         icon: c.icon || '',
       });
     });
@@ -5363,43 +8612,27 @@ ipcMain.handle('crawl-character', async (_event, characterName, options = {}) =>
       });
     });
 
-    // 11. 解析时装
-    const costumes = ch.costume || {};
-    if (Array.isArray(costumes)) {
-      // 新格式：数组，quality===0 或 无icon 的是默认时装（排在首位）
-      const sorted = [...costumes].sort((a, b) => {
-        const aDef = !a.icon || a.quality === 0 ? 1 : 0;
-        const bDef = !b.icon || b.quality === 0 ? 1 : 0;
-        return bDef - aDef; // 默认在前
-      });
-      sorted.forEach(cs => {
-        const isDefault = !cs.icon || cs.quality === 0;
-        result.outfits.push({
-          name_zh: cs.name || (isDefault ? '默认时装' : ''),
-          description_zh: convertColorMarkup(cs.desc || ''),
-          image: cs.icon || '',
-          is_default: isDefault ? 1 : 0,
-        });
-      });
-    } else {
-      // 旧格式兼容：{ default_costume, costume_list }
-      if (costumes.default_costume) {
-        result.outfits.push({
-          name_zh: costumes.default_costume.name || '默认时装',
-          description_zh: convertColorMarkup(costumes.default_costume.desc || ''),
-          image: costumes.default_costume.icon || '',
-          is_default: 1,
-        });
-      }
-      (costumes.costume_list || []).forEach((cs, idx) => {
-        result.outfits.push({
-          name_zh: cs.name || '',
-          description_zh: convertColorMarkup(cs.desc || ''),
-          image: cs.icon || '',
-          is_default: 0,
-        });
-      });
+    // 10.5 角色语音：来自 wiki 的「<角色名>语音」页面
+    // 最近上线的角色可能还没有语音页；失败只记录错误，不影响角色主体数据。
+    try {
+      const voice = await fetchCharacterVoicePage(info.zh);
+      result.voices = voice.voices;
+      result.voice_source_url = voice.source_url || '';
+      result.voice_page = voice.page_title || '';
+      if (voice.error) result.voice_error = voice.error;
+      else if (voice.voices.length === 0) result.voice_error = '没有可用的语音页';
+    } catch (e) {
+      console.warn('[crawl-character] 角色语音获取失败:', info.zh, e.message);
+      result.voice_error = e.message;
     }
+
+    // 11. 解析时装
+    // nanoka 的 costume[*].icon 是方形头像（UI_AvatarIcon_*），全身立绘要按命名派生；
+    // 详细规则与后果见 electron/character-outfit.cjs 顶部注释。
+    result.outfits = parseOutfits(ch.costume, {
+      convertColorMarkup,
+      characterIcon: info.icon,
+    });
 
     // 12. 解析特殊料理
     const food = ch.special_food || {};
@@ -5423,7 +8656,15 @@ ipcMain.handle('crawl-character', async (_event, characterName, options = {}) =>
         image: nc.icon || '',
       };
     }
-    
+
+    // 14. 辅助源补空（玉璃 / 观测枢）：只补 nanoka 没给的字段，不覆盖已有值
+    try {
+      const filled = await auxSources.supplementCharacter(result, options);
+      if (filled.length > 0) console.log('[crawl-character] 辅助源补充:', info.zh, filled.join(', '));
+    } catch (e) {
+      console.warn('[crawl-character] 辅助源补充失败:', e.message);
+    }
+
     return { success: true, data: result };
   } catch (e) {
     console.error('[crawl-character] error:', e.message);
@@ -5454,7 +8695,7 @@ const CHALLENGE_TYPE_FILES = {
 };
 
 // 读取某类型挑战的 nanoka 目录（期数列表）
-ipcMain.handle('challenge-catalog', async (_event, type) => {
+ipcMain.handle('challenge-catalog', async (_event, type, options = {}) => {
   try {
     const file = CHALLENGE_TYPE_FILES[type];
     if (!file) return { success: false, error: `未知挑战类型: ${type}` };
@@ -5469,6 +8710,39 @@ ipcMain.handle('challenge-catalog', async (_event, type) => {
         end: (v.end || v.end_time || '').slice(0, 10),
       }))
       .sort((a, b) => (a.begin || '').localeCompare(b.begin || ''));
+
+    // 辅助源：玉璃按期数索引补 nanoka 缺的期（只加日期区间不与现有期重叠的）
+    // 目前只有深境螺旋的玉璃详情能转成 tower 形状，其余类型只做目录展示会
+    // 让用户点到无法填充的期，因此先只合并深境螺旋。
+    const { useAlioth } = auxSources.normalizeAux(options);
+    if (useAlioth && type === 'spiral_abyss') {
+      try {
+        const index = await auxSources.fetchAliothChallengeIndex(fetch, type);
+        const phases = (index && index.Phases) || [];
+        const overlaps = (begin, end) => list.some(item => {
+          if (!item.begin) return false;
+          const itemEnd = item.end || '9999-12-31';
+          return begin < itemEnd && end > item.begin;
+        });
+        for (const phase of phases) {
+          const parts = String(phase.Time || '').split(' - ').map(part => part.trim().replace(/\//g, '-'));
+          if (parts.length !== 2 || !parts[0] || !parts[1]) continue;
+          const [begin, end] = parts;
+          if (!/^\d{4}-\d{2}-\d{2}$/.test(begin) || !/^\d{4}-\d{2}-\d{2}$/.test(end)) continue;
+          if (overlaps(begin, end)) continue;
+          list.push({
+            id: `alioth:${phase._id}`,
+            name_zh: `第${phase._id}期（${phase.Ver}）`,
+            begin,
+            end,
+            auxSource: 'alioth',
+          });
+        }
+        list.sort((a, b) => (a.begin || '').localeCompare(b.begin || ''));
+      } catch (e) {
+        console.warn('[challenge-catalog] 玉璃目录补充失败:', e.message);
+      }
+    }
     return { success: true, data: list };
   } catch (e) {
     return { success: false, error: e.message };
@@ -5476,8 +8750,23 @@ ipcMain.handle('challenge-catalog', async (_event, type) => {
 });
 
 // 读取某期挑战的 nanoka 详情（原始 JSON，解析在渲染进程）
-ipcMain.handle('challenge-detail', async (_event, type, id) => {
+ipcMain.handle('challenge-detail', async (_event, type, id, options = {}) => {
   try {
+    // 玉璃补充期：目前只适配深境螺旋（塔的 12 层结构与 nanoka 一致）
+    if (String(id).startsWith('alioth:')) {
+      if (type !== 'spiral_abyss') {
+        return { success: false, error: '该期来自玉璃，暂不支持自动填充幻想真境剧诗 / 幽境危战，请手动录入' };
+      }
+      const phaseId = String(id).slice('alioth:'.length);
+      const detail = await auxSources.fetchAliothChallengeDetail(fetch, type, phaseId);
+      const data = auxSources.aliothAbyssToNanoka(detail, {
+        id: phaseId,
+        name: options.periodName || '',
+        begin: options.begin || '',
+        end: options.end || '',
+      });
+      return { success: true, data, keyOrder: null, auxSource: 'alioth' };
+    }
     const file = CHALLENGE_TYPE_FILES[type];
     if (!file) return { success: false, error: `未知挑战类型: ${type}` };
     const version = await getDataVersion();
@@ -5519,6 +8808,32 @@ ipcMain.handle('save-rate-csv', async (_event, { dirPath, filename, content }) =
   }
 });
 
+// ── 通用 XLSX 导出：渲染进程生成工作簿字节流（base64），主进程弹「另存为」──
+// 角色技能倍率表、数据板块表格都走这里，不再各自实现一套下载逻辑。
+ipcMain.handle('save-xlsx-file', async (_event, payload) => {
+  try {
+    const base64 = String(payload?.base64 || '');
+    if (!base64) throw new Error('工作簿数据为空');
+    let defaultName = String(payload?.defaultName || '导出.xlsx').replace(/[\\/:*?"<>|]/g, '_');
+    if (!/\.xlsx$/i.test(defaultName)) defaultName += '.xlsx';
+    const result = await dialog.showSaveDialog(mainWindow, {
+      title: payload?.title || '导出 XLSX',
+      defaultPath: defaultName,
+      filters: [{ name: 'Excel 工作簿', extensions: ['xlsx'] }],
+    });
+    if (result.canceled || !result.filePath) return { success: false, canceled: true };
+    let filePath = result.filePath;
+    if (!/\.xlsx$/i.test(filePath)) filePath += '.xlsx';
+    const buf = Buffer.from(base64, 'base64');
+    if (!buf.length) throw new Error('工作簿数据为空');
+    fs.writeFileSync(filePath, buf);
+    return { success: true, path: filePath, bytes: buf.length };
+  } catch (e) {
+    console.error('[save-xlsx-file] error:', e.message);
+    return { success: false, error: e.message };
+  }
+});
+
 // 默认输出目录：数据库目录下的 output 文件夹
 ipcMain.handle('get-rate-default-output', () => {
   try {
@@ -5546,94 +8861,106 @@ ipcMain.handle('select-output-folder', async () => {
   }
 });
 
-// ── 下载图片（从本地 HomDGCat 服务器）──
-const IMAGE_SERVER = 'http://localhost:2601';
+// ── 下载图片（技能/天赋图标优先本地 HomDGCat 镜像，其余走 nanoka CDN）──
+// 来源选择、错误翻译、并发闸都在 electron/image-source.js（纯逻辑，可单测）；
+// 这里只负责 IO：走既有 downloadImage（按内容嗅探扩展名 / 查重 / 缓存失效）。
+const materialDownloadLimiter = imageSource.createLimiter(imageSource.MATERIAL_DOWNLOAD_CONCURRENCY);
 
-function getImageUrl(iconName) {
-  if (!iconName) return null;
-  // 名片图片
-  if (iconName.startsWith('UI_NameCardPic_')) {
-    return `https://static.nanoka.cc/assets/gi/${iconName}.webp`;
+/** 单张图标下载走的网络栈：Chromium 优先，失败再回落 Node */
+async function fetchIconBinary(url, timeoutMs = 12000) {
+  // 同 fetchJson：Chromium 栈跟随系统代理、复用连接，能避开部分网络环境下
+  // Node https 直连"收到一半字节后挂住"的问题（技能/天赋图标只能走公网 CDN 时尤其明显）
+  if (app.isReady() && net && typeof net.fetch === 'function') {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), timeoutMs);
+    try {
+      const res = await net.fetch(url, {
+        headers: { 'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36', 'Accept': 'image/*,*/*' },
+        signal: controller.signal,
+      });
+      if (!res.ok) throw new Error(`HTTP ${res.status}: ${url}`);
+      return Buffer.from(await res.arrayBuffer());
+    } catch (e) {
+      if (e.name === 'AbortError') throw new Error(`Request timeout: ${url}`);
+      if (e.message && e.message.startsWith('HTTP ')) throw e;
+      // 传输层错误（ECONNRESET / AggregateError 等）再给 Node 一次机会
+    } finally {
+      clearTimeout(timer);
+    }
   }
-  // 技能图标（本地服务器）
-  if (iconName.startsWith('Skill_') || iconName.startsWith('UI_Talent_')) {
-    return `${IMAGE_SERVER}/homdgcat-res/AvatarSkill/${iconName}.png`;
-  }
-  // UI_ 前缀统一走 nanoka.cc（头像、物品、武器、圣遗物等）
-  if (iconName.startsWith('UI_')) {
-    return `https://static.nanoka.cc/assets/gi/${iconName}.webp`;
-  }
-  // 默认尝试 nanoka.cc
-  return `https://static.nanoka.cc/assets/gi/${iconName}.webp`;
+  return fetchBinary(url, timeoutMs);
 }
 
-function getImageFilename(iconName) {
-  if (!iconName) return '';
-  // 所有图片保留原始图标名作为文件名
-  // 注意：虽然 nanoka.cc 实际提供 webp，但保持 png 扩展名以兼容已有 DB 记录
-  return `${iconName}.png`;
+/** 本地镜像是否在线：Chromium 栈打一次回环请求，**拿到任何 HTTP 响应（含 404）都算在线** */
+async function probeLocalIconServer() {
+  const url = `${imageSource.LOCAL_ICON_SERVER}/`;
+  const timeoutMs = imageSource.LOCAL_PROBE_TIMEOUT_MS;
+  if (app.isReady() && net && typeof net.fetch === 'function') {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), timeoutMs);
+    try {
+      await net.fetch(url, { signal: controller.signal });
+      return true;
+    } catch (_) {
+      return false;
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+  return new Promise((resolve) => {
+    const req = require('http').get(url, (res) => { res.resume(); resolve(true); });
+    req.on('error', () => resolve(false));
+    req.setTimeout(timeoutMs, () => { req.destroy(); resolve(false); });
+  });
+}
+
+const localIconProbe = imageSource.createLocalServerProbe({
+  probe: probeLocalIconServer,
+  log: (level, message) => (level === 'warn' ? console.warn(message) : console.log(message)),
+});
+
+/** CDN 上的图标地址（食物/物品等一直走这里） */
+function getImageUrl(iconName) {
+  const name = imageSource.normalizeIconName(iconName);
+  if (!name) return null;
+  return imageSource.cdnIconUrl(name);
 }
 
 ipcMain.handle('download-material-image', async (_event, iconName) => {
   try {
     if (!dbDir) throw new Error('数据库未初始化');
-    const url = getImageUrl(iconName);
-    if (!url) return { success: false, error: '无效的图标名称' };
-    
-    const filename = getImageFilename(iconName);
+    const name = imageSource.normalizeIconName(iconName);
+    if (!name) return { success: false, error: '无效的图标名称' };
+
     const imagesDir = getImagesDir(dbDir);
-    
     // 如果已有同名图片（忽略扩展名），直接返回
-    const existing = resolveImagePath(imagesDir, filename);
+    const existing = resolveImagePath(imagesDir, name);
     if (existing) {
       return { success: true, filename: path.basename(existing), existed: true };
     }
-    
-    const destPath = path.join(imagesDir, filename);
 
-    // 收集候选 URL 列表：主 URL + fallback（技能图标增加 CDN 后备）
-    const urls = [url];
-    if ((iconName.startsWith('Skill_') || iconName.startsWith('UI_Talent_')) && url.startsWith('http://localhost')) {
-      urls.push(`https://static.nanoka.cc/assets/gi/${iconName}.webp`);
+    // 技能/天赋图标才需要问本地镜像；镜像不在时直接走 CDN，不再逐个图标白跑一次本地请求
+    const localAvailable = imageSource.isLocalFirstIcon(name) ? await localIconProbe.isAvailable() : false;
+    const candidates = imageSource.candidateUrls(name, { localAvailable });
+
+    const outcome = await imageSource.downloadIconFromSources(
+      candidates,
+      url => materialDownloadLimiter(() => downloadImage(url, name, 'png', { fetcher: fetchIconBinary })),
+    );
+    if (outcome.ok) {
+      const result = outcome.result;
+      return result.existed
+        ? { success: true, filename: result.filename, existed: true }
+        : { success: true, filename: result.filename };
     }
 
-    let imageData = null;
-    let lastError = null;
-    for (const tryUrl of urls) {
-      try {
-        imageData = await new Promise((resolve, reject) => {
-          const proto = tryUrl.startsWith('https') ? require('https') : require('http');
-          const req = proto.get(tryUrl, (res) => {
-            if (res.statusCode !== 200) {
-              reject(new Error(`HTTP ${res.statusCode}: ${tryUrl}`));
-              return;
-            }
-            const chunks = [];
-            res.on('data', chunk => chunks.push(chunk));
-            res.on('end', () => resolve(Buffer.concat(chunks)));
-          });
-          req.on('error', reject);
-          req.setTimeout(15000, () => {
-            req.destroy();
-            reject(new Error(`Request timeout: ${tryUrl}`));
-          });
-        });
-        break; // 下载成功
-      } catch (e) {
-        lastError = e;
-        console.log(`[download-material-image] fallback: ${tryUrl} failed, ${urls.length > 1 ? 'trying next...' : 'giving up'}`);
-      }
-    }
-    if (!imageData) {
-      return { success: false, error: (lastError || new Error('所有 URL 均失败')).message };
-    }
-    
-    fs.writeFileSync(destPath, imageData);
-    clearImagePathCache();
-    return { success: true, filename };
+    const error = `图标下载失败（${outcome.failures.join('；')}）`;
+    console.warn(`[download-material-image] ${name} ${error}`);
+    return { success: false, error };
   } catch (e) {
-    console.error('[download-material-image] error:', e.message);
-    return { success: false, error: e.message };
+    const error = imageSource.describeFetchError(e);
+    console.error('[download-material-image] error:', error);
+    return { success: false, error };
   }
 });
 
@@ -5725,15 +9052,22 @@ function fetchBinary(url, timeoutMs = 15000) {
  * 落盘扩展名以**内容**为准（webp/png/jpg/gif/bmp/svg），内容无法识别时才退回
  * 调用方给的 hint / URL 后缀 / png。文件已存在（忽略扩展名）时不重复下载。
  *
+ * @param {object} [options]
+ * @param {boolean} [options.force] 已有同名文件也重新下载
+ * @param {string} [options.subdir] 新文件写入的子目录（force 覆盖时沿用旧文件目录）
+ * @param {(url: string) => Promise<Buffer>} [options.fetcher] 取字节的函数，默认 fetchIconBinary
+ *   （Chromium 栈优先，失败回落 Node）
  * @returns {Promise<{ok: boolean, filename: string|null, existed?: boolean, error?: string}>}
  */
-async function downloadImage(url, iconName, ext = 'png') {
+async function downloadImage(url, iconName, ext = 'png', options = {}) {
   if (!dbDir || !url || !iconName) return { ok: false, filename: null, error: '参数不完整' };
   const imagesDir = getImagesDir(dbDir);
+  const baseName = path.basename(String(iconName));
+  const force = !!options.force;
 
   // 已有同名图片（忽略扩展名，所以能命中图包里历史遗留的 .png）
-  const existing = resolveImagePath(imagesDir, iconName);
-  if (existing) {
+  const existing = resolveImagePath(imagesDir, baseName);
+  if (existing && !force) {
     // 图包里可能同时存在 X.png 与 X.webp（历史遗留：早期版本把 webp 存成了 .png），
     // resolveImagePath 取体积最大的那个。这里**只读嗅探**、不擅自改名或删除：
     // 用户图包是共享资产，删掉"扩展名不对"的那份会连带丢掉更高分辨率的一份。
@@ -5750,16 +9084,45 @@ async function downloadImage(url, iconName, ext = 'png') {
   }
 
   try {
-    const imageData = await fetchBinary(url);
-    const realExt = sniffImageExt(imageData) || fallbackImageExt(url, ext);
-    const filename = `${iconName}.${realExt}`;
-    fs.writeFileSync(path.join(imagesDir, filename), imageData);
+    // 默认走 Chromium 栈优先（fetchIconBinary：同一网络里 Node https 会"收到一半字节
+    // 后挂住"，Chromium 正常），调用方也可以注入自己的取图函数
+    const fetcher = typeof options.fetcher === 'function' ? options.fetcher : fetchIconBinary;
+    const imageData = await fetcher(url);
+    const sniffedExt = sniffImageExt(imageData);
+    // 200 但不是图片（代理/镜像站的 HTML 错误页、JSON 报错体）：宁可这次算失败，
+    // 也不要把 HTML 存成 .png —— 同名文件以后会被当成"已下载"，永久坏图
+    if (!sniffedExt && imageSource.looksLikeMarkup(imageData)) {
+      throw new Error(`响应不是图片: ${url}`);
+    }
+    const realExt = sniffedExt || fallbackImageExt(url, ext);
+    // force 覆盖时写回旧文件所在目录（通常是 Book/），新文件按调用方指定的子目录
+    const targetDir = existing ? path.dirname(existing) : (options.subdir ? path.join(imagesDir, options.subdir) : imagesDir);
+    fs.mkdirSync(targetDir, { recursive: true });
+    const filename = `${baseName}.${realExt}`;
+    const targetPath = path.join(targetDir, filename);
+    fs.writeFileSync(targetPath, imageData);
+    // 同一基名的旧扩展名文件（.png/.jpg/.webp）一并清掉，避免 resolveImagePath 取到旧图
+    try {
+      for (const file of fs.readdirSync(targetDir)) {
+        if (file === filename) continue;
+        if (path.basename(file, path.extname(file)) === baseName) {
+          try { fs.unlinkSync(path.join(targetDir, file)); } catch (_) {}
+        }
+      }
+    } catch (_) {}
     clearImagePathCache();
+    // 主进程的 base64 内容缓存按绝对路径存，覆盖后必须让它失效，否则列表会读回旧图
+    for (const key of [..._imageContentCache.keys()]) {
+      if (path.basename(key, path.extname(key)) === baseName) _imageContentCache.delete(key);
+    }
     console.log('[downloadImage] saved:', filename);
-    return { ok: true, filename, existed: false };
+    return { ok: true, filename, existed: false, replaced: Boolean(existing) };
   } catch (e) {
-    console.error('[downloadImage] error:', url, e.message);
-    return { ok: false, filename: null, error: e.message };
+    // AggregateError（Node 20 的 happy-eyeballs 连接被拒）message 是空串，
+    // 直接用会把错误记成 "error: " —— 交给 describeFetchError 翻译成人话
+    const error = imageSource.describeFetchError(e);
+    console.error('[downloadImage] error:', url, error);
+    return { ok: false, filename: null, error };
   }
 }
 
@@ -6392,7 +9755,7 @@ ipcMain.handle('clean-unused-images', () => {
 });
 ipcMain.handle('get-user-config', () => {
   try {
-    const config = loadUserConfig();
+    const config = _getUserConfigCache();
     return { success: true, config };
   } catch (e) {
     return { success: false, error: e.message };
@@ -6458,7 +9821,7 @@ ipcMain.handle('betamemo-save-tasks', (_event, tasks) => {
 // 从 user.json 迁移旧 BetaMemo 数据到 user.db
 ipcMain.handle('betamemo-migrate-from-json', () => {
   try {
-    const config = loadUserConfig();
+    const config = _getUserConfigCache();
     const oldTasks = config?.betamemo_tasks;
     if (!oldTasks || oldTasks.length === 0) return { migrated: 0 };
     // 确保 userDb 可用（若之前被删除则重新创建）
@@ -6538,7 +9901,7 @@ ipcMain.handle('northlandbank-save-records', (_event, records) => {
 // 从 user.json 迁移北国银行数据到 user.db
 ipcMain.handle('northlandbank-migrate-from-json', () => {
   try {
-    const config = loadUserConfig();
+    const config = _getUserConfigCache();
     const oldRecords = config?.northlandbank_records;
     if (!oldRecords || oldRecords.length === 0) return { migrated: 0 };
     const udb = userDb || ensureUserDb();
@@ -6721,7 +10084,281 @@ ipcMain.handle('wishsim-rename-archive', (_e, id, name) => {
   }
 });
 
+// ── 神区话鉴：存档 + 自定义物品全局库 IPC ──
+// 与其它小程序一致，数据落在 user.db；图片文件由 import-user-image / import-user-image-file
+// 复制到 user_images，这里只保存文件名。
+const SHENQU_SCHEMA = [
+  `CREATE TABLE IF NOT EXISTS shenqu_archives (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL DEFAULT '未命名话鉴',
+    data_json TEXT NOT NULL,
+    cover_json TEXT,
+    created_at TEXT DEFAULT (datetime('now','localtime')),
+    updated_at TEXT DEFAULT (datetime('now','localtime'))
+  )`,
+  `CREATE TABLE IF NOT EXISTS shenqu_custom_items (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    image TEXT,
+    created_at TEXT DEFAULT (datetime('now','localtime')),
+    updated_at TEXT DEFAULT (datetime('now','localtime'))
+  )`,
+]
+
+function shenquDb() {
+  const udb = userDb || ensureUserDb()
+  if (!udb) throw new Error('用户数据库不可用（数据库路径尚未设置）')
+  // 兼容：旧 user.db 可能是在本功能加入之前创建的；这里再兜一次建表
+  for (const sql of SHENQU_SCHEMA) {
+    try { udb.exec(sql) } catch (_) {}
+  }
+  return udb
+}
+
+function parseShenquCover(raw) {
+  if (!raw) return null
+  try {
+    const value = JSON.parse(raw)
+    return value && typeof value === 'object' ? value : null
+  } catch (_) { return null }
+}
+
+ipcMain.handle('shenqu-list-archives', () => {
+  try {
+    // 只读：没有 user.db 时返回空列表，不为了读而创建一个空库
+    if (!userDb) return { success: true, archives: [] }
+    const udb = shenquDb()
+    const res = udb.exec(
+      "SELECT id, name, cover_json, created_at, updated_at, LENGTH(data_json) FROM shenqu_archives ORDER BY updated_at DESC, created_at DESC"
+    )
+    const archives = (res[0]?.values || []).map(([id, name, coverJson, createdAt, updatedAt, size]) => ({
+      id: String(id),
+      name: String(name || '未命名话鉴'),
+      cover: parseShenquCover(coverJson),
+      createdAt: createdAt || null,
+      updatedAt: updatedAt || null,
+      size: Number(size) || 0,
+    }))
+    return { success: true, archives }
+  } catch (e) {
+    console.error('[shenqu-list-archives] error:', e.message)
+    return { success: false, archives: [], error: e.message }
+  }
+})
+
+ipcMain.handle('shenqu-load-archive', (_e, id) => {
+  try {
+    if (!userDb) return { success: false, error: '存档不存在' }
+    const udb = shenquDb()
+    const stmt = udb.prepare(
+      'SELECT id, name, data_json, cover_json, created_at, updated_at FROM shenqu_archives WHERE id = ?'
+    )
+    stmt.bind([String(id)])
+    let row = null
+    if (stmt.step()) row = stmt.getAsObject()
+    stmt.free()
+    if (!row) return { success: false, error: '存档不存在' }
+    let data = null
+    try { data = JSON.parse(row.data_json) } catch (err) {
+      return { success: false, error: '存档内容损坏：' + err.message }
+    }
+    return {
+      success: true,
+      archive: {
+        id: String(row.id),
+        name: String(row.name || '未命名话鉴'),
+        data,
+        cover: parseShenquCover(row.cover_json),
+        createdAt: row.created_at || null,
+        updatedAt: row.updated_at || null,
+      },
+    }
+  } catch (e) {
+    console.error('[shenqu-load-archive] error:', e.message)
+    return { success: false, error: e.message }
+  }
+})
+
+ipcMain.handle('shenqu-save-archive', (_e, archive) => {
+  try {
+    const udb = shenquDb()
+    if (!archive || !archive.id) throw new Error('archive.id required')
+    const dataJson = JSON.stringify(archive.data ?? {})
+    const coverJson = archive.cover == null ? null : JSON.stringify(archive.cover)
+    const stmt = udb.prepare(
+      'INSERT INTO shenqu_archives (id, name, data_json, cover_json) VALUES (?, ?, ?, ?) ' +
+      "ON CONFLICT(id) DO UPDATE SET name = excluded.name, data_json = excluded.data_json, cover_json = excluded.cover_json, updated_at = datetime('now','localtime')"
+    )
+    stmt.bind([
+      String(archive.id),
+      String(archive.name || '未命名话鉴'),
+      dataJson,
+      coverJson,
+    ])
+    stmt.step()
+    stmt.free()
+    userDbSave()
+    return { success: true, bytes: dataJson.length }
+  } catch (e) {
+    console.error('[shenqu-save-archive] error:', e.message)
+    return { success: false, error: e.message }
+  }
+})
+
+ipcMain.handle('shenqu-delete-archive', (_e, id) => {
+  try {
+    if (!userDb) return { success: true }
+    const udb = shenquDb()
+    const stmt = udb.prepare('DELETE FROM shenqu_archives WHERE id = ?')
+    stmt.bind([String(id)])
+    stmt.step()
+    stmt.free()
+    userDbSave()
+    return { success: true }
+  } catch (e) {
+    console.error('[shenqu-delete-archive] error:', e.message)
+    return { success: false, error: e.message }
+  }
+})
+
+ipcMain.handle('shenqu-rename-archive', (_e, id, name) => {
+  try {
+    if (!userDb) return { success: false, error: '存档不存在' }
+    const udb = shenquDb()
+    const clean = String(name || '').trim() || '未命名话鉴'
+    const stmt = udb.prepare(
+      "UPDATE shenqu_archives SET name = ?, updated_at = datetime('now','localtime') WHERE id = ?"
+    )
+    stmt.bind([clean, String(id)])
+    stmt.step()
+    stmt.free()
+    userDbSave()
+    return { success: true, name: clean }
+  } catch (e) {
+    console.error('[shenqu-rename-archive] error:', e.message)
+    return { success: false, error: e.message }
+  }
+})
+
+ipcMain.handle('shenqu-list-custom-items', () => {
+  try {
+    if (!userDb) return { success: true, items: [] }
+    const udb = shenquDb()
+    const res = udb.exec(
+      'SELECT id, name, image, created_at, updated_at FROM shenqu_custom_items ORDER BY created_at ASC, id ASC'
+    )
+    const items = (res[0]?.values || []).map(([id, name, image, createdAt, updatedAt]) => ({
+      id: String(id),
+      name: String(name || '自定义物品'),
+      image: image ? String(image) : null,
+      createdAt: createdAt || null,
+      updatedAt: updatedAt || null,
+    }))
+    return { success: true, items }
+  } catch (e) {
+    console.error('[shenqu-list-custom-items] error:', e.message)
+    return { success: false, items: [], error: e.message }
+  }
+})
+
+ipcMain.handle('shenqu-save-custom-item', (_e, item) => {
+  try {
+    const udb = shenquDb()
+    const name = String(item?.name || '').trim()
+    if (!name) throw new Error('物品名称不能为空')
+    const id = String(item?.id || '').trim() || `custom_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`
+    const image = item?.image ? String(item.image) : null
+    const stmt = udb.prepare(
+      'INSERT INTO shenqu_custom_items (id, name, image) VALUES (?, ?, ?) ' +
+      "ON CONFLICT(id) DO UPDATE SET name = excluded.name, image = excluded.image, updated_at = datetime('now','localtime')"
+    )
+    stmt.bind([id, name, image])
+    stmt.step()
+    stmt.free()
+    userDbSave()
+    return { success: true, item: { id, name, image } }
+  } catch (e) {
+    console.error('[shenqu-save-custom-item] error:', e.message)
+    return { success: false, error: e.message }
+  }
+})
+
+ipcMain.handle('shenqu-delete-custom-item', (_e, id) => {
+  try {
+    if (!userDb) return { success: true }
+    const udb = shenquDb()
+    const stmt = udb.prepare('DELETE FROM shenqu_custom_items WHERE id = ?')
+    stmt.bind([String(id)])
+    stmt.step()
+    stmt.free()
+    userDbSave()
+    return { success: true }
+  } catch (e) {
+    console.error('[shenqu-delete-custom-item] error:', e.message)
+    return { success: false, error: e.message }
+  }
+})
+
+// 通用分享卡导出：渲染进程把 canvas 生成的 base64 传过来，主进程弹保存
+// 对话框并写盘。与神区话鉴的排行图共用同一套行为，只是标题/默认名不同。
+ipcMain.handle('share-card-export', async (_e, payload) => {
+  try {
+    const base64 = String(payload?.base64 || '')
+    if (!base64) throw new Error('图片数据为空')
+    const defaultName = String(payload?.defaultName || '分享卡片.png')
+    const result = await dialog.showSaveDialog(mainWindow, {
+      title: payload?.title || '导出分享图',
+      defaultPath: defaultName,
+      filters: [{ name: 'PNG 图片', extensions: ['png'] }],
+    })
+    if (result.canceled || !result.filePath) return { success: false, message: '已取消' }
+    const buf = Buffer.from(base64, 'base64')
+    if (!buf.length) throw new Error('图片数据为空')
+    fs.writeFileSync(result.filePath, buf)
+    return { success: true, path: result.filePath, bytes: buf.length }
+  } catch (e) {
+    console.error('[share-card-export] error:', e.message)
+    return { success: false, error: e.message }
+  }
+});
+
+// 神区话鉴：导出排行板 PNG。渲染进程把 canvas 生成的 base64 传过来，
+// 主进程负责弹保存对话框并写盘（用户可选择任意导出位置）。
+ipcMain.handle('shenqu-export-image', async (_e, payload) => {
+  try {
+    const base64 = String(payload?.base64 || '')
+    if (!base64) throw new Error('图片数据为空')
+    const defaultName = String(payload?.defaultName || '从夯到拉-排行.png')
+    const result = await dialog.showSaveDialog(mainWindow, {
+      title: payload?.title || '导出神区话鉴排行图',
+      defaultPath: defaultName,
+      filters: [{ name: 'PNG 图片', extensions: ['png'] }],
+    })
+    if (result.canceled || !result.filePath) return { success: false, message: '已取消' }
+    const buf = Buffer.from(base64, 'base64')
+    if (!buf.length) throw new Error('图片数据为空')
+    fs.writeFileSync(result.filePath, buf)
+    return { success: true, path: result.filePath, bytes: buf.length }
+  } catch (e) {
+    console.error('[shenqu-export-image] error:', e.message)
+    return { success: false, error: e.message }
+  }
+});
+
 // ── 时之沙 IPC ──
+
+// 时之沙的读取范围：主表 + 关联子表 + 来源关联（炼武秘境标点）用的地图表。
+// 加一个板块（如幽境危战）只改这一处 —— 历史上有两份硬编码列表，容易只改一份。
+//   characters / weapons / artifacts  —— 角色 / 武器 / 圣遗物
+//   character_*                       —— 角色的天赋 / 命之座 / 额外效果 / 衣装
+//   challenges + perilous_trail_bosses —— 幽境危战（期次 + 三难度 BOSS 子表）
+//   map_marker_placements / map_markers —— 圣遗物「来源关联」标点
+const HOURGLASS_TABLES = [
+  'characters', 'weapons', 'artifacts',
+  'character_talents', 'character_constellations', 'character_related_effects', 'character_outfits',
+  'challenges', 'perilous_trail_bosses',
+  'map_marker_placements', 'map_markers',
+];
 
 // 打开文件对话框选择 .db 文件并读取数据
 ipcMain.handle('hourglass-select-and-read-db', async () => {
@@ -6753,7 +10390,7 @@ ipcMain.handle('hourglass-read-external-db', (_event, filePath) => {
 ipcMain.handle('hourglass-read-current-db', () => {
   try {
     if (!db) return null;
-    const tables = ['characters', 'weapons', 'artifacts', 'character_talents', 'character_constellations', 'character_related_effects', 'character_outfits', 'map_marker_placements', 'map_markers'];
+    const tables = HOURGLASS_TABLES;
     const result = {};
     for (const table of tables) {
       try {
@@ -6783,7 +10420,7 @@ function readExternalDb(filePath) {
   if (!SQL) throw new Error('sql.js not initialized');
   const buf = fs.readFileSync(filePath);
   const extDb = new SQL.Database(buf);
-  const tables = ['characters', 'weapons', 'artifacts', 'character_talents', 'character_constellations', 'character_related_effects', 'character_outfits', 'map_marker_placements', 'map_markers'];
+  const tables = HOURGLASS_TABLES;
   const result = {};
   for (const table of tables) {
     try {
@@ -6838,10 +10475,12 @@ ipcMain.handle('ai-load-conversations', () => {
 // 会话记录：保存（新增/覆盖）
 ipcMain.handle('ai-save-conversation', (_event, payload) => {
   try {
-    if (!userDb) throw new Error('userDb not open');
+    // 开发者模式下可能从未创建过 user.db；会话记录属于用户数据，写入前按需建库
+    const udb = userDb || ensureUserDb();
+    if (!udb) throw new Error('userDb not open');
     const { id, title, messages } = payload || {};
     if (!id || !Array.isArray(messages)) throw new Error('invalid conversation payload');
-    userDb.exec(
+    udb.exec(
       "INSERT OR REPLACE INTO ai_conversations (id, title, data_json, created_at, updated_at) VALUES (?, ?, ?, COALESCE((SELECT created_at FROM ai_conversations WHERE id = ?), datetime('now','localtime')), datetime('now','localtime'))",
       [String(id), String(title || '新对话').slice(0, 100), JSON.stringify({ messages }), String(id)]
     );
@@ -6866,31 +10505,140 @@ ipcMain.handle('ai-delete-conversation', (_event, id) => {
 });
 
 // 数据库结构摘要（供 AI 理解本地数据库）
+function aiQuoteIdent(name) {
+  return '"' + String(name).replace(/"/g, '""') + '"';
+}
+
+/** 读取一个库的所有表 + 列 / 外键 / 索引 / 行数（AI schema 元数据） */
+function aiReadTables(targetDb, source) {
+  if (!targetDb) return [];
+  const out = [];
+  let raw;
+  try {
+    raw = targetDb.exec("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name");
+  } catch (_) {
+    return out;
+  }
+  for (const row of raw?.[0]?.values || []) {
+    const name = String(row[0]);
+    try {
+      const info = targetDb.exec(`PRAGMA table_info(${aiQuoteIdent(name)})`);
+      const values = info?.[0]?.values || [];
+      if (values.length === 0) continue;
+      const columns = values.map(([cid, colName, type, notnull, dflt, pk]) => ({
+        cid,
+        name: colName,
+        type: type || '',
+        notnull: !!notnull,
+        default: dflt,
+        pk: !!pk,
+      }));
+      const fkRaw = targetDb.exec(`PRAGMA foreign_key_list(${aiQuoteIdent(name)})`);
+      const foreignKeys = (fkRaw?.[0]?.values || []).map(([, , table, from, to, onUpdate, onDelete]) => ({
+        table, from, to, onUpdate, onDelete,
+      }));
+      const idxRaw = targetDb.exec(`PRAGMA index_list(${aiQuoteIdent(name)})`);
+      const indexes = (idxRaw?.[0]?.values || []).map(([, idxName, unique, origin, partial]) => ({
+        name: idxName, unique: !!unique, origin, partial: !!partial,
+      }));
+      let rowCount = 0;
+      try {
+        rowCount = Number(targetDb.exec(`SELECT COUNT(*) AS c FROM ${aiQuoteIdent(name)}`)?.[0]?.values?.[0]?.[0]) || 0;
+      } catch (_) {}
+      out.push({ name, columns, foreignKeys, indexes, rowCount, source });
+    } catch (_) {}
+  }
+  return out;
+}
+
+function aiCollectSchema() {
+  const map = new Map();
+  const rows = [
+    ...aiReadTables(db, 'baseline'),
+    ...(userDb ? aiReadTables(userDb, 'user') : []),
+  ];
+  for (const row of rows) {
+    const existing = map.get(row.name);
+    if (!existing) {
+      map.set(row.name, {
+        ...row,
+        sources: [row.source],
+        baselineRows: row.source === 'baseline' ? row.rowCount : 0,
+        userRows: row.source === 'user' ? row.rowCount : 0,
+      });
+      continue;
+    }
+    existing.sources = [...new Set([...existing.sources, row.source])];
+    if (row.source === 'baseline') existing.baselineRows = row.rowCount;
+    else existing.userRows = row.rowCount;
+    existing.columns = [...new Map([...existing.columns, ...row.columns].map((column) => [column.name, column])).values()];
+    existing.foreignKeys = [...new Map([...existing.foreignKeys, ...row.foreignKeys].map((fk) => [`${fk.table}.${fk.from}->${fk.to}`, fk])).values()];
+    existing.indexes = [...new Map([...existing.indexes, ...row.indexes].map((idx) => [idx.name, idx])).values()];
+  }
+  return [...map.values()]
+    .map((table) => ({
+      ...table,
+      rowCount: Math.max(table.baselineRows || 0, table.userRows || 0),
+    }))
+    .sort((a, b) => a.name.localeCompare(b.name));
+}
+
 ipcMain.handle('ai-get-schema', () => {
   try {
     if (!db) throw new Error('数据库未初始化');
-    const tables = [];
-    const seen = new Set();
-
-    const collect = (targetDb) => {
-      const raw = targetDb.exec("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name");
-      for (const row of raw?.[0]?.values || []) {
-        const name = String(row[0]);
-        if (seen.has(name)) continue;
-        try {
-          const cols = targetDb.exec('PRAGMA table_info("' + name.replace(/"/g, '""') + '")');
-          const colNames = (cols?.[0]?.values || []).map(c => c[1]);
-          if (colNames.length === 0) continue;
-          tables.push(name + '(' + colNames.join(', ') + ')');
-          seen.add(name);
-        } catch (_) {}
-      }
-    };
-    collect(db);
-    if (userDb) collect(userDb);
-
+    const tables = aiCollectSchema();
+    const schema = tables
+      .map((table) => table.name + '(' + table.columns.map((column) => column.name).join(', ') + ')')
+      .join('\n');
     const hint = '\n\n说明：部分长文本/JSON 字段（如 character_talents.skill_table、characters.story、weapons.passive_description_zh、artifacts.*_story_zh 等）默认单格截断为 500 字符。需要完整内容时，在 query_database 参数中设置 max_cell_chars（如 5000），最大 20000。';
-    return { success: true, schema: tables.join('\n') + hint, tableCount: tables.length };
+    return { success: true, schema: schema + hint, tables, tableCount: tables.length };
+  } catch (e) {
+    return { success: false, error: e.message };
+  }
+});
+
+// 表详情（AI 工具）：实时列 / 外键 / 索引 / 行数 / DDL / 样例
+ipcMain.handle('ai-describe-table', (_event, tableName) => {
+  try {
+    if (!db) throw new Error('数据库未初始化');
+    const name = String(tableName || '').trim();
+    if (!name) return { success: false, error: '缺少表名' };
+    const meta = aiCollectSchema().find((table) => table.name === name);
+    if (!meta) return { success: false, error: `没有找到表 ${name}` };
+
+    let ddl = '';
+    for (const target of [db, userDb]) {
+      if (!target) continue;
+      try {
+        const result = target.exec("SELECT sql FROM sqlite_master WHERE type='table' AND name = ?", [name]);
+        const sql = result?.[0]?.values?.[0]?.[0];
+        if (sql) { ddl = String(sql); break; }
+      } catch (_) {}
+    }
+
+    const samples = [];
+    for (const target of [userDb, db]) {
+      if (!target || samples.length >= 2) continue;
+      try {
+        const rows = dbAllOnDb(target, `SELECT * FROM ${aiQuoteIdent(name)} LIMIT 2`);
+        for (const row of rows) {
+          if (samples.length >= 2) break;
+          samples.push(row);
+        }
+      } catch (_) {}
+    }
+    const capped = capQueryRows(samples, 2000);
+    return {
+      success: true,
+      table: name,
+      columns: meta.columns,
+      foreignKeys: meta.foreignKeys,
+      indexes: meta.indexes,
+      rowCounts: { baseline: meta.baselineRows || 0, user: meta.userRows || 0 },
+      ddl,
+      sample: capped.rows,
+      sampleTruncated: !!(capped.truncated || capped.cellTruncated || capped.sizeTruncated),
+    };
   } catch (e) {
     return { success: false, error: e.message };
   }
@@ -6903,10 +10651,21 @@ ipcMain.handle('ai-query-db', (_event, sql, params = [], options = {}) => {
     const safeSql = validateAiQuery(sql);
     const trimmed = safeSql.trim().toUpperCase();
 
-    let rows = dbAll(safeSql, params || []);
+    // 按表归属选择库：基准库里没有、但属于本地存档的表（betamemo_tasks、
+    // ai_conversations、shenqu_*、map_* 等）改查 user.db；user.db 尚未创建时
+    // 按需建库，这样「还没有任何本地存档」返回空结果而不是 no such table。
+    const aiTableName = _extractTableName(safeSql);
+    let targetDb = db;
+    let targetLabel = 'base';
+    if (aiTableName && !_sqliteHasTable(db, aiTableName)) {
+      const udb = userDb || ensureUserDb();
+      if (udb) { targetDb = udb; targetLabel = 'user'; }
+    }
+
+    let rows = targetDb === db ? dbAll(safeSql, params || []) : dbAllOnDb(targetDb, safeSql, params || []);
 
     // 与 db-query 一致：双数据库模式下合并 user.db 的用户修改（字段级覆盖）
-    if (dualDbMode && userDb && trimmed.startsWith('SELECT')) {
+    if (targetDb === db && dualDbMode && userDb && trimmed.startsWith('SELECT')) {
       try {
         const tableName = _extractTableName(safeSql);
         if (tableName) {
@@ -6917,7 +10676,7 @@ ipcMain.handle('ai-query-db', (_event, sql, params = [], options = {}) => {
     }
 
     const capped = capQueryRows(rows, options.maxCellChars);
-    return { data: capped.rows, truncated: (rows || []).length > capped.rows.length, cellTruncated: capped.cellTruncated, sizeTruncated: capped.sizeTruncated };
+    return { data: capped.rows, db: targetLabel, truncated: (rows || []).length > capped.rows.length, cellTruncated: capped.cellTruncated, sizeTruncated: capped.sizeTruncated };
   } catch (e) {
     console.error('[ai-query-db] error:', e.message, '| SQL:', String(sql).slice(0, 160));
     return { error: e.message };
@@ -6949,6 +10708,9 @@ ipcMain.handle('ai-chat', async (event, payload) => {
       messages: history,
       temperature: temperature != null ? temperature : 0.7,
       tools: Array.isArray(payload.tools) ? payload.tools : undefined,
+      maxTokens: Number(settings?.maxTokens) > 0 ? Number(settings.maxTokens) : undefined,
+      idleTimeoutMs: Number(settings?.idleTimeoutMs) > 0 ? Number(settings.idleTimeoutMs) : undefined,
+      totalTimeoutMs: Number(settings?.totalTimeoutMs) > 0 ? Number(settings.totalTimeoutMs) : undefined,
       signal: controller.signal,
       onChunk: (text) => sendEvent('chunk', { text }),
       onEvent: (ev) => { if (ev.type === 'reasoning') sendEvent('reasoning', { text: ev.data }); },
@@ -7126,7 +10888,7 @@ ipcMain.handle('download-update', async () => {
 
 ipcMain.handle('get-update-auto-check', () => {
   try {
-    const config = loadUserConfig();
+    const config = _getUserConfigCache();
     // 默认开启（首次使用时 config 中无此 key）
     return { success: true, enabled: config.autoCheckUpdate !== false };
   } catch (e) {
@@ -7153,7 +10915,7 @@ ipcMain.handle('clear-update-cache', async () => {
 });
 ipcMain.handle('set-update-auto-check', (_event, enabled) => {
   try {
-    const config = loadUserConfig();
+    const config = _getUserConfigCache();
     config.autoCheckUpdate = !!enabled;
     saveUserConfig(config);
     return { success: true };
@@ -7162,8 +10924,17 @@ ipcMain.handle('set-update-auto-check', (_event, enabled) => {
   }
 });
 
-ipcMain.handle('open-external', (_event, url) => {
-  shell.openExternal(url);
+function isSafeExternalUrl(raw) {
+  try {
+    const parsed = new URL(String(raw));
+    return parsed.protocol === 'http:' || parsed.protocol === 'https:';
+  } catch (_) { return false; }
+}
+
+ipcMain.handle('open-external', (_event, target) => {
+  if (!isSafeExternalUrl(target)) return { success: false, error: '仅允许打开 http/https 链接' };
+  shell.openExternal(target).catch(() => {});
+  return { success: true };
 });
 
 // ── 在访达中打开文件夹 ──
@@ -7805,7 +11576,7 @@ function clearCachedData() {
 }
 
 function checkUpdateOnStartup() {
-  const config = loadUserConfig();
+  const config = _getUserConfigCache();
   if (config.autoCheckUpdate !== false) {
     console.log('[startup] checking for updates...');
     autoUpdater.checkForUpdates().then(info => {
@@ -7821,7 +11592,7 @@ function checkUpdateOnStartup() {
 // ── 页面状态持久化（最近 12 页的滚动快照 + 页面状态）──
 ipcMain.handle('load-page-states', () => {
   try {
-    const config = loadUserConfig();
+    const config = _getUserConfigCache();
     return { success: true, states: config.pageStates || [] };
   } catch (e) {
     return { success: false, error: e.message };
@@ -7830,7 +11601,7 @@ ipcMain.handle('load-page-states', () => {
 
 ipcMain.handle('save-page-states', (_event, states) => {
   try {
-    const config = loadUserConfig();
+    const config = _getUserConfigCache();
     // 只保留最近 20 条：列表页与详情页共用这个队列，返回链较深时需要足够的保留量，
     // 否则列表页的滚动快照会被沿途打开的详情页挤掉（表现为"返回后回到顶部"）。
     if (states.length > 20) states = states.slice(-20);
@@ -8109,9 +11880,46 @@ ipcMain.handle('crawl-weapon', async (_event, weaponName, options = {}) => {
       }
     }
 
+    // 8. 辅助源补空（玉璃 / 观测枢）：武器故事停更时主要靠这里兜底
+    try {
+      const filled = await auxSources.supplementWeapon(result, options);
+      if (filled.length > 0) console.log('[crawl-weapon] 辅助源补充:', result.name_zh, filled.join(', '));
+    } catch (e) {
+      console.warn('[crawl-weapon] 辅助源补充失败:', e.message);
+    }
+
     return { success: true, data: result };
   } catch (e) {
     console.error('[crawl-weapon] error:', e);
+    return { success: false, error: e.message };
+  }
+});
+
+// ── 角色查漏：比对 nanoka 全量角色目录与本地 characters 表 ──
+ipcMain.handle('check-missing-characters', async () => {
+  try {
+    const version = await getDataVersion();
+    const list = await getCharacterList();
+    const ids = Object.entries(list)
+      .filter(([id, info]) => /^\d+$/.test(id)
+        && info.zh !== '旅行者'
+        && (info.rank === 'QUALITY_ORANGE' || info.rank === 'QUALITY_PURPLE'))
+      .map(([id]) => Number(id))
+      .sort((a, b) => a - b);
+
+    const names = {};
+    for (const id of ids) {
+      const info = list[id];
+      names[id] = {
+        zh: info.zh || '',
+        en: info.en || '',
+        element: info.element || '',
+        rank: info.rank || '',
+      };
+    }
+
+    return { success: true, total: ids.length, ids, names, version, versionFallback: _dataVersionFallback };
+  } catch (e) {
     return { success: false, error: e.message };
   }
 });
@@ -8308,18 +12116,12 @@ ipcMain.handle('crawl-artifact', async (_event, artifactName, options = {}) => {
       result.image = result.circlet_image;
     }
 
-    // 后台下载图片
-    const imagesDir = dbDir ? getImagesDir(dbDir) : null;
-    if (imagesDir) {
-      for (const iconName of Object.values(iconMap)) {
-        if (iconName) {
-          const imgUrl = `https://static.nanoka.cc/assets/gi/${iconName}.webp`;
-          downloadImage(imgUrl, iconName, 'webp').catch(() => {});
-        }
-      }
-    }
+    // 7. 图片不在这里下载：渲染进程保存时统一走 `download-material-image`
+    // （Chromium 栈 + 并发闸 + 瞬时错误重试 + 可读报错）。以前这里再 fire-and-forget
+    // 下载一次，等于每张部件图并发两遍裸 Node 请求，失败还被 .catch(() => {}) 吞掉，
+    // 结果就是"圣遗物图标下载失败却没有任何日志"。
 
-    // 7. 抓取部件故事（完整模式 + 非快速模式，并行拉取，10 秒超时）
+    // 8. 抓取部件故事（完整模式 + 非快速模式，并行拉取，10 秒超时）
     if (crawlMode === 'full' && !fastMode) {
       const storyFetches = [];
       for (const key of ['flower', 'plume', 'sands', 'goblet', 'circlet']) {
@@ -8352,6 +12154,14 @@ ipcMain.handle('crawl-artifact', async (_event, artifactName, options = {}) => {
         const done = storyFetches.filter(f => f.isResolved !== false).length;
         console.log(`[crawl-artifact] fetched ${done}/${storyFetches.length} piece stories`);
       }
+    }
+
+    // 9. 辅助源补空（玉璃 / 观测枢）
+    try {
+      const filled = await auxSources.supplementArtifact(result, options);
+      if (filled.length > 0) console.log('[crawl-artifact] 辅助源补充:', result.name_zh, filled.join(', '));
+    } catch (e) {
+      console.warn('[crawl-artifact] 辅助源补充失败:', e.message);
     }
 
     return { success: true, data: result };
@@ -8595,6 +12405,9 @@ async function fetchWikiFoodPages(titles) {
 // 列表一次返回全部条目；详情需按 content_id 逐条取（因此只在必要时调用）。
 const MIHOYO_FOOD_LIST_API = 'https://api-static.mihoyo.com/common/blackboard/ys_obc/v1/home/content/list?app_sn=ys_obc&channel_id=21';
 const MIHOYO_ENTRY_API = 'https://act-api-takumi-static.mihoyo.com/hoyowiki/genshin/wapi/entry_page?entry_page_id=';
+// 搜索接口：特殊料理在「食物」频道没有独立条目页（只作为基础菜页里的一个形态），
+// 按料理名搜索会命中它所属的基础菜条目 —— 这是自动补「特殊料理 → 料理原型」的唯一来源。
+const MIHOYO_SEARCH_API = 'https://act-api-takumi-static.mihoyo.com/hoyowiki/genshin/wapi/search?keyword=';
 let _cachedMihoyoFoodIndex = null;
 
 async function getMihoyoFoodIndex() {
@@ -8616,6 +12429,36 @@ async function getMihoyoFoodIndex() {
   }
   _cachedMihoyoFoodIndex = map;
   return map;
+}
+
+/**
+ * 观测枢搜索 → 料理名所属的「食物」条目页。
+ *
+ * 特殊料理（如「应急防御墙」）在食物频道没有自己的 content_id，索引里查不到；
+ * 但搜索会返回它被收录进的那道基础菜（格鲁波夫黑列巴）—— 该页面的形态列表里
+ * 就嵌着这条特殊料理，「获得方式」写着「使用角色X烹饪Y」。
+ *
+ * @returns {Promise<{contentId: string, pageName: string}|null>}
+ */
+async function searchMihoyoFoodPage(title) {
+  const kw = String(title || '').trim();
+  if (!kw) return null;
+  try {
+    const data = await fetchJson(`${MIHOYO_SEARCH_API}${encodeURIComponent(kw)}`, 30000);
+    for (const hit of (data && data.data && data.data.list) || []) {
+      const menus = Array.isArray(hit.menus) ? hit.menus : [];
+      if (!menus.some(m => String((m && m.name) || '') === '食物')) continue;
+      const contentId = hit.entry_page_id;
+      if (!contentId) continue;
+      // 命中词高亮会带 <em> 标签，页面名要还原成纯文本
+      const pageName = String(hit.name || '').replace(/<[^>]+>/g, '').trim();
+      if (!pageName) continue;
+      return { contentId: String(contentId), pageName };
+    }
+  } catch (e) {
+    console.warn('[crawl-food] mihoyo search failed:', kw, e.message);
+  }
+  return null;
 }
 
 /**
@@ -8663,11 +12506,21 @@ function htmlFragmentToText(html) {
  * 观测枢「食物」条目 → 三形态文案 + 烹饪材料。
  * 数据在 modules[].components[] 里 component_id === 'material_base_info' 的 JSON 串中，
  * 每个形态一个组件（奇怪的X / X / 美味的X）。
+ *
+ * 索引里查不到时（特殊料理没有独立条目页）改用搜索接口定位它所属的基础菜页面，
+ * 返回的 pageName 会与请求的 title 不同，调用方据此判断这是谁的特殊料理。
  */
 async function fetchMihoyoFoodRecipe(title) {
   const index = await getMihoyoFoodIndex();
-  const contentId = index.get(String(title || '').trim());
-  if (!contentId) return null;
+  const key = String(title || '').trim();
+  let contentId = index.get(key);
+  let pageName = key;
+  if (!contentId) {
+    const hit = await searchMihoyoFoodPage(key);
+    if (!hit) return null;
+    contentId = hit.contentId;
+    pageName = hit.pageName;
+  }
   try {
     const data = await fetchJson(`${MIHOYO_ENTRY_API}${contentId}`, 45000);
     const page = data && data.data && data.data.page;
@@ -8696,7 +12549,7 @@ async function fetchMihoyoFoodRecipe(title) {
       }
     }
     if (variants.length === 0) return null;
-    return { contentId, variants };
+    return { contentId, pageName, variants };
   } catch (e) {
     console.warn('[crawl-food] mihoyo entry failed:', title, e.message);
     return null;
@@ -8796,6 +12649,18 @@ function buildFoodPayload(entry, catalog, wiki, ingredientIndex, mihoyo) {
       if (base === entry.base) mihoyoByKind.set(kind, mv);
     }
   }
+  // 观测枢把「特殊料理」收在基础菜条目页里，没有独立页面：搜到的页面名 ≠ 当前条目名，
+  // 就说明当前条目是那道基础菜的特殊料理。页内形态名就是料理名本身（不带 奇怪的/美味的 前缀），
+  // 它的「获得方式」写着「使用角色X烹饪Y」——X 是特殊料理角色，Y 是料理原型。
+  const mihoyoPageName = (mihoyo && mihoyo.pageName) || '';
+  const mihoyoExact = mihoyo && Array.isArray(mihoyo.variants)
+    ? mihoyo.variants.find(mv => String(mv.name || '').trim() === entry.base) || null
+    : null;
+  let specialFromMihoyo = null;
+  if (mihoyoExact && mihoyoPageName && mihoyoPageName !== entry.base) {
+    const m = /使用角色\s*([^\s，。；、]+)\s*烹饪\s*([^\s，。；、]+)/.exec(mihoyoExact.source || '');
+    if (m) specialFromMihoyo = { char: m[1].trim(), prototype: m[2].trim() || mihoyoPageName };
+  }
   for (const v of variants) {
     const mv = mihoyoByKind.get(v.kind);
     if (!mv) continue;
@@ -8806,7 +12671,7 @@ function buildFoodPayload(entry, catalog, wiki, ingredientIndex, mihoyo) {
 
   // 烹饪材料：bilibili wiki 优先，缺失时用观测枢
   const wikiIngredients = (wiki && wiki.ingredients) || [];
-  const mihoyoPick = mihoyo ? (mihoyoByKind.get('normal') || mihoyo.variants[0] || {}) : null;
+  const mihoyoPick = mihoyo ? (mihoyoByKind.get('normal') || mihoyoExact || mihoyo.variants[0] || {}) : null;
   // 优先用结构化解析出的食材；老数据没有该字段时再退化到文本解析
   const mihoyoIngredients = mihoyoPick
     ? (Array.isArray(mihoyoPick.ingredients) && mihoyoPick.ingredients.length > 0
@@ -8837,9 +12702,10 @@ function buildFoodPayload(entry, catalog, wiki, ingredientIndex, mihoyo) {
     });
   }
 
-  const type = classifyFoodType(entry, wiki);
+  // 观测枢识别出「挂在别的菜页下的形态」→ 这条就是特殊料理（wiki 缺页时也不至于落成 ingredient）
+  const type = specialFromMihoyo ? 'special' : classifyFoodType(entry, wiki);
   const displayName = entry.base;
-  const mihoyoNormal = mihoyoByKind.get('normal');
+  const mihoyoNormal = mihoyoByKind.get('normal') || mihoyoExact;
 
   return {
     id: Number(entry.id),
@@ -8857,8 +12723,10 @@ function buildFoodPayload(entry, catalog, wiki, ingredientIndex, mihoyo) {
     has_variants: entry.hasVariants ? 1 : 0,
     recipe_source: (wiki && wiki.recipeSource) || (mihoyoNormal && mihoyoNormal.recipeSource) || '',
     recipe_price: (wiki && wiki.recipePrice) || '',
-    special_char: (wiki && wiki.specialChar) || '',
+    special_char: (wiki && wiki.specialChar) || (specialFromMihoyo && specialFromMihoyo.char) || '',
     specialty: (wiki && wiki.specialty) || '',
+    // 料理原型名：落库层据此把关联锚点（special_char/specialty）回填到那道基础菜身上
+    prototype_name: (specialFromMihoyo && specialFromMihoyo.prototype) || '',
     wiki_title: (wiki && wiki.title) || displayName,
     images: {
       icon: normal.icon || '',
@@ -8897,6 +12765,59 @@ function resolveFoodEntry(catalog, foodName, foodId) {
 }
 
 // ── 食物爬虫：单条 ──
+// ═══════════════════════════════════════════════════════════
+// 材料爬虫（背包板块 · 单条目更新）
+//   · 只更新当前打开的材料条目，用 nanoka 的 item_all 补全中文名 / 英文名 /
+//     稀有度 / 说明 / 获取来源 / 图标；类型、用途、排序保持不动（类型有单独的
+//     「类型修复」工具，跨条目分类不在单条爬虫的职责里）。
+//   · 复用角色爬虫已经拉取过的 item_all 数据，不额外访问 wiki。
+// ═══════════════════════════════════════════════════════════
+ipcMain.handle('crawl-material', async (_event, materialId, name, options = {}) => {
+  try {
+    const items = await getItemAll();
+    // 英文目录只用于补 name_en，拉取失败时不要连中文正文一起失败
+    let itemsEn = {};
+    try {
+      itemsEn = await getItemAllEn();
+    } catch (e) {
+      console.warn('[crawl-material] 英文目录获取失败，保留原英文名:', e.message);
+    }
+    let key = materialId != null && materialId !== '' ? String(materialId) : '';
+    let info = key ? items[key] : null;
+    if (!info && name) {
+      key = Object.keys(items).find(k => items[k] && items[k].name === name) || '';
+      info = key ? items[key] : null;
+    }
+    if (!info) return { success: false, error: `未找到材料: ${name || materialId}` };
+
+    const en = itemsEn[key] || {};
+    const sourceList = Array.isArray(info.source_list) ? info.source_list : [];
+    const data = {
+      id: Number(key) || null,
+      name_zh: info.name || '',
+      name_en: en.name || '',
+      // rank 缺失时不猜 1：落库层会跳过空稀有度，避免把已有的 4/5 星降成 1 星
+      rarity: Number(info.rank) || null,
+      description: convertColorMarkup(info.desc || ''),
+      source: sourceList.filter(Boolean).join('；'),
+      icon: info.icon || '',
+      // 仅供日志/排错，落库时不写 type
+      type: info.type || '',
+    };
+    try {
+      const filled = await auxSources.supplementMaterial(data, options);
+      if (filled.length > 0) console.log('[crawl-material] 辅助源补充:', data.name_zh, filled.join(', '));
+    } catch (e) {
+      console.warn('[crawl-material] 辅助源补充失败:', e.message);
+    }
+    console.log('[crawl-material]', key, data.name_zh, 'icon:', data.icon || '(none)');
+    return { success: true, data };
+  } catch (e) {
+    console.error('[crawl-material] error:', e.message);
+    return { success: false, error: e.message };
+  }
+});
+
 ipcMain.handle('crawl-food', async (_event, foodName, options = {}) => {
   try {
     const catalog = await getFoodCatalog();
@@ -9029,6 +12950,270 @@ ipcMain.handle('download-food-images', async (_event, iconNames) => {
   return { success: true, saved, skipped, failed, total: list.length, files };
 });
 
+
+// ═══════════════════════════════════════════════════════════
+// 敌情爬虫（开发者模式）
+//   一次完整刷新：索引 → 558 只详情 → 三类挑战 103 期 → 本地地图标点，
+//   解析全部在 electron/enemy-crawl.cjs，这里只发请求、写进度、落库。
+//   网络请求并发 8，失败重试 2 次；单只失败不阻断整批。
+// ═══════════════════════════════════════════════════════════
+async function mapLimit(items, limit, worker) {
+  const list = Array.from(items || []);
+  const results = new Array(list.length);
+  let cursor = 0;
+  const workers = Array.from({ length: Math.min(limit, list.length) }, async () => {
+    while (cursor < list.length) {
+      const index = cursor++;
+      results[index] = await worker(list[index], index);
+    }
+  });
+  await Promise.all(workers);
+  return results;
+}
+
+ipcMain.handle('crawl-enemies', async (_event, options = {}) => {
+  if (!devMode) return { success: false, error: '仅开发者模式可更新敌情档案' };
+  if (!db) return { success: false, error: '数据库未初始化' };
+  const send = (payload) => {
+    try { mainWindow?.webContents.send('enemy-crawl-progress', payload); } catch (_) {}
+  };
+  const base = enemyCrawl.BASE;
+  try {
+    send({ stage: 'index', label: '读取敌人索引', done: 0, total: 1 });
+    const index = await fetchWithRetry(`${base}/monster.json`, 2);
+    const ids = Object.keys(index?.Templates || {}).sort();
+    if (!ids.length) throw new Error('敌人索引为空');
+
+    const details = {};
+    let detailDone = 0;
+    let detailFailed = 0;
+    send({ stage: 'monsters', label: '抓取敌人详情', done: 0, total: ids.length });
+    await mapLimit(ids, 8, async (id) => {
+      try {
+        details[id] = await fetchWithRetry(`${base}/monster/${id}.json`, 2);
+      } catch (e) {
+        detailFailed++;
+        console.warn('[crawl-enemies] detail failed:', id, e.message);
+      }
+      detailDone++;
+      if (detailDone % 10 === 0 || detailDone === ids.length) {
+        send({ stage: 'monsters', label: '抓取敌人详情', done: detailDone, total: ids.length, failed: detailFailed });
+      }
+    });
+
+    const phaseIndexes = {};
+    for (const mode of ['abyss', 'theater', 'stygian']) {
+      phaseIndexes[mode] = await fetchWithRetry(`${base}/${mode}.json`, 2);
+    }
+    const phases = [];
+    for (const mode of ['abyss', 'theater', 'stygian']) {
+      for (const p of (phaseIndexes[mode]?.Phases || [])) phases.push({ mode, id: p._id });
+    }
+    const phaseData = { abyss: {}, theater: {}, stygian: {} };
+    let phaseDone = 0;
+    send({ stage: 'phases', label: '抓取挑战期次', done: 0, total: phases.length });
+    await mapLimit(phases, 6, async ({ mode, id }) => {
+      try {
+        phaseData[mode][id] = await fetchWithRetry(`${base}/${mode}/${id}.json`, 2);
+      } catch (e) {
+        console.warn('[crawl-enemies] phase failed:', mode, id, e.message);
+      }
+      phaseDone++;
+      if (phaseDone % 5 === 0 || phaseDone === phases.length) {
+        send({ stage: 'phases', label: '抓取挑战期次', done: phaseDone, total: phases.length });
+      }
+    });
+
+    send({ stage: 'build', label: '整理档案与地图标点', done: 0, total: 1 });
+    const placements = dbAll(`SELECT p.id AS placement_id, p.map_id, p.world_x, p.world_y,
+                                     p.special_function,
+                                     COALESCE(NULLIF(p.custom_name, ''), m.name_zh) AS name_zh,
+                                     m.image_filename, mm.name_zh AS map_name
+                              FROM map_marker_placements p
+                              JOIN map_markers m ON m.id = p.marker_id
+                              LEFT JOIN map_maps mm ON mm.id = p.map_id
+                              WHERE m.marker_type = 'enemy'`, []);
+    const challenges = dbAll('SELECT id, version, type, start_date, end_date FROM challenges', []);
+    const archive = enemyCrawl.buildArchive({
+      index, details, phaseIndexes, phaseData, placements, challenges,
+      generatedAt: new Date().toISOString(),
+    });
+    if (!archive.monsters.length) throw new Error('解析结果为空');
+
+    // 观测枢只补「强敌 / 地方传奇 / 幽境危战」等首领类的背景故事，
+    // 不逐条补全部小怪（556 条搜索请求太慢，也没必要）。
+    if (auxSources.normalizeAux(options).useObc) {
+      send({ stage: 'supplement', label: '观测枢补充首领描述', done: 0, total: 1 });
+      try {
+        const filled = await auxSources.fillEnemyDescriptions(archive.monsters, fetch, { withDescriptions: true });
+        archive.meta = { ...(archive.meta || {}), descriptionFilled: filled };
+        console.log('[crawl-enemies] 观测枢补充描述:', filled);
+      } catch (e) {
+        console.warn('[crawl-enemies] 观测枢补充描述失败:', e.message);
+      }
+      send({ stage: 'supplement', label: '观测枢补充首领描述', done: 1, total: 1 });
+    }
+
+    // 新怪物/缺失图标补进图包，目录与启动时一致（图包根目录/Enemies）。
+    const needIcons = archive.monsters.filter(m => m.icon && m.image_url && !m.local_image);
+    if (needIcons.length) {
+      let iconDone = 0;
+      let iconSaved = 0;
+      let iconExisted = 0;
+      let iconFailed = 0;
+      send({ stage: 'icons', label: '补齐怪物图标', done: 0, total: needIcons.length });
+      await mapLimit(needIcons, 4, async (m) => {
+        try {
+          const r = await downloadImage(m.image_url, m.icon, 'webp', { subdir: 'Monster' });
+          if (r?.ok) {
+            if (r.existed) iconExisted++;
+            else iconSaved++;
+          }
+          else iconFailed++;
+        } catch (e) {
+          iconFailed++;
+          console.warn('[crawl-enemies] icon failed:', m.icon, e.message);
+        }
+        iconDone++;
+        if (iconDone % 10 === 0 || iconDone === needIcons.length) {
+          send({ stage: 'icons', label: '补齐怪物图标', done: iconDone, total: needIcons.length, failed: iconFailed });
+        }
+      });
+      archive.meta = { ...(archive.meta || {}), iconChecked: needIcons.length, iconSaved, iconExisted, iconFailed };
+      console.log('[crawl-enemies] icons:', { checked: needIcons.length, fetched: iconSaved, existed: iconExisted, failed: iconFailed });
+    }
+
+    dbRun('BEGIN');
+    try {
+      dbRun('DELETE FROM enemy_appearances');
+      dbRun('DELETE FROM enemy_locations');
+      dbRun('DELETE FROM enemy_archive');
+      writeEnemyArchive(archive);
+      dbRun('COMMIT');
+    } catch (e) {
+      try { dbRun('ROLLBACK'); } catch (_) {}
+      throw e;
+    }
+    dbSave();
+    console.log('[crawl-enemies] saved:', archive.meta);
+    send({ stage: 'done', label: '更新完成', done: 1, total: 1, meta: archive.meta });
+    return {
+      success: true,
+      detailFailed,
+      meta: archive.meta,
+    };
+  } catch (e) {
+    console.error('[crawl-enemies] error:', e.message);
+    send({ stage: 'error', label: e.message, done: 0, total: 1 });
+    return { success: false, error: e.message };
+  }
+});
+
+// ═══════════════════════════════════════════════════════════
+// 敌情详情手动编辑（只改现有档案，不增删条目）
+//   enemy_overrides        存详情补丁，爬虫重导档案时保留
+//   enemy_manual_locations 存手动关联的摹忆中枢标点，独立于自动标点
+// ═══════════════════════════════════════════════════════════
+const ENEMY_EDIT_FIELDS = new Set([
+  'name_zh', 'title', 'category', 'subgroup', 'element', 'map_kind',
+  'description', 'hp', 'hp_curve', 'atk', 'atk_curve',
+  'res_base', 'res_states', 'immune', 'custom_notes',
+])
+
+function cleanEnemyPatch(raw) {
+  const out = {}
+  if (!raw || typeof raw !== 'object') return out
+  for (const key of ENEMY_EDIT_FIELDS) {
+    if (!(key in raw)) continue
+    const value = raw[key]
+    if (key === 'hp' || key === 'hp_curve' || key === 'atk' || key === 'atk_curve') {
+      if (value === '' || value == null) { out[key] = null; continue }
+      const n = Number(value)
+      if (Number.isFinite(n)) out[key] = n
+    } else if (key === 'res_base' || key === 'res_states' || key === 'immune') {
+      out[key] = Array.isArray(value) ? value : []
+    } else if (key === 'custom_notes' || key === 'description') {
+      out[key] = String(value == null ? '' : value)
+    } else {
+      const text = String(value == null ? '' : value).trim()
+      out[key] = text || null
+    }
+  }
+  // 名称不能改空；留空时保留原值
+  if (!out.name_zh) delete out.name_zh
+  return out
+}
+
+ipcMain.handle('save-enemy-profile', async (_event, payload) => {
+  try {
+    if (!db) throw new Error('数据库未打开')
+    const enemyId = String(payload?.enemyId || '').trim()
+    if (!enemyId) throw new Error('缺少敌人 ID')
+    const exists = dbAll('SELECT id FROM enemy_archive WHERE id = ?', [enemyId])
+    if (!exists.length) throw new Error('敌人档案不存在')
+    const patch = cleanEnemyPatch(payload?.patch)
+    const validPlacements = new Set(
+      dbAll('SELECT id FROM map_marker_placements', []).map(row => String(row.id))
+    )
+    const links = []
+    const seen = new Set()
+    for (const item of Array.isArray(payload?.locations) ? payload.locations.slice(0, 200) : []) {
+      const placementId = String(item?.placementId || '').trim()
+      if (!placementId) continue
+      if (!validPlacements.has(placementId)) throw new Error(`摹忆中枢标点不存在：${placementId}`)
+      if (seen.has(placementId)) continue
+      seen.add(placementId)
+      links.push({ placementId, note: String(item?.note || '').trim() || null })
+    }
+
+    dbRun('BEGIN')
+    try {
+      if (Object.keys(patch).length) {
+        dbRun(`INSERT OR REPLACE INTO enemy_overrides (enemy_id, patch_json, updated_at)
+               VALUES (?, ?, datetime('now', 'localtime'))`, [enemyId, JSON.stringify(patch)])
+      } else {
+        dbRun('DELETE FROM enemy_overrides WHERE enemy_id = ?', [enemyId])
+      }
+      dbRun('DELETE FROM enemy_manual_locations WHERE enemy_id = ?', [enemyId])
+      links.forEach((link, index) => {
+        dbRun(`INSERT INTO enemy_manual_locations (enemy_id, placement_id, note, sort_order)
+               VALUES (?, ?, ?, ?)`, [enemyId, link.placementId, link.note, index])
+      })
+      dbRun('COMMIT')
+    } catch (e) {
+      try { dbRun('ROLLBACK') } catch (_) {}
+      throw e
+    }
+    dbSave()
+    return { success: true, patched: Object.keys(patch).length, locations: links.length }
+  } catch (e) {
+    console.error('[save-enemy-profile] error:', e.message)
+    return { success: false, error: e.message }
+  }
+})
+
+ipcMain.handle('reset-enemy-profile', async (_event, enemyId) => {
+  try {
+    if (!db) throw new Error('数据库未打开')
+    const id = String(enemyId || '').trim()
+    if (!id) throw new Error('缺少敌人 ID')
+    dbRun('BEGIN')
+    try {
+      dbRun('DELETE FROM enemy_overrides WHERE enemy_id = ?', [id])
+      dbRun('DELETE FROM enemy_manual_locations WHERE enemy_id = ?', [id])
+      dbRun('COMMIT')
+    } catch (e) {
+      try { dbRun('ROLLBACK') } catch (_) {}
+      throw e
+    }
+    dbSave()
+    return { success: true }
+  } catch (e) {
+    console.error('[reset-enemy-profile] error:', e.message)
+    return { success: false, error: e.message }
+  }
+})
+
 // 清理爬虫窗口（批量爬取结束后调用）
 ipcMain.handle('cleanup-scrape-window', async () => {
   destroyScrapeWindow();
@@ -9042,12 +13227,93 @@ ipcMain.handle('cleanup-scrape-window', async () => {
 //     国家、实装版本、图鉴，以及每本的卷名/获取地点/描述/正文。筛选维度只有这里有。
 //   · 正文与作者：米游社观测枢（channel_id=68）逐条取 entry_page，
 //     正文是规整的 <p> 段落，另有作者与「获取方式」分类；观测枢缺失时回退 wiki 正文。
-//   · 封面：wiki 的 File:<书名>.png 尺寸更稳定（195~220px，观测枢旧书仅 98px），
-//     因此优先取 wiki，观测枢的 icon 作为兜底。
+//   · 封面：HoYoLAB 原神 wiki 的官方 icon（menu_id=12）优先；未收录的书回退
+//     bilibili wiki 的 File:<书名>.png / 观测枢 icon。
 //
-//   两站的配对/清洗规则全部在 electron/book-crawl.cjs（可用 node 直接单测），
+//   各源的配对/清洗规则全部在 electron/book-crawl.cjs（可用 node 直接单测），
 //   这里只负责发请求与缓存。
 // ═══════════════════════════════════════════════════════════
+
+const HOYOLAB_WIKI_API = 'https://sg-wiki-api.hoyolab.com/hoyowiki/wapi';
+const HOYOLAB_BOOK_MENU_ID = '12';
+let _cachedHoyolabCovers = null;
+
+function hoyolabCoverCachePath() {
+  if (!dbDir) return null;
+  return path.join(dbDir, 'cache', 'book-covers-hoyolab.json');
+}
+
+function writeHoyolabCoverCache(items) {
+  const file = hoyolabCoverCachePath();
+  if (!file) return;
+  try {
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(file, JSON.stringify({ savedAt: beijingISO(), items }), 'utf-8');
+  } catch (e) { console.warn('[hoyolab-book-covers] cache write failed:', e.message); }
+}
+
+function readHoyolabCoverCache() {
+  const file = hoyolabCoverCachePath();
+  if (!file || !fs.existsSync(file)) return null;
+  try {
+    const raw = JSON.parse(fs.readFileSync(file, 'utf-8'));
+    return Array.isArray(raw.items) && raw.items.length > 0 ? raw.items : null;
+  } catch (_) { return null; }
+}
+
+/**
+ * HoYoLAB 原神 wiki 的书籍封面目录（官方原图）。
+ * 目录接口按 30 条分页，返回 { id, name, url }；失败时回退本地缓存。
+ */
+async function fetchHoyolabBookCovers() {
+  if (_cachedHoyolabCovers) return _cachedHoyolabCovers;
+  try {
+    const items = [];
+    let total = 0;
+    for (let page = 1; page <= 10; page++) {
+      const resp = await fetch(`${HOYOLAB_WIKI_API}/get_entry_page_list`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'x-rpc-language': 'zh-cn',
+          'Referer': 'https://wiki.hoyolab.com',
+          'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/122 Safari/537.36',
+        },
+        body: JSON.stringify({
+          filters: [],
+          menu_id: HOYOLAB_BOOK_MENU_ID,
+          page_num: page,
+          page_size: 30,
+          use_es: true,
+        }),
+        signal: AbortSignal.timeout(30000),
+      });
+      if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+      const data = await resp.json();
+      if (data.retcode !== 0) throw new Error(data.message || `retcode ${data.retcode}`);
+      const list = (data.data && data.data.list) || [];
+      total = Number(data.data && data.data.total) || total;
+      for (const b of list) {
+        if (!b || !b.name || !b.icon_url) continue;
+        items.push({ id: String(b.entry_page_id || ''), name: String(b.name), url: String(b.icon_url) });
+      }
+      if (list.length === 0 || items.length >= total) break;
+    }
+    if (items.length === 0) throw new Error('目录为空');
+    _cachedHoyolabCovers = items;
+    writeHoyolabCoverCache(items);
+    console.log('[hoyolab-book-covers]', items.length, '/', total);
+    return items;
+  } catch (e) {
+    const cached = readHoyolabCoverCache();
+    if (cached) {
+      _cachedHoyolabCovers = cached;
+      console.warn('[hoyolab-book-covers] live fetch failed, using cache:', e.message);
+      return cached;
+    }
+    throw e;
+  }
+}
 
 const MIHOYO_BOOK_LIST_API = 'https://api-static.mihoyo.com/common/blackboard/ys_obc/v1/home/content/list?app_sn=ys_obc&channel_id=68';
 const MIHOYO_ENTRY_API_BASE = 'https://act-api-takumi-static.mihoyo.com/hoyowiki/genshin/wapi/entry_page?entry_page_id=';
@@ -9232,15 +13498,32 @@ async function getBookCatalog() {
 
   const { merged, onlyMihoyo, redundantMihoyo } = bookCrawl.matchBooks(wikiBooks, mihoyoBooks);
 
+  // 封面优先 HoYoLAB wiki 的官方原图；拿不到时回退 bilibili wiki / 观测枢。
+  let hoyolabCovers = [];
+  try {
+    hoyolabCovers = await fetchHoyolabBookCovers();
+  } catch (e) {
+    console.warn('[crawl-book] HoYoLAB 封面目录获取失败，回退 bilibili wiki:', e.message);
+  }
+  let hoyolabCoverCount = 0;
+
   const byKey = new Map();
   const entries = [];
   for (const item of merged) {
     const name = item.wiki.name_zh || item.wiki.title;
+    const biligameCover = coverUrls.get(item.wiki.title) || '';
+    const hoyolabCover = bookCrawl.matchHoyolabCover(name, hoyolabCovers);
+    const mihoyoCover = (item.mihoyo && item.mihoyo.icon) || '';
+    const coverUrl = (hoyolabCover && hoyolabCover.url) || biligameCover || mihoyoCover;
+    const coverSource = hoyolabCover ? 'hoyolab' : (biligameCover ? 'biligame' : (mihoyoCover ? 'mihoyo' : ''));
+    if (hoyolabCover) hoyolabCoverCount++;
     const entry = {
       name,
       wiki: item.wiki,
       mihoyo: item.mihoyo,
-      coverUrl: coverUrls.get(item.wiki.title) || '',
+      coverUrl,
+      coverSource,
+      biligameCover,
       imageUrls,
       sources: ['biligame', ...(item.mihoyo ? ['mihoyo'] : [])],
     };
@@ -9249,14 +13532,19 @@ async function getBookCatalog() {
   }
   for (const item of onlyMihoyo) {
     const name = item.mihoyo.name;
-    const entry = { name, wiki: null, mihoyo: item.mihoyo, coverUrl: '', imageUrls, sources: ['mihoyo'] };
+    const hoyolabCover = bookCrawl.matchHoyolabCover(name, hoyolabCovers);
+    const mihoyoCover = item.mihoyo.icon || '';
+    const coverUrl = (hoyolabCover && hoyolabCover.url) || mihoyoCover;
+    const coverSource = hoyolabCover ? 'hoyolab' : (mihoyoCover ? 'mihoyo' : '');
+    if (hoyolabCover) hoyolabCoverCount++;
+    const entry = { name, wiki: null, mihoyo: item.mihoyo, coverUrl, coverSource, biligameCover: '', imageUrls, sources: ['mihoyo'] };
     entries.push(entry);
     byKey.set(bookCrawl.matchKey(name), entry);
   }
 
-  _cachedBookCatalog = { entries, byKey, wikiBooks, mihoyoBooks, coverUrls, stale, cachedAt, staleReason };
+  _cachedBookCatalog = { entries, byKey, wikiBooks, mihoyoBooks, coverUrls, hoyolabCovers, stale, cachedAt, staleReason };
   console.log('[getBookCatalog] wiki:', wikiBooks.length, stale ? '(缓存 ' + cachedAt + ')' : '', '/ 观测枢:', mihoyoBooks.length,
-    '/ 合并后:', entries.length, '/ 双源:', merged.filter(m => m.mihoyo).length,
+    '/ HoYoLAB 封面:', hoyolabCoverCount, '/ 合并后:', entries.length, '/ 双源:', merged.filter(m => m.mihoyo).length,
     '/ 观测枢独有:', onlyMihoyo.length,
     '/ 跳过重复建页:', redundantMihoyo.map(r => r.name).join('、') || '无');
   return _cachedBookCatalog;
@@ -9304,7 +13592,16 @@ async function buildBookCrawlResult(entry, options = {}) {
     ? await getMihoyoBookVolumes(entry.mihoyo.contentId)
     : [];
   const mihoyo = entry.mihoyo ? { ...entry.mihoyo, volumes: mihoyoVolumes } : null;
-  const data = bookCrawl.buildBookPayload({ wiki: entry.wiki, mihoyo, wikiCoverUrl: entry.coverUrl });
+  const data = bookCrawl.buildBookPayload({
+    wiki: entry.wiki,
+    mihoyo,
+    // coverUrl 是最终选用的（HoYoLAB 优先）；wikiCoverUrl 只作备选地址，
+    // 不能把 HoYoLAB 地址同时塞进主/备，否则下载失败时没有第二来源可退。
+    wikiCoverUrl: entry.biligameCover || '',
+    coverUrl: entry.coverUrl,
+    coverSource: entry.coverSource,
+    bookId: options.bookId,
+  });
   if (data) {
     data.sources = entry.sources;
     // 给插图补上下载地址（查不到地址的保留在列表里，前端会显示占位）
@@ -9320,7 +13617,7 @@ ipcMain.handle('crawl-book', async (_event, bookName, options = {}) => {
     const catalog = await getBookCatalog();
     const entry = resolveBookEntry(catalog, bookName);
     if (!entry) return { success: false, error: `未找到书籍: ${bookName}` };
-    const data = await buildBookCrawlResult(entry, options);
+    const data = await buildBookCrawlResult(entry, { ...options, bookId: options.bookId ?? null });
     if (!data) return { success: false, error: `书籍数据为空: ${bookName}` };
     console.log('[crawl-book]', data.name_zh, '| 卷:', data.volume_count,
       '| 正文 观测枢', data.debug.body_from_mihoyo, '/ wiki', data.debug.body_from_wiki,
@@ -9350,7 +13647,8 @@ ipcMain.handle('crawl-books', async (_event, requests, options = {}) => {
     for (const { req, entry } of resolved) {
       const name = typeof req === 'string' ? req : (req && req.name);
       if (!entry) { results.push({ success: false, error: `未找到书籍: ${name}`, request: req }); continue; }
-      const data = await buildBookCrawlResult(entry, options);
+      const bookId = req && typeof req === 'object' ? req.id : null;
+      const data = await buildBookCrawlResult(entry, { ...options, bookId });
       if (!data) { results.push({ success: false, error: `书籍数据为空: ${name}`, request: req }); continue; }
       data.sources = entry.sources;
       results.push({ success: true, data, request: req });
@@ -9395,6 +13693,155 @@ ipcMain.handle('check-missing-books', async () => {
   }
 });
 
+
+// ═══════════════════════════════════════════════════════════
+// 北陆图书馆 — 原神考据智库
+//   · 内容源：bilibili wiki「北陆图书馆」单页（层级标题 + 正文）
+//   · 同步：开发者模式下手动拉取最新页面，整体替换基准库词条
+//   · 解析规则见 electron/northland-crawl.cjs（可 node 单测）
+// ═══════════════════════════════════════════════════════════
+
+const NORTHLAND_PAGE_TITLE = northlandCrawl.PAGE_TITLE;
+
+/**
+ * 取页面原文（供 #section-h 转写与「详见词条 [[X]]」展开使用）：请求标题 → wikitext。
+ *
+ * 这里用 action=parse 单页请求，不用 action=query 批量：bilibili wiki 的
+ * action=query 连续请求会返回反爬 HTML（567 / 挑战页），而 action=parse 稳定；
+ * 目标页只有几十个，串行 + 小间隔即可。
+ */
+async function fetchWikiPageWikitexts(titles) {
+  const out = new Map();
+  const list = [...new Set((titles || []).filter(Boolean))];
+  for (const title of list) {
+    const url = `${WIKI_API}?action=parse&page=${encodeURIComponent(title)}`
+      + '&prop=wikitext&format=json&formatversion=2';
+    let page = null;
+    try {
+      const data = await fetchWithRetry(url, 3, 900);
+      if (data && data.error) throw new Error(data.error.info || data.error.code || '页面不存在');
+      page = data && data.parse;
+    } catch (e) {
+      console.warn('[northland] 页面抓取失败，保留指针链接:', title, e.message);
+    }
+    if (page && page.wikitext) {
+      out.set(title, page.wikitext);
+      if (page.title && page.title !== title) out.set(page.title, page.wikitext);
+    }
+    await new Promise(resolve => setTimeout(resolve, 260));
+  }
+  return out;
+}
+
+async function fetchNorthlandPage() {
+  const url = `${WIKI_API}?action=parse&page=${encodeURIComponent(NORTHLAND_PAGE_TITLE)}`
+    + '&prop=wikitext%7Csections%7Crevid&format=json&formatversion=2';
+  const data = await fetchWithRetry(url, 4, 1200);
+  const page = data && data.parse;
+  if (!page || !page.wikitext) throw new Error('wiki 响应缺少页面正文');
+  return page;
+}
+
+function northlandMetaFromDb() {
+  try {
+    return dbAll('SELECT * FROM northland_meta WHERE id = 1', [])[0] || null;
+  } catch (_) { return null; }
+}
+
+ipcMain.handle('northland-sync', async () => {
+  if (!db) return { success: false, error: '数据库未初始化' };
+  // 前端会隐藏/提示按钮，但权限判断必须放在主进程：直接调 IPC 也不能绕开。
+  if (!devMode) return { success: false, error: '同步功能仅开发者模式可用' };
+  try {
+    const page = await fetchNorthlandPage();
+    // 北陆图书馆大量词条正文是 {{#section-h:独立页面|章节}} 转写（古名、七龙王、
+    // 纳贝里士……）。先递归抓回这些页面的原文，再让解析器把对应章节正文注入，
+    // 否则词条里只剩一句「详见词条」。
+    let sectionCache = new Map();
+    try {
+      sectionCache = await northlandCrawl.buildSectionCache(
+        page.title || NORTHLAND_PAGE_TITLE,
+        page.wikitext,
+        fetchWikiPageWikitexts,
+        { maxDepth: 3 },
+      );
+    } catch (e) {
+      // 抓不到转写页就整次放弃：把已有正文覆盖成「详见词条」比同步失败更糟
+      throw new Error('北陆图书馆转写页抓取失败，已保留原数据：' + e.message);
+    }
+    const sectionResolver = northlandCrawl.createSectionResolver(sectionCache);
+    const pageResolver = northlandCrawl.createPageResolver(sectionCache, { sectionResolver });
+    console.log('[northland] 转写页面:', sectionCache.size, '个');
+    const parsed = northlandCrawl.parseNorthlandPage(page.wikitext, page.sections || [], {
+      revid: page.revid,
+      pageTitle: page.title,
+      last_synced_at: new Date().toISOString(),
+    }, { sectionResolver, pageResolver });
+    if (!parsed.entries || parsed.entries.length < 10) {
+      throw new Error('解析结果异常（词条数 ' + (parsed.entries ? parsed.entries.length : 0) + '），已保留原数据');
+    }
+
+    db.exec('BEGIN');
+    try {
+      dbRun('DELETE FROM northland_entries');
+      insertNorthlandEntries(parsed.entries);
+      dbRun(
+        `INSERT OR REPLACE INTO northland_meta (id, source_page, source_url, revision, entry_count, intro, last_synced_at, seed_version)
+         VALUES (1, ?, ?, ?, ?, ?, ?, 0)`,
+        [
+          parsed.meta.page_title || NORTHLAND_PAGE_TITLE,
+          parsed.meta.source_url || northlandCrawl.PAGE_URL,
+          parsed.meta.revid || '',
+          parsed.entries.length,
+          parsed.intro || '',
+          parsed.meta.last_synced_at || new Date().toISOString(),
+        ],
+      );
+      db.exec('COMMIT');
+    } catch (e) {
+      try { db.exec('ROLLBACK'); } catch (_) {}
+      throw e;
+    }
+    dbSave();
+    console.log('[northland] synced:', parsed.entries.length, 'entries, revid', parsed.meta.revid);
+    return {
+      success: true,
+      count: parsed.entries.length,
+      meta: northlandMetaFromDb(),
+      revid: parsed.meta.revid || '',
+    };
+  } catch (e) {
+    console.error('[northland] sync failed:', e.message);
+    return { success: false, error: e.message || '同步失败' };
+  }
+});
+
+
+ipcMain.handle('wisehall-sync', async () => {
+  if (!db) return { success: false, error: '数据库未初始化' };
+  // 权限判断放主进程：前端隐藏按钮不算数，直接调用 IPC 也不能绕开。
+  if (!devMode) return { success: false, error: '同步功能仅开发者模式可用' };
+  try {
+    console.log('[wisehall] 开始同步:', wisehallCrawl.SITE);
+    const seed = await fetchWisehallSeed();
+    const sectionCount = seed.pages.reduce((sum, page) => sum + (page.sections?.length || 0), 0);
+    if (seed.pages.length < 10 || sectionCount < 200) {
+      throw new Error(`解析结果异常（${seed.pages.length} 篇 / ${sectionCount} 节），已保留原数据`);
+    }
+    const stats = replaceWisehallData(seed, { seedVersion: 0, sourceKind: 'sync' });
+    dbSave();
+    console.log('[wisehall] synced:', stats.pages, 'pages,', stats.sections, 'sections');
+    return {
+      success: true,
+      ...stats,
+      message: `已同步 ${stats.pages} 篇 / ${stats.sections} 节`,
+    };
+  } catch (e) {
+    console.error('[wisehall] sync failed:', e.message);
+    return { success: false, error: e.message || '同步失败' };
+  }
+});
+
 // ── 书籍封面下载 ──
 // 入参：[{ name: 图标基名, url: 主地址, altUrl: 备选地址 }]
 // 返回 name → 实际落盘文件名（真实扩展名由内容嗅探决定，必须回传给写库逻辑）
@@ -9413,7 +13860,10 @@ ipcMain.handle('download-book-images', async (_event, items) => {
     let done = false;
     for (const url of candidates) {
       try {
-        const r = await downloadImage(url, name, 'png');
+        const r = await downloadImage(url, name, 'png', {
+          force: !!item.force,
+          subdir: item.subdir || 'Book',
+        });
         if (r && r.ok && r.filename) {
           files[name] = r.filename;
           if (r.existed) skipped++; else saved++;
@@ -9432,11 +13882,17 @@ ipcMain.handle('download-book-images', async (_event, items) => {
 // 世界树 — 原神数据爬取（米游社 API）
 // ═══════════════════════════════════════════════════════════
 
-// ── DS 签名生成（匹配 Snap Hutao XRpc: SaltType.X4, Gen2, 2.95.1）──
+// ── DS 签名生成 / 米游社版本适配 ──
+// 版本号与 salt 由 electron/miyoushe-version.js 在启动、登录时自动从官方商店与
+// 社区上游刷新；旧的 (版本, salt) 组合保留为回退，发版后无需再改这里。
 const HOYOLAB_SALT_X4 = 'xV8v4Qu54lUKrEYFZkJhB8cuOh9Asafs'
-const HOYOLAB_SALT_PROD = 'JwYDpKvLj6MrMqqYU6jTKF17KNO2PXoS'
 const HOYOLAB_SALT_LK2 = 't0qEgfub6kuefrUSD8VkOjRLQ4IfDqId'
-const HOYOLAB_APP_VERSION = '2.95.1'
+function getHoyolabAppVersion() {
+  try { return getMihoyoAppVersion() || '2.95.1' } catch (_) { return '2.95.1' }
+}
+function getPreferredDSSalt() {
+  try { return getPreferredProfile().salts?.x4 || HOYOLAB_SALT_X4 } catch (_) { return HOYOLAB_SALT_X4 }
+}
 
 // 祈愿类型映射（米游社 API）
 const GACHA_TYPES = [
@@ -9471,6 +13927,9 @@ function setAppIdentity(key, value) {
   } catch (_) {}
 }
 
+// 米游社版本 / salt 自动刷新结果持久化到 _app_identity，离线时复用上次配置
+setAuthConfigCache({ load: getAppIdentity, save: setAppIdentity })
+
 /** 持久化的 53 位设备 ID（生成后恒定，跨会话复用） */
 function getOrCreateDeviceId53() {
   let id = getAppIdentity('device_id_53')
@@ -9501,7 +13960,7 @@ function saveFingerprint(fp) {
 }
 const HOYOLAB_DEVICE_ID = crypto.randomUUID()
 
-function generateDS(query = '', body = '', salt = HOYOLAB_SALT_X4, includeChars = false) {
+function generateDS(query = '', body = '', salt = getPreferredDSSalt(), includeChars = false) {
   const t = Math.floor(Date.now() / 1000)
   let r
   if (includeChars) {
@@ -9518,10 +13977,11 @@ function generateDS(query = '', body = '', salt = HOYOLAB_SALT_X4, includeChars 
 }
 
 function getHoyolabHeaders(query = '', body = '') {
+  const appVersion = getHoyolabAppVersion()
   return {
-    'x-rpc-app_version': HOYOLAB_APP_VERSION,
+    'x-rpc-app_version': appVersion,
     'x-rpc-client_type': '5',
-    'User-Agent': `Mozilla/5.0 (Linux; Android 9; Unspecified Device) AppleWebKit/537.36 (KHTML, like Gecko) Version/4.0 Chrome/39.0.0.0 Mobile Safari/537.36 miHoYoBBS/${HOYOLAB_APP_VERSION}`,
+    'User-Agent': `Mozilla/5.0 (Linux; Android 9; Unspecified Device) AppleWebKit/537.36 (KHTML, like Gecko) Version/4.0 Chrome/39.0.0.0 Mobile Safari/537.36 miHoYoBBS/${appVersion}`,
     'DS': generateDS(query, body),
     'Referer': 'https://webstatic.mihoyo.com/app/community-game-records/index.html?v=6',
     'Origin': 'https://webstatic.mihoyo.com',
@@ -9534,26 +13994,107 @@ let _genshinCookies = null
 let _gachaCookies = null
 const QRCODE = require("qrcode")
 
+// ── 世界树登录态持久化 ──
+// 实时便笺的 API 需要 Cookie；只在内存里保存会导致重启后 60 秒自动同步全部失效。
+// 这里用 Electron safeStorage 加密后放到数据库目录，退出登录时删除。
+const GENSHIN_SESSION_FILE = 'genshin-session.json'
+function genshinSessionPath() {
+  return dbDir ? path.join(dbDir, GENSHIN_SESSION_FILE) : null
+}
+function saveGenshinSession(session) {
+  try {
+    const file = genshinSessionPath()
+    if (!file || !session?.cookieStr) return
+    let payload = null
+    try {
+      if (safeStorage.isEncryptionAvailable()) {
+        payload = {
+          v: 1,
+          encrypted: true,
+          data: safeStorage.encryptString(JSON.stringify(session)).toString('base64'),
+        }
+      }
+    } catch (e) {
+      console.warn('[genshin-session] encrypt failed, fallback to plaintext:', e.message)
+    }
+    // 某些 Linux 桌面没有可用的系统密钥环；退化为 0600 权限的本地文件
+    if (!payload) payload = { v: 1, encrypted: false, data: session }
+    fs.writeFileSync(file, JSON.stringify(payload), { mode: 0o600 })
+    try { fs.chmodSync(file, 0o600) } catch (_) {}
+  } catch (e) {
+    console.warn('[genshin-session] save failed:', e.message)
+  }
+}
+function loadGenshinSession() {
+  try {
+    const file = genshinSessionPath()
+    if (!file || !fs.existsSync(file)) return null
+    const payload = JSON.parse(fs.readFileSync(file, 'utf8'))
+    if (!payload) return null
+    if (payload.encrypted) {
+      if (!safeStorage.isEncryptionAvailable()) return null
+      const text = safeStorage.decryptString(Buffer.from(String(payload.data || ''), 'base64'))
+      const session = JSON.parse(text)
+      return session?.cookieStr ? session : null
+    }
+    return payload.data?.cookieStr ? payload.data : null
+  } catch (e) {
+    console.warn('[genshin-session] load failed:', e.message)
+    return null
+  }
+}
+function clearGenshinSession() {
+  try {
+    const file = genshinSessionPath()
+    if (file && fs.existsSync(file)) fs.unlinkSync(file)
+  } catch (_) {}
+}
+/** 扫码/密码登录成功：两个板块共用同一份米游社登录态 */
+function rememberAuthSession(loginResult) {
+  const session = { cookieStr: loginResult.cookieStr, stokenObj: loginResult.stokenObj }
+  _genshinCookies = session
+  _gachaCookies = session
+  saveGenshinSession(session)
+  return session
+}
+
 // 53 位设备 ID 改用持久化版本（跨会话复用）
 function getDeviceId53() { return getOrCreateDeviceId53() }
 
 /** 扫码登录：QR码 → stoken → cookie_token + ltoken，返回 { cookieStr, stokenObj } */
 async function doQRLogin() {
+  await refreshAuthConfig().catch(() => {})
+  const hypVersions = getHypVersions()
   const cookies = await new Promise(async (resolve, reject) => {
     try {
-      const qrResp = await fetch("https://passport-api.mihoyo.com/account/ma-cn-passport/app/createQRLogin", {
-        method: "POST",
-        headers: {
-          "User-Agent": "HYPContainer/1.1.4.133",
-          "x-rpc-app_id": "ddxf5dufpuyo",
-          "x-rpc-client_type": "3",
-          "x-rpc-device_id": getDeviceId53(),
-          "Content-Type": "application/json",
-        },
-        body: "{}"
-      })
-      const qrData = await qrResp.json()
-      if (qrData.retcode !== 0) { reject(new Error("生成二维码失败: " + (qrData.message || qrData.retcode))); return }
+      let qrData = null
+      let hypVersion = hypVersions[0]
+      let createError = ""
+      for (const version of hypVersions) {
+        try {
+          const qrResp = await fetch("https://passport-api.mihoyo.com/account/ma-cn-passport/app/createQRLogin", {
+            method: "POST",
+            headers: {
+              "User-Agent": `HYPContainer/${version}`,
+              "x-rpc-app_id": "ddxf5dufpuyo",
+              "x-rpc-client_type": "3",
+              "x-rpc-device_id": getDeviceId53(),
+              "Content-Type": "application/json",
+            },
+            body: "{}"
+          })
+          const data = await qrResp.json()
+          if (data.retcode === 0 && data.data?.ticket) {
+            qrData = data
+            hypVersion = version
+            break
+          }
+          createError = "生成二维码失败: " + (data.message || data.retcode)
+        } catch (e) {
+          createError = "生成二维码失败: " + e.message
+        }
+      }
+      if (!qrData) { reject(new Error(createError || "生成二维码失败")); return }
       const ticket = qrData.data.ticket
       const qrUrl = qrData.data.url
       console.log("[login] QR ticket:", ticket)
@@ -9584,7 +14125,7 @@ async function doQRLogin() {
           const statusResp = await fetch("https://passport-api.mihoyo.com/account/ma-cn-passport/app/queryQRLoginStatus", {
             method: "POST",
             headers: {
-              "User-Agent": "HYPContainer/1.1.4.133",
+              "User-Agent": `HYPContainer/${hypVersion}`,
               "x-rpc-app_id": "ddxf5dufpuyo",
               "x-rpc-client_type": "3",
               "x-rpc-device_id": getDeviceId53(),
@@ -9593,7 +14134,24 @@ async function doQRLogin() {
             body: JSON.stringify({ ticket })
           })
           const statusData = await statusResp.json()
-          if (statusData.retcode === 0 && statusData.data?.status === "Confirmed" && statusData.data?.tokens?.length > 0) {
+          if (statusData.retcode === -3501 || statusData.retcode === 3501) {
+            polled = true; clearInterval(pollTimer); loginWin.close()
+            reject(new Error("二维码已过期，请重新获取"))
+            return
+          }
+          if (statusData.retcode === -3505 || statusData.retcode === 3505) {
+            polled = true; clearInterval(pollTimer); loginWin.close()
+            reject(new Error("已取消扫码"))
+            return
+          }
+          if (statusData.retcode !== 0) return
+          const status = statusData.data?.status
+          if (status === "Expired" || status === "Invalid") {
+            polled = true; clearInterval(pollTimer); loginWin.close()
+            reject(new Error("二维码已过期，请重新获取"))
+            return
+          }
+          if (status === "Confirmed" && statusData.data?.tokens?.length > 0) {
             polled = true; clearInterval(pollTimer)
             const stokenToken = statusData.data.tokens.find(t => t.token_type === 1)
             if (!stokenToken) { reject(new Error("未获取到 stoken")); return }
@@ -9603,6 +14161,9 @@ async function doQRLogin() {
             const mid = userInfo.mid || ""
             loginWin.close()
             resolve({ stoken, stuid, mid })
+          } else if (status === "Confirmed" && statusData.data?.need_realperson) {
+            polled = true; clearInterval(pollTimer); loginWin.close()
+            reject(new Error("该账号需要先完成实名认证"))
           }
         } catch (_) {}
       }, 3000)
@@ -9611,44 +14172,18 @@ async function doQRLogin() {
   }).catch(e => ({ error: e.message }))
   if (cookies.error) return { success: false, error: cookies.error }
   if (!cookies.stoken) return { success: false, error: "登录失败：未能获取 stoken" }
-  const stokenStr = `mid=${cookies.mid};stoken=${cookies.stoken};stuid=${cookies.stuid}`
-  let cookieToken = "", ltoken = "", accountId = cookies.stuid
-  try {
-    const ctResp = await fetch("https://passport-api.mihoyo.com/account/auth/api/getCookieAccountInfoBySToken", {
-      method: "GET",
-      headers: {
-        "Cookie": stokenStr,
-        "User-Agent": "Mozilla/5.0 (Linux; Android 15) Mobile miHoYoBBS/2.95.1",
-        "x-rpc-app_version": "2.95.1", "x-rpc-client_type": "5",
-        "DS": generateDS("", "", HOYOLAB_SALT_PROD, true),
-      }
-    })
-    const ctData = await ctResp.json()
-    if (ctData.retcode === 0) {
-      accountId = ctData.data?.uid
-      cookieToken = `cookie_token=${ctData.data?.cookie_token};account_id=${accountId}`
-    } else { console.log("[login] cookie_token failed:", ctData.retcode, ctData.message) }
-    const ltResp = await fetch("https://passport-api.mihoyo.com/account/auth/api/getLTokenBySToken", {
-      method: "GET",
-      headers: {
-        "Cookie": stokenStr,
-        "User-Agent": "Mozilla/5.0 (Linux; Android 15) Mobile miHoYoBBS/2.95.1",
-        "x-rpc-app_version": "2.95.1", "x-rpc-client_type": "5",
-        "DS": generateDS("", "", HOYOLAB_SALT_PROD, true),
-      }
-    })
-    const ltData = await ltResp.json()
-    if (ltData.retcode === 0) {
-      ltoken = `ltoken=${ltData.data?.ltoken};ltuid=${accountId}`
-    } else { console.log("[login] ltoken failed:", ltData.retcode, ltData.message) }
-  } catch (e) { console.log("[login] stoken exchange error:", e.message) }
-  if (!cookieToken || !ltoken) return { success: false, error: "stoken 兑换 cookie 失败" }
-  const finalCookieStr = [cookieToken, ltoken, stokenStr].join(";")
-  return { success: true, cookieStr: finalCookieStr, stokenObj: cookies }
+  // 扫码拿到的是 v2 stoken，旧 GET 换票接口已失效，统一走通行证 V2 换票
+  return await buildCookieFromStoken({
+    stoken: cookies.stoken,
+    stuid: cookies.stuid,
+    mid: cookies.mid,
+    deviceId: getDeviceId53(),
+  })
 }
 
 /** 账号密码登录：打开米哈游通行证页面，用户手动登录后关闭窗口，从 session 中提取 stoken */
 async function doPasswordLogin() {
+  await refreshAuthConfig().catch(() => {})
   const loginWin = new BrowserWindow({
     width: 520, height: 680,
     title: "米哈游通行证登录",
@@ -9676,64 +14211,54 @@ async function doPasswordLogin() {
     loginWin.on('closed', () => setTimeout(check, 200))
   })
 
-  // 从抓取的 cookies 中提取所有可用凭据
-  let stuid = '', stoken = '', mid = '', cookieToken = '', accountId = '', ltoken = '', ltuid = '', loginTicket = ''
-  for (const c of (capturedCookies || [])) {
-    if (c.name === 'stuid') stuid = c.value
-    if (c.name === 'stoken') stoken = c.value
-    if (c.name === 'mid') mid = c.value
-    if (c.name === 'cookie_token') cookieToken = c.value
-    if (c.name === 'account_id') accountId = c.value
-    if (c.name === 'ltoken') ltoken = c.value
-    if (c.name === 'ltuid') ltuid = c.value
-    if (c.name === 'login_ticket') loginTicket = c.value
-  }
+  // 从抓取的 cookies 中提取所有可用凭据（同时识别 V1 与 V2 字段）
+  const cookieMap = {}
+  for (const c of (capturedCookies || [])) cookieMap[c.name] = c.value
+  const pick = (...names) => names.map(n => cookieMap[n]).find(Boolean) || ''
+  const stuid = pick('stuid')
+  let stoken = pick('stoken')
+  const mid = pick('mid', 'ltmid_v2', 'account_mid_v2')
+  const cookieTokenV1 = pick('cookie_token')
+  const ltokenV1 = pick('ltoken')
+  const cookieTokenV2 = pick('cookie_token_v2')
+  const ltokenV2 = pick('ltoken_v2')
+  const accountId = pick('account_id_v2', 'account_id', 'ltuid_v2', 'ltuid', 'stuid')
+  const ltuid = pick('ltuid', 'ltuid_v2', 'account_id', 'account_id_v2', 'stuid')
+  const loginTicket = pick('login_ticket')
+  const effectiveStuid = stuid || accountId
   console.log('[login] captured cookies:', (capturedCookies || []).length, 'names:', (capturedCookies || []).map(c => c.name).join(', '))
 
-  // 情况1: 有 stoken → 直接走现有兑换流程
-  if (stoken && stuid) {
-    const stokenStr = `mid=${mid};stoken=${stoken};stuid=${stuid}`
-    let cookieToken = '', ltoken = '', accountId = stuid
-    try {
-      const ctResp = await fetch("https://passport-api.mihoyo.com/account/auth/api/getCookieAccountInfoBySToken", {
-        method: "GET",
-        headers: {
-          "Cookie": stokenStr,
-          "User-Agent": "Mozilla/5.0 (Linux; Android 15) Mobile miHoYoBBS/2.95.1",
-          "x-rpc-app_version": "2.95.1", "x-rpc-client_type": "5",
-          "DS": generateDS("", "", HOYOLAB_SALT_PROD, true),
-        }
+  // 情况1: 有 stoken → 换成 cookie_token + ltoken
+  if (stoken && effectiveStuid) {
+    // 网页登录若已带回 V2 凭据，直接拼成完整 Cookie；旧版 V1 凭据已不被 7.3 接口接受，必须走 V2 换票
+    if (cookieTokenV2 && ltokenV2) {
+      const cookieStr = composeCookie({
+        cookieToken: cookieTokenV1,
+        ltoken: ltokenV1,
+        cookieTokenV2,
+        ltokenV2,
+        accountId,
+        mid,
+        stoken,
+        stuid: effectiveStuid,
       })
-      const ctData = await ctResp.json()
-      if (ctData.retcode === 0) {
-        accountId = ctData.data?.uid
-        cookieToken = `cookie_token=${ctData.data?.cookie_token};account_id=${accountId}`
-      }
-      const ltResp = await fetch("https://passport-api.mihoyo.com/account/auth/api/getLTokenBySToken", {
-        method: "GET",
-        headers: {
-          "Cookie": stokenStr,
-          "User-Agent": "Mozilla/5.0 (Linux; Android 15) Mobile miHoYoBBS/2.95.1",
-          "x-rpc-app_version": "2.95.1", "x-rpc-client_type": "5",
-          "DS": generateDS("", "", HOYOLAB_SALT_PROD, true),
-        }
-      })
-      const ltData = await ltResp.json()
-      if (ltData.retcode === 0) {
-        ltoken = `ltoken=${ltData.data?.ltoken};ltuid=${accountId}`
-      }
-    } catch (e) { console.log("[login] stoken exchange error:", e.message) }
-    if (!cookieToken || !ltoken) return { success: false, error: "stoken 兑换 cookie 失败" }
-    const finalCookieStr = [cookieToken, ltoken, stokenStr].join(";")
-    return { success: true, cookieStr: finalCookieStr, stokenObj: { stoken, stuid, mid } }
+      return { success: true, cookieStr, stokenObj: { stoken, stuid: effectiveStuid, mid } }
+    }
+    return await buildCookieFromStoken({
+      stoken,
+      stuid: effectiveStuid,
+      mid,
+      deviceId: getDeviceId53(),
+    })
   }
 
   // 情况2: 有 login_ticket → 兑换 stoken
-  if (loginTicket && stuid) {
+  if (loginTicket && effectiveStuid) {
     try {
-      const tkResp = await fetch(`https://api-takumi.mihoyo.com/auth/api/getMultiTokenByLoginTicket?login_ticket=${loginTicket}&uid=${stuid}&token_types=3`, {
+      const appVersion = getHoyolabAppVersion()
+      const tkResp = await fetch(`https://api-takumi.mihoyo.com/auth/api/getMultiTokenByLoginTicket?login_ticket=${loginTicket}&uid=${effectiveStuid}&token_types=3`, {
         headers: {
-          'User-Agent': `Mozilla/5.0 (Linux; Android 9) Mobile miHoYoBBS/${HOYOLAB_APP_VERSION}`,
+          'User-Agent': `Mozilla/5.0 (Linux; Android 9) Mobile miHoYoBBS/${appVersion}`,
         }
       })
       const tkData = await tkResp.json()
@@ -9741,52 +14266,35 @@ async function doPasswordLogin() {
         const stokenTk = tkData.data.list.find(t => t.token_type === 1)
         if (stokenTk) {
           stoken = stokenTk.token
-          const stokenStr = `mid=${mid || ''};stoken=${stoken};stuid=${stuid}`
-          let cookieToken = '', ltoken = '', accountId = stuid
-          try {
-            const ctResp = await fetch("https://passport-api.mihoyo.com/account/auth/api/getCookieAccountInfoBySToken", {
-              method: "GET",
-              headers: {
-                "Cookie": stokenStr,
-                "User-Agent": "Mozilla/5.0 (Linux; Android 15) Mobile miHoYoBBS/2.95.1",
-                "x-rpc-app_version": "2.95.1", "x-rpc-client_type": "5",
-                "DS": generateDS("", "", HOYOLAB_SALT_PROD, true),
-              }
-            })
-            const ctData = await ctResp.json()
-            if (ctData.retcode === 0) {
-              accountId = ctData.data?.uid
-              cookieToken = `cookie_token=${ctData.data?.cookie_token};account_id=${accountId}`
-            }
-            const ltResp = await fetch("https://passport-api.mihoyo.com/account/auth/api/getLTokenBySToken", {
-              method: "GET",
-              headers: {
-                "Cookie": stokenStr,
-                "User-Agent": "Mozilla/5.0 (Linux; Android 15) Mobile miHoYoBBS/2.95.1",
-                "x-rpc-app_version": "2.95.1", "x-rpc-client_type": "5",
-                "DS": generateDS("", "", HOYOLAB_SALT_PROD, true),
-              }
-            })
-            const ltData = await ltResp.json()
-            if (ltData.retcode === 0) {
-              ltoken = `ltoken=${ltData.data?.ltoken};ltuid=${accountId}`
-            }
-          } catch (e) { console.log("[login] stoken exchange error:", e.message) }
-          if (cookieToken && ltoken) {
-            const finalCookieStr = [cookieToken, ltoken, stokenStr].join(";")
-            return { success: true, cookieStr: finalCookieStr, stokenObj: { stoken, stuid, mid } }
-          }
+          const exchange = await buildCookieFromStoken({
+            stoken,
+            stuid: effectiveStuid,
+            mid,
+            deviceId: getDeviceId53(),
+          })
+          if (exchange.success) return exchange
         }
       }
     } catch (_) {}
   }
 
   // 情况3: 有 cookie_token + account_id（纯网页登录产物，gacha 可能不可用）
-  if (cookieToken && accountId) {
-    let cookieStr = `cookie_token=${cookieToken};account_id=${accountId}`
-    if (ltoken && ltuid) cookieStr += `;ltoken=${ltoken};ltuid=${ltuid}`
-    console.log('[login] using cookie_token auth (may not work for gacha)')
-    return { success: true, cookieStr, stokenObj: { cookieToken, accountId, ltoken, ltuid } }
+  if (cookieTokenV2 && ltokenV2) {
+    const cookieStr = composeCookie({
+      cookieToken: cookieTokenV1,
+      ltoken: ltokenV1,
+      cookieTokenV2,
+      ltokenV2,
+      accountId,
+      mid,
+      stuid: effectiveStuid,
+    })
+    console.log('[login] using web v2 cookie auth without stoken (gacha unavailable)')
+    return { success: true, cookieStr, stokenObj: { cookieToken: cookieTokenV2, accountId, ltoken: ltokenV2, ltuid, mid } }
+  }
+  if (cookieTokenV1 || ltokenV1) {
+    console.log('[login] only legacy v1 web cookie found; 7.3+ requires v2 credentials')
+    return { success: false, error: '网页登录只返回了旧版凭据，原神 7.3 起需要米游社 V2 凭据，请改用扫码登录' }
   }
 
   console.log('[login] no valid auth found, cookies:', (capturedCookies || []).map(c => `${c.name}=${c.value.slice(0, 8)}...`).join(', '))
@@ -9798,7 +14306,7 @@ ipcMain.handle("genshin-login-and-crawl", async () => {
 
   const loginResult = await doQRLogin()
   if (!loginResult.success) return loginResult
-  _genshinCookies = { cookieStr: loginResult.cookieStr, stokenObj: loginResult.stokenObj }
+  rememberAuthSession(loginResult)
   const cookies = loginResult.stokenObj
   const finalCookieStr = loginResult.cookieStr
 
@@ -9810,7 +14318,7 @@ ipcMain.handle("genshin-password-login-and-crawl", async () => {
   const outputDir = path.join(require("os").homedir(), "Downloads")
   const loginResult = await doPasswordLogin()
   if (!loginResult.success) return loginResult
-  _genshinCookies = { cookieStr: loginResult.cookieStr, stokenObj: loginResult.stokenObj }
+  rememberAuthSession(loginResult)
   return await performGenshinCrawl(loginResult.cookieStr, loginResult.stokenObj, outputDir)
 })
 
@@ -9867,7 +14375,29 @@ async function fetchDeviceFp(prevDeviceFp, deviceId, seedId, bbsDeviceId) {
 }
 
 /** 核心爬取逻辑（登录后执行），被 genshin-login-and-crawl 和 genshin-password-login-and-crawl 共用 */
-async function performGenshinCrawl(finalCookieStr, cookies, outputDir) {
+async function performGenshinCrawl(finalCookieStr, cookies, outputDir, options = {}) {
+  await refreshAuthConfig().catch(() => {})
+  let activeCookieStr = finalCookieStr
+  let activeSession = cookies ? { cookieStr: finalCookieStr, stokenObj: cookies } : null
+  let authRefreshAttempted = false
+  const AUTH_RETCODES = new Set([-100, 10001, 10101, 10102])
+  // 登录态失效（常见于旧版 V1 会话）时用 stoken 自动重新 V2 换票，最多一次
+  const tryRefreshAuth = async () => {
+    if (authRefreshAttempted || !activeSession?.stokenObj?.stoken) return false
+    authRefreshAttempted = true
+    try {
+      const refreshed = await refreshSessionCookie(activeSession, { deviceId: getDeviceId53() })
+      if (!refreshed) return false
+      rememberAuthSession(refreshed)
+      activeSession = refreshed
+      activeCookieStr = refreshed.cookieStr
+      console.log('[genshin] auth cookie refreshed via stoken')
+      return true
+    } catch (e) {
+      console.log('[genshin] auth refresh failed:', e.message)
+      return false
+    }
+  }
   // 获取设备指纹 — 优先从 _app_identity 复用（跨会话）
   let fp = loadFingerprint()
   let deviceFp = fp.deviceFp, deviceId = fp.deviceId, seedId = fp.seedId, bbsDeviceId = fp.bbsDeviceId
@@ -9905,16 +14435,17 @@ async function performGenshinCrawl(finalCookieStr, cookies, outputDir) {
     } catch (_) {}
   } catch (e) { console.log("[genshin] device_fp fetch failed:", e.message, e.cause) }
 
+  const appVersion = getHoyolabAppVersion()
   const hd = (ds, post) => ({
     "Accept": "application/json",
-    "x-rpc-app_version": HOYOLAB_APP_VERSION,
+    "x-rpc-app_version": appVersion,
     "x-rpc-client_type": "5",
     "x-rpc-device_id": getDeviceId53(),
     "x-rpc-device_fp": deviceFp,
-    "User-Agent": `Mozilla/5.0 (Linux; Android 15; Pixel 8 Pro) Mobile miHoYoBBS/${HOYOLAB_APP_VERSION}`,
+    "User-Agent": `Mozilla/5.0 (Linux; Android 15; Pixel 8 Pro) Mobile miHoYoBBS/${appVersion}`,
     "DS": ds,
     "Referer": "https://webstatic.mihoyo.com/app/community-game-records/index.html?v=6",
-    "Cookie": finalCookieStr,
+    "Cookie": activeCookieStr,
     "X-Requested-With": "com.mihoyo.hyperion",
     ...(post ? { "Content-Type": "application/json" } : {}),
   })
@@ -9929,9 +14460,9 @@ async function performGenshinCrawl(finalCookieStr, cookies, outputDir) {
         "x-rpc-challenge_game": "2",
         "x-rpc-challenge_path": challengePath,
         "DS": generateDS("is_high=true", ""),
-        "x-rpc-app_version": HOYOLAB_APP_VERSION, "x-rpc-client_type": "5",
+        "x-rpc-app_version": appVersion, "x-rpc-client_type": "5",
         "x-rpc-device_id": getDeviceId53(), "x-rpc-device_fp": deviceFp,
-        "User-Agent": `Mozilla/5.0 (Linux; Android 15; Pixel 8 Pro) Mobile miHoYoBBS/${HOYOLAB_APP_VERSION}`,
+        "User-Agent": `Mozilla/5.0 (Linux; Android 15; Pixel 8 Pro) Mobile miHoYoBBS/${appVersion}`,
       }
     })
     const cvData = await cvResp.json()
@@ -9999,9 +14530,9 @@ async function performGenshinCrawl(finalCookieStr, cookies, outputDir) {
                 "x-rpc-challenge_game": "2",
                 "x-rpc-challenge_path": challengePath,
                 "DS": generateDS("", vvBody),
-                "x-rpc-app_version": HOYOLAB_APP_VERSION, "x-rpc-client_type": "5",
+                "x-rpc-app_version": appVersion, "x-rpc-client_type": "5",
                 "x-rpc-device_id": getDeviceId53(), "x-rpc-device_fp": deviceFp,
-                "User-Agent": `Mozilla/5.0 (Linux; Android 15; Pixel 8 Pro) Mobile miHoYoBBS/${HOYOLAB_APP_VERSION}`,
+                "User-Agent": `Mozilla/5.0 (Linux; Android 15; Pixel 8 Pro) Mobile miHoYoBBS/${appVersion}`,
               },
               body: vvBody
             })
@@ -10019,19 +14550,30 @@ async function performGenshinCrawl(finalCookieStr, cookies, outputDir) {
     })
   }
 
-  let uid, server
+  let uid = options.uid ? String(options.uid) : null
+  let server = options.server ? String(options.server) : null
   let geetestCancelled = false
   // 匹配胡桃 BindingClient.GetUserGameRolesByCookieAsync:
   // HttpClientConfiguration.Default (无 DS!), CookieType.LToken only
-  try {
-    const r = await fetch(`https://api-takumi.mihoyo.com/binding/api/getUserGameRolesByCookie?game_biz=hk4e_cn`, {
-      headers: { "Cookie": finalCookieStr }
-    })
-    const d = await r.json()
-    console.log("[genshin] getUserGameRolesByStoken retcode:", d.retcode, "msg:", d.message, "listLen:", d.data?.list?.length)
-    if (d.retcode === 0 && d.data?.list?.length > 0) { uid = d.data.list[0].game_uid; server = d.data.list[0].region }
-  } catch (e) { console.log("[genshin] getUserGameRolesByStoken error:", e.message) }
+  if (!uid || !server) {
+    try {
+      const fetchRoles = async () => {
+        const r = await fetch(`https://api-takumi.mihoyo.com/binding/api/getUserGameRolesByCookie?game_biz=hk4e_cn`, {
+          headers: { "Cookie": activeCookieStr }
+        })
+        return r.json()
+      }
+      let d = await fetchRoles()
+      if (AUTH_RETCODES.has(d.retcode) && await tryRefreshAuth()) d = await fetchRoles()
+      console.log("[genshin] getUserGameRolesByStoken retcode:", d.retcode, "msg:", d.message, "listLen:", d.data?.list?.length)
+      if (d.retcode === 0 && d.data?.list?.length > 0) {
+        const role = uid ? d.data.list.find(item => String(item.game_uid) === uid) : d.data.list[0]
+        if (role) { uid = role.game_uid; server = role.region }
+      }
+    } catch (e) { console.log("[genshin] getUserGameRolesByStoken error:", e.message) }
+  }
   if (!uid) return { success: false, error: "未找到绑定的原神账号" }
+  if (!server) server = "cn_gf01"
 
   const results = {}, BASE = "https://api-takumi-record.mihoyo.com/game_record/app/genshin/api"
   const ts = new Date().toISOString().replace(/[:.]/g, "-"), pf = `genshin_${uid}_${ts}`
@@ -10060,7 +14602,14 @@ async function performGenshinCrawl(finalCookieStr, cookies, outputDir) {
         ...(postBody ? { body } : {})
       })
       const r = await doFetch()
-      const d = await r.json()
+      let d = await r.json()
+      // Cookie 过期 / 只有旧版 V1 凭据时，先用 stoken 刷新再重试一次
+      if (AUTH_RETCODES.has(d.retcode) && await tryRefreshAuth()) {
+        const rRetry = await doFetch()
+        const dRetry = await rRetry.json()
+        console.log(`[genshin] ${key}: retcode=${d.retcode} → ${dRetry.retcode} after auth refresh`)
+        d = dRetry
+      }
 
       // 5003: 设备指纹不被信任（多为账号/设备级风控，换指纹无效且会加重风控）
       // → 等待后按原指纹重试；仍失败则保留旧数据，等待冷却后下次爬取再试
@@ -10084,7 +14633,7 @@ async function performGenshinCrawl(finalCookieStr, cookies, outputDir) {
             console.log(`[genshin] ${key}: 1034 after 5003 retry, starting geetest...`)
             const pathMap = { index: "index", dailyNote: "dailyNote", characters: "character/list", spiralAbyss: "spiralAbyss", roleBasicInfo: "roleBasicInfo" }
             const challengePath = `/game_record/app/genshin/api/${pathMap[key] || key}`
-            const geetestResult = await solveGeetest(finalCookieStr, challengePath)
+            const geetestResult = await solveGeetest(activeCookieStr, challengePath)
             if (geetestResult) {
               const r3 = await doFetch({
                 "x-rpc-challenge": geetestResult.challenge,
@@ -10115,7 +14664,7 @@ async function performGenshinCrawl(finalCookieStr, cookies, outputDir) {
         // 端点路径映射（匹配胡桃 CardVerificationHeaders）
         const pathMap = { index: "index", dailyNote: "dailyNote", characters: "character/list", spiralAbyss: "spiralAbyss", roleBasicInfo: "roleBasicInfo" }
         const challengePath = `/game_record/app/genshin/api/${pathMap[key] || key}`
-        const geetestResult = await solveGeetest(finalCookieStr, challengePath)
+        const geetestResult = await solveGeetest(activeCookieStr, challengePath)
         if (geetestResult) {
           console.log(`[genshin] ${key}: retrying with challenge...`)
           const r2 = await doFetch({
@@ -10250,20 +14799,52 @@ async function performGenshinCrawl(finalCookieStr, cookies, outputDir) {
   return { success: true, uid, server, outputDir, summary, data: results }
 }
 
-ipcMain.handle("genshin-logout", () => { _genshinCookies = null; return { success: true } })
+ipcMain.handle("genshin-logout", () => {
+  _genshinCookies = null
+  _gachaCookies = null
+  clearGenshinSession()
+  return { success: true }
+})
 
 ipcMain.handle("gacha-login", async () => {
   const result = await doQRLogin()
-  if (result.success) _gachaCookies = { cookieStr: result.cookieStr, stokenObj: result.stokenObj }
+  if (result.success) rememberAuthSession(result)
   return result
 })
 
-ipcMain.handle("gacha-logout", () => { _gachaCookies = null; return { success: true } })
+ipcMain.handle("gacha-logout", () => {
+  _gachaCookies = null
+  _genshinCookies = null
+  clearGenshinSession()
+  return { success: true }
+})
 
 ipcMain.handle("gacha-password-login", async () => {
   const result = await doPasswordLogin()
-  if (result.success) _gachaCookies = { cookieStr: result.cookieStr, stokenObj: result.stokenObj }
+  if (result.success) rememberAuthSession(result)
   return result
+})
+
+// 用两个板块共享的登录态爬取世界树账号（祈愿捕捉站扫码后勾选「同时更新世界树」走这里）
+ipcMain.handle("genshin-crawl-with-session", async (_event, uid, server) => {
+  try {
+    if (!_genshinCookies) _genshinCookies = _gachaCookies || loadGenshinSession()
+    if (!_genshinCookies?.cookieStr) return { success: false, error: "未登录，请先扫码登录" }
+    const outputDir = path.join(require("os").homedir(), "Downloads")
+    const result = await performGenshinCrawl(
+      _genshinCookies.cookieStr,
+      _genshinCookies.stokenObj,
+      outputDir,
+      { uid: uid ? String(uid) : null, server: server || null },
+    )
+    if (result && result.success) {
+      _gachaCookies = _genshinCookies
+      saveGenshinSession(_genshinCookies)
+    }
+    return result
+  } catch (e) {
+    return { success: false, error: e.message }
+  }
 })
 
 
@@ -10306,6 +14887,487 @@ ipcMain.handle("genshin-delete-account", (_event, uid) => {
   } catch (e) { return { success: false, error: e.message } }
 })
 
+// ── GOODScanner 项目更新检查：只读 GitHub latest release，供数据追踪与导入弹窗使用 ──
+let _goodscannerReleaseCache = null
+ipcMain.handle('check-goodscanner-release', async () => {
+  try {
+    const now = Date.now()
+    if (_goodscannerReleaseCache && now - _goodscannerReleaseCache.at < 10 * 60 * 1000) {
+      return { success: true, ..._goodscannerReleaseCache.data, cached: true }
+    }
+    const release = await fetchJson('https://api.github.com/repos/Anyrainel/GOODScanner/releases/latest', 20000)
+    const data = {
+      tag: release.tag_name || '',
+      name: release.name || release.tag_name || '',
+      publishedAt: release.published_at || '',
+      url: release.html_url || 'https://github.com/Anyrainel/GOODScanner/releases',
+    }
+    _goodscannerReleaseCache = { at: now, data }
+    return { success: true, ...data }
+  } catch (e) {
+    return { success: false, error: e.message }
+  }
+})
+
+// ═══════════════════════════════════════════════════════════════
+// 成就目录：随包内置快照 + 用户目录运行时更新
+//   · 界面始终先拿到内置数据，后台检查 amos-data 新提交；
+//   · 只有新数据校验通过且数量不倒退时才写入 userData；
+//   · 更新成功后广播给所有窗口，成就面板无需重启即可看到新条目。
+// ═══════════════════════════════════════════════════════════════
+let achievementStore = null;
+
+function getAchievementStore() {
+  if (achievementStore) return achievementStore;
+  achievementStore = createAchievementStore({
+    userDataDir: app.getPath('userData'),
+    fetchJson: (requestUrl, timeoutMs, headers) => fetchJson(requestUrl, timeoutMs, headers),
+    fetchText: (requestUrl, timeoutMs, headers) => fetchText(requestUrl, timeoutMs, headers),
+    logger: console,
+  });
+  achievementStore.onUpdate((payload) => {
+    for (const win of BrowserWindow.getAllWindows()) {
+      if (!win.isDestroyed()) win.webContents.send('achievements-catalog-updated', payload);
+    }
+  });
+  return achievementStore;
+}
+
+ipcMain.handle('achievements-load', () => {
+  try {
+    return { success: true, ...getAchievementStore().getSnapshot() };
+  } catch (e) {
+    console.warn('[achievements] load failed:', e.message);
+    return { success: false, error: e.message };
+  }
+});
+
+ipcMain.handle('achievements-sync', async () => {
+  try {
+    return await getAchievementStore().sync({ automatic: false, force: true });
+  } catch (e) {
+    console.warn('[achievements] sync failed:', e.message);
+    return { success: false, updated: false, upToDate: false, error: e.message };
+  }
+});
+
+// ═══════════════════════════════════════════════════════════════
+// 数据追踪：远程只读检查 + 本地快照
+//   · 只抓目录 / 版本 / revision，不写业务库；
+//   · 渲染进程拿本地清单做比对（dbQuery 会合并 user.db）；
+//   · 快照只保存成功项，用于区分「本次新增」与「历史待补齐」。
+// ═══════════════════════════════════════════════════════════════
+const DATA_TRACKING_SNAPSHOT = 'data-tracking.json'
+function dataTrackingSnapshotPath() {
+  return path.join(app.getPath('userData'), DATA_TRACKING_SNAPSHOT)
+}
+
+function trackingCheckedAt() {
+  return new Date().toISOString()
+}
+
+async function trackingCharacters() {
+  const version = await getDataVersion()
+  const list = await getCharacterList()
+  const items = Object.entries(list)
+    .filter(([id, info]) => /^\d+$/.test(id)
+      && info.zh !== '旅行者'
+      && (info.rank === 'QUALITY_ORANGE' || info.rank === 'QUALITY_PURPLE'))
+    .map(([id, info]) => ({ id: Number(id), name: info.zh || info.en || String(id) }))
+    .sort((a, b) => a.id - b.id)
+  return { items, count: items.length, version }
+}
+
+async function trackingWeapons() {
+  const version = await getDataVersion()
+  const list = await getWeaponList()
+  const items = Object.entries(list)
+    .filter(([, info]) => info && info.rank >= 1)
+    .map(([id, info]) => ({ id: Number(id), name: info.zh || info.en || String(id) }))
+  return { items, count: items.length, version }
+}
+
+async function trackingArtifacts() {
+  const version = await getDataVersion()
+  const list = await getArtifactList()
+  const items = Object.entries(list)
+    .filter(([, info]) => info && info.rank && info.rank.length > 0)
+    .map(([id, info]) => {
+      const firstAffix = Object.values(info.set || {})[0]
+      return { id: Number(id), name: firstAffix?.name?.zh || firstAffix?.name?.en || String(id) }
+    })
+  return { items, count: items.length, version }
+}
+
+async function trackingFoods() {
+  const version = await getDataVersion()
+  const catalog = await getFoodCatalog()
+  const items = (catalog.entries || []).map(entry => ({
+    id: Number(entry.id),
+    name: entry.base || String(entry.id),
+  }))
+  return { items, count: items.length, version }
+}
+
+async function trackingBooks() {
+  const url = `${WIKI_API}?action=query&list=categorymembers`
+    + `&cmtitle=${encodeURIComponent('Category:书籍')}&cmlimit=500&format=json&formatversion=2`
+  const data = await fetchWithRetry(url, 3, 1200)
+  const members = (data && data.query && data.query.categorymembers) || []
+  const items = members
+    .filter(m => m && m.ns === 0 && m.title)
+    .map(m => ({ id: m.title, name: m.title }))
+  return { items, count: items.length }
+}
+
+async function trackingCharacterVoices() {
+  // wiki 没有「角色语音」分类；用 intitle 搜索拿到「<角色名>语音」页面标题。
+  // 搜索会混入「旅行者/草语音」「旧版安柏语音」「更新计划/角色语音」等页面，
+  // 用 nanoka 角色目录交叉过滤，只保留真实可玩角色的语音页。
+  const url = `${WIKI_API}?action=query&list=search`
+    + `&srsearch=${encodeURIComponent('intitle:语音')}&srlimit=500&format=json&formatversion=2`
+  const [data, characterList] = await Promise.all([
+    fetchWithRetry(url, 2, 1200),
+    getCharacterList(),
+  ])
+  const playable = new Set(
+    Object.values(characterList || {})
+      .map(info => String(info?.zh || '').trim())
+      .filter(name => name && name !== '旅行者'),
+  )
+  const hits = (data && data.query && data.query.search) || []
+  const items = []
+  for (const hit of hits) {
+    const title = String(hit && hit.title || '').trim()
+    if (!title.endsWith('语音')) continue
+    const name = title.slice(0, -2).trim()
+    if (!name || name.includes('/') || !playable.has(name)) continue
+    items.push({ id: name, name })
+  }
+  return { items, count: items.length, totalHits: data?.query?.searchinfo?.totalhits || items.length }
+}
+
+function parseWishTrackingSections(raw) {
+  // 往期祈愿页会把旧卡池整段注释掉；先移除 HTML 注释，避免把注释里的旧期数算进目录。
+  const text = String(raw || '').replace(/<!--[\s\S]*?-->/g, '')
+  const moonVersionMap = {}
+  for (let i = 1; i <= 8; i++) {
+    moonVersionMap[`月之${['', '一', '二', '三', '四', '五', '六', '七', '八'][i]}`] = `6.${i - 1}`
+  }
+  const sectionRe = /===\s*([^=\n]+?)\s*===/g
+  const heads = []
+  let match
+  while ((match = sectionRe.exec(text)) !== null) {
+    heads.push({ header: match[1].trim(), index: match.index, bodyStart: sectionRe.lastIndex })
+  }
+  const items = []
+  for (let i = 0; i < heads.length; i++) {
+    const head = heads[i]
+    const body = text.slice(head.bodyStart, i + 1 < heads.length ? heads[i + 1].index : text.length)
+    if (!/(月之[一二三四五六七八]·第[一二三123]期|\d+\.\d+·第[一二三123]期)/.test(head.header)) continue
+    const start = body.match(/\|\s*开始时间\s*=\s*([^\n|]+)/)
+      || body.match(/\|\s*开始时间描述\s*=\s*([^\n|]+)/)
+    const date = start ? start[1].trim() : ''
+    const abs = head.header.match(/^(\d+)\.(\d+)·第([一二三123])期$/)
+    const moon = head.header.match(/^(月之[一二三四五六七八])·第([一二三123])期$/)
+    const phaseMap = { 一: 1, 二: 2, 三: 3, 1: 1, 2: 2, 3: 3 }
+    const version = abs ? `${abs[1]}.${abs[2]}` : (moon ? (moonVersionMap[moon[1]] || '') : '')
+    const phase = abs ? (phaseMap[abs[3]] || 1) : (moon ? (phaseMap[moon[2]] || 1) : 1)
+    items.push({ id: head.header, name: head.header, label: head.header, date, version, phase })
+  }
+  items.sort((a, b) => String(a.date).localeCompare(String(b.date)))
+  return items
+}
+
+async function trackingWishes() {
+  // action=raw 只适用于 index.php；走 api.php 会返回 HTML 错误页。
+  const rawUrl = `https://wiki.biligame.com/ys/index.php?title=${encodeURIComponent('往期祈愿')}&action=raw`
+  const raw = await fetchText(rawUrl, 60000)
+  const items = parseWishTrackingSections(raw)
+  if (!items.length) throw new Error('往期祈愿页面没有解析到卡池段落')
+  const latest = items[items.length - 1]
+  return { items, count: items.length, latest }
+}
+
+async function trackingChallenges() {
+  const version = await getDataVersion()
+  const specs = [
+    { key: 'tower', type: 'spiral_abyss' },
+    { key: 'rolecombat', type: 'imaginarium_theater' },
+    { key: 'leyline', type: 'perilous_trail' },
+  ]
+  const groups = await Promise.all(specs.map(async spec => {
+    const data = await fetchJson(`${NANOKA_GI_BASE}/${version}/${spec.key}.json`, 30000)
+    return Object.entries(data || {}).map(([id, info]) => ({
+      id: Number(id),
+      name: (info && (info.zh || info.en)) || String(id),
+      begin: (info && info.begin) || '',
+      end: (info && info.end) || '',
+      type: spec.type,
+    }))
+  }))
+  const items = groups.flat().filter(item => item.begin)
+  items.sort((a, b) => String(a.begin).localeCompare(String(b.begin)))
+  const latestItem = items[items.length - 1] || null
+  const latest = latestItem
+    ? { ...latestItem, date: latestItem.begin, label: latestItem.name }
+    : null
+  return { items: items.map(item => ({ ...item, label: item.name, date: item.begin })), count: items.length, latest, version }
+}
+
+async function trackingNorthland() {
+  const page = await fetchNorthlandPage()
+  return {
+    revision: String(page.revid || ''),
+    title: page.title || NORTHLAND_PAGE_TITLE,
+    charCount: (page.wikitext || '').length,
+  }
+}
+
+async function trackingWisehall() {
+  const xml = await fetchText('https://genshinlore.makotowu.cn/sitemap.xml', 30000)
+  const entries = []
+  const urlRe = /<url>([\s\S]*?)<\/url>/g
+  let match
+  while ((match = urlRe.exec(xml)) !== null) {
+    const block = match[1]
+    const loc = (block.match(/<loc>([\s\S]*?)<\/loc>/) || [])[1] || ''
+    const lastmod = (block.match(/<lastmod>([\s\S]*?)<\/lastmod>/) || [])[1] || ''
+    if (loc) entries.push({ loc: loc.trim(), lastmod: lastmod.trim() })
+  }
+  if (!entries.length) throw new Error('sitemap 没有解析到页面')
+  entries.sort((a, b) => String(a.lastmod).localeCompare(String(b.lastmod)))
+  return {
+    count: entries.length,
+    lastmod: entries[entries.length - 1].lastmod,
+    pages: entries.map(e => e.loc),
+  }
+}
+
+async function trackingQuests() {
+  const payload = await fetchQuestJson(questCrawl.questIndexUrl(), 60000)
+  const index = questCrawl.parseQuestIndex(payload)
+  if (!index.total) throw new Error('旅记线上目录为空')
+  const items = index.chapters.map(chapter => ({
+    id: Number(chapter.id),
+    name: chapter.chapterTitle || String(chapter.id),
+    type: chapter.type || '',
+  }))
+  return { items, count: items.length, counts: index.counts }
+}
+
+async function trackingAchievements() {
+  const url = 'https://api.github.com/repos/YuehaiTeam/amos-data/commits'
+    + '?path=json%2Fachievements%2Findex.json&per_page=1'
+  const commits = await fetchJson(url, 20000)
+  const first = Array.isArray(commits) ? commits[0] : null
+  if (!first || !first.sha) throw new Error('amos-data 提交记录为空')
+  return {
+    commit: first.sha,
+    date: first.commit?.committer?.date || first.commit?.author?.date || '',
+    url: first.html_url || 'https://github.com/YuehaiTeam/amos-data/commits/main/json/achievements/index.json',
+  }
+}
+
+async function trackingGoodscanner() {
+  const release = await fetchJson(
+    'https://api.github.com/repos/Anyrainel/GOODScanner/releases/latest', 20000)
+  return {
+    tag: release.tag_name || '',
+    name: release.name || release.tag_name || '',
+    publishedAt: release.published_at || '',
+    url: release.html_url || 'https://github.com/Anyrainel/GOODScanner/releases',
+  }
+}
+
+ipcMain.handle('data-tracking-check', async (_event, sourceId) => {
+  try {
+    const id = String(sourceId || '')
+    let data
+    switch (id) {
+      case 'characters': data = await trackingCharacters(); break
+      case 'character-voices': data = await trackingCharacterVoices(); break
+      case 'weapons': data = await trackingWeapons(); break
+      case 'artifacts': data = await trackingArtifacts(); break
+      case 'foods': data = await trackingFoods(); break
+      case 'materials':
+        throw new Error('材料没有独立在线目录；请在角色 / 武器 / 食物爬虫里补齐')
+      case 'books': data = await trackingBooks(); break
+      case 'wishes': data = await trackingWishes(); break
+      case 'challenges': data = await trackingChallenges(); break
+      case 'northland': data = await trackingNorthland(); break
+      case 'wisehall': data = await trackingWisehall(); break
+      case 'quests': data = await trackingQuests(); break
+      case 'achievements': data = await trackingAchievements(); break
+      case 'goodscanner': data = await trackingGoodscanner(); break
+      default:
+        throw new Error(`未知的追踪数据源：${id}`)
+    }
+    return { success: true, source: id, checkedAt: trackingCheckedAt(), data }
+  } catch (e) {
+    console.warn('[data-tracking] check failed:', sourceId, e.message)
+    return { success: false, source: String(sourceId || ''), error: e.message }
+  }
+})
+
+ipcMain.handle('data-tracking-load', () => {
+  try {
+    const file = dataTrackingSnapshotPath()
+    if (!fs.existsSync(file)) return { success: true, snapshot: null }
+    const raw = fs.readFileSync(file, 'utf-8')
+    const snapshot = JSON.parse(raw)
+    if (!snapshot || typeof snapshot !== 'object' || !snapshot.sources) {
+      return { success: true, snapshot: null, warning: '快照格式无效，已忽略' }
+    }
+    return { success: true, snapshot }
+  } catch (e) {
+    return { success: false, error: e.message }
+  }
+})
+
+ipcMain.handle('data-tracking-save', (_event, snapshot) => {
+  try {
+    if (!snapshot || typeof snapshot !== 'object' || !snapshot.sources || typeof snapshot.sources !== 'object') {
+      throw new Error('快照格式无效')
+    }
+    const text = JSON.stringify(snapshot, null, 2)
+    if (Buffer.byteLength(text, 'utf8') > 2 * 1024 * 1024) throw new Error('快照超过 2 MB，已拒绝写入')
+    const file = dataTrackingSnapshotPath()
+    const tmp = file + '.tmp'
+    fs.mkdirSync(path.dirname(file), { recursive: true })
+    fs.writeFileSync(tmp, text, 'utf-8')
+    fs.renameSync(tmp, file)
+    return { success: true }
+  } catch (e) {
+    return { success: false, error: e.message }
+  }
+})
+
+// ── GOOD 数据：选择文件 / 快照读写（终端只负责读取 GGScanner 的结果）──
+const GOOD_MAX_BYTES = 64 * 1024 * 1024
+
+function validateGoodText(text) {
+  if (typeof text !== 'string' || !text.trim()) return { ok: false, error: '文件内容为空' }
+  if (Buffer.byteLength(text, 'utf8') > GOOD_MAX_BYTES) return { ok: false, error: '文件超过 64 MB，已拒绝' }
+  let data
+  try { data = JSON.parse(text) } catch (e) { return { ok: false, error: `JSON 解析失败：${e.message}` } }
+  if (!data || typeof data !== 'object' || Array.isArray(data)) return { ok: false, error: '不是有效的 GOOD 对象' }
+  // 既接受 GGScanner 的顶层 GOOD，也接受 ggcapture 的 { schema, engine, data } 信封
+  const document = data.data && typeof data.data === 'object' && data.data.format === 'GOOD' ? data.data : data
+  if (document.format !== 'GOOD') return { ok: false, error: 'format 应为 "GOOD"' }
+  if (Number(document.version) !== 3) return { ok: false, error: `只支持 GOOD v3，实际是 v${document.version}` }
+  return { ok: true, data }
+}
+
+ipcMain.handle('good-import-pick', async () => {
+  try {
+    const result = await dialog.showOpenDialog(mainWindow, {
+      title: '选择 GOOD 数据文件',
+      filters: [{ name: 'GOOD JSON', extensions: ['json'] }],
+      properties: ['openFile'],
+    })
+    if (result.canceled || !result.filePaths?.length) return { success: false, canceled: true }
+    const filePath = result.filePaths[0]
+    const stat = fs.statSync(filePath)
+    if (!stat.isFile()) return { success: false, error: '选择的不是文件' }
+    if (stat.size > GOOD_MAX_BYTES) return { success: false, error: '文件超过 64 MB，已拒绝' }
+    const text = fs.readFileSync(filePath, 'utf8')
+    return { success: true, path: filePath, fileName: path.basename(filePath), text }
+  } catch (e) { return { success: false, error: e.message } }
+})
+
+ipcMain.handle('good-import-save', (_event, payload) => {
+  try {
+    const { text, uid = '', source = '', stats = null, capturedAt = null, captureStartedAt = null, elapsedMs = null } = payload || {}
+    const checked = validateGoodText(text)
+    if (!checked.ok) return { success: false, error: checked.error }
+    const udb = ensureUserDb()
+    if (!udb) return { success: false, error: 'user.db 未初始化' }
+    const id = crypto.randomUUID()
+    const uidText = String(uid || '').trim().slice(0, 32) || null
+    const sourceText = String(source || '').trim().slice(0, 512) || null
+    const statsText = stats && typeof stats === 'object' ? JSON.stringify(stats) : null
+    const captured = Number(capturedAt) > 0 ? Math.round(Number(capturedAt)) : null
+    const started = Number(captureStartedAt) > 0 ? Math.round(Number(captureStartedAt)) : null
+    const elapsed = elapsedMs != null && Number(elapsedMs) >= 0 ? Math.round(Number(elapsedMs)) : null
+    const stmt = udb.prepare('INSERT INTO good_snapshots (id, uid, source, text, stats, captured_at, capture_started_at, elapsed_ms) VALUES (?, ?, ?, ?, ?, ?, ?, ?)')
+    stmt.bind([id, uidText, sourceText, text, statsText, captured, started, elapsed])
+    stmt.step(); stmt.free()
+    userDbSave()
+    return { success: true, id }
+  } catch (e) { return { success: false, error: e.message } }
+})
+
+ipcMain.handle('good-import-list', () => {
+  try {
+    const udb = ensureUserDb()
+    if (!udb) return { success: true, snapshots: [] }
+    const stmt = udb.prepare('SELECT id, uid, source, stats, captured_at, capture_started_at, elapsed_ms, created_at FROM good_snapshots ORDER BY created_at DESC LIMIT 500')
+    const snapshots = []
+    while (stmt.step()) {
+      const row = stmt.getAsObject()
+      try { row.stats = row.stats ? JSON.parse(row.stats) : null } catch (_) { row.stats = null }
+      snapshots.push(row)
+    }
+    stmt.free()
+    return { success: true, snapshots }
+  } catch (e) { return { success: false, error: e.message } }
+})
+
+ipcMain.handle('good-import-get', (_event, id) => {
+  try {
+    const udb = ensureUserDb()
+    if (!udb) return { success: false, error: 'user.db 未初始化' }
+    const stmt = udb.prepare('SELECT * FROM good_snapshots WHERE id = ?')
+    stmt.bind([String(id)])
+    if (!stmt.step()) { stmt.free(); return { success: false, error: '快照不存在' } }
+    const row = stmt.getAsObject()
+    stmt.free()
+    try { row.stats = row.stats ? JSON.parse(row.stats) : null } catch (_) { row.stats = null }
+    return { success: true, snapshot: row }
+  } catch (e) { return { success: false, error: e.message } }
+})
+
+ipcMain.handle('good-import-latest', (_event, uid) => {
+  try {
+    const udb = ensureUserDb()
+    if (!udb) return { success: false, error: 'user.db 未初始化' }
+    const key = String(uid ?? '').trim()
+    if (!key) return { success: false, error: '缺少 UID' }
+    const stmt = udb.prepare('SELECT * FROM good_snapshots WHERE uid = ? ORDER BY created_at DESC, rowid DESC LIMIT 1')
+    stmt.bind([key])
+    if (!stmt.step()) { stmt.free(); return { success: false, error: '该账号还没有 GOOD 快照' } }
+    const row = stmt.getAsObject()
+    stmt.free()
+    try { row.stats = row.stats ? JSON.parse(row.stats) : null } catch (_) { row.stats = null }
+    return { success: true, snapshot: row }
+  } catch (e) { return { success: false, error: e.message } }
+})
+
+ipcMain.handle('good-import-bind', (_event, id, uid) => {
+  try {
+    const udb = ensureUserDb()
+    if (!udb) return { success: false, error: 'user.db 未初始化' }
+    const key = String(uid ?? '').trim().slice(0, 32)
+    if (!key) return { success: false, error: 'UID 不能为空' }
+    const stmt = udb.prepare('UPDATE good_snapshots SET uid = ? WHERE id = ?')
+    stmt.bind([key, String(id)]); stmt.step(); stmt.free()
+    userDbSave()
+    return { success: true }
+  } catch (e) { return { success: false, error: e.message } }
+})
+
+ipcMain.handle('good-import-delete', (_event, id) => {
+  try {
+    const udb = ensureUserDb()
+    if (!udb) return { success: false, error: 'user.db 未初始化' }
+    const stmt = udb.prepare('DELETE FROM good_snapshots WHERE id = ?')
+    stmt.bind([String(id)]); stmt.step(); stmt.free()
+    userDbSave()
+    return { success: true }
+  } catch (e) { return { success: false, error: e.message } }
+})
+
 // ── 世界树 · 圣遗物练度分析：加载/保存角色有效副词条配置（user.db，按角色ID跨账号生效）──
 ipcMain.handle("worldtree-build-load", (_event, characterId) => {
   try {
@@ -10336,9 +15398,447 @@ ipcMain.handle("worldtree-build-save", (_event, characterId, config) => {
   } catch (e) { return { success: false, error: e.message } }
 })
 
+// ── 世界树 · 圣遗物分配方案（user.db，按账号 + 角色保存；含实战分析配置）──
+ipcMain.handle("worldtree-artifact-plans-load", (_event, uid, characterId) => {
+  try {
+    const udb = ensureUserDb()
+    if (!udb) return { success: true, plans: [] }
+    const stmt = udb.prepare("SELECT plans_json FROM worldtree_artifact_plans WHERE account_uid = ? AND character_id = ?")
+    stmt.bind([String(uid || 'na'), Number(characterId)])
+    if (stmt.step()) {
+      const row = stmt.getAsObject(); stmt.free()
+      let plans = []
+      try { plans = JSON.parse(row.plans_json || '[]') } catch (_) {}
+      return { success: true, plans: Array.isArray(plans) ? plans : [] }
+    }
+    stmt.free()
+    return { success: true, plans: [] }
+  } catch (e) { return { success: false, error: e.message, plans: [] } }
+})
+
+ipcMain.handle("worldtree-artifact-plans-save", (_event, uid, characterId, plans) => {
+  try {
+    const udb = ensureUserDb()
+    if (!udb) return { success: false, error: "user.db 未初始化" }
+    const stmt = udb.prepare(`INSERT OR REPLACE INTO worldtree_artifact_plans (account_uid, character_id, plans_json, updated_at)
+      VALUES (?, ?, ?, datetime('now','localtime'))`)
+    stmt.bind([String(uid || 'na'), Number(characterId), JSON.stringify(Array.isArray(plans) ? plans : [])])
+    stmt.step(); stmt.free()
+    userDbSave()
+    return { success: true }
+  } catch (e) { return { success: false, error: e.message } }
+})
+
+// ── 提瓦特实战分析局：多配装存档（user.db）──
+function ensureCombatLabTable(targetDb) {
+  if (!targetDb) return
+  try {
+    targetDb.exec(`CREATE TABLE IF NOT EXISTS combat_lab_loadouts (
+      id TEXT PRIMARY KEY,
+      character_id INTEGER,
+      character_name TEXT,
+      name TEXT NOT NULL,
+      data_json TEXT NOT NULL,
+      created_at TEXT DEFAULT (datetime('now','localtime')),
+      updated_at TEXT DEFAULT (datetime('now','localtime'))
+    )`)
+    targetDb.exec('CREATE INDEX IF NOT EXISTS idx_combat_lab_loadouts_char ON combat_lab_loadouts(character_id)')
+  } catch (e) { console.warn('[combat-lab] ensure table failed:', e.message) }
+}
+
+function parseCombatLabRow(row) {
+  let data = {}
+  try { data = JSON.parse(row.data_json || '{}') } catch (_) {}
+  return {
+    id: row.id,
+    characterId: row.character_id == null ? null : Number(row.character_id),
+    characterName: row.character_name || '',
+    name: row.name || '未命名配装',
+    data: data && typeof data === 'object' ? data : {},
+    createdAt: row.created_at || '',
+    updatedAt: row.updated_at || '',
+  }
+}
+
+ipcMain.handle('combat-lab-loadouts-list', () => {
+  try {
+    const udb = ensureUserDb()
+    if (!udb) return { success: true, loadouts: [] }
+    ensureCombatLabTable(udb)
+    const rows = safeCombatRows(udb, 'SELECT * FROM combat_lab_loadouts ORDER BY updated_at DESC, created_at DESC')
+    return { success: true, loadouts: rows.map(parseCombatLabRow) }
+  } catch (e) {
+    console.error('[combat-lab-loadouts-list]', e.message)
+    return { success: false, error: e.message, loadouts: [] }
+  }
+})
+
+ipcMain.handle('combat-lab-loadouts-save', (_event, payload = {}) => {
+  try {
+    const udb = ensureUserDb()
+    if (!udb) return { success: false, error: 'user.db 未初始化' }
+    ensureCombatLabTable(udb)
+    const id = String(payload.id || `lab-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`)
+    const characterId = payload.characterId == null || payload.characterId === '' ? null : Number(payload.characterId)
+    const characterName = String(payload.characterName || '')
+    const name = String(payload.name || '未命名配装').trim() || '未命名配装'
+    const data = payload.data && typeof payload.data === 'object' ? payload.data : {}
+    dbRunOnDb(udb, `INSERT OR REPLACE INTO combat_lab_loadouts
+      (id, character_id, character_name, name, data_json, created_at, updated_at)
+      VALUES (?, ?, ?, ?, ?, COALESCE((SELECT created_at FROM combat_lab_loadouts WHERE id = ?), datetime('now','localtime')), datetime('now','localtime'))`,
+      [id, Number.isFinite(characterId) ? characterId : null, characterName, name, JSON.stringify(data), id])
+    userDbSave()
+    return { success: true, id }
+  } catch (e) {
+    console.error('[combat-lab-loadouts-save]', e.message)
+    return { success: false, error: e.message }
+  }
+})
+
+ipcMain.handle('combat-lab-loadouts-delete', (_event, id) => {
+  try {
+    const udb = ensureUserDb()
+    if (!udb) return { success: false, error: 'user.db 未初始化' }
+    ensureCombatLabTable(udb)
+    const value = String(id || '')
+    if (!value) return { success: false, error: '缺少配装 id' }
+    dbRunOnDb(udb, 'DELETE FROM combat_lab_loadouts WHERE id = ?', [value])
+    userDbSave()
+    return { success: true }
+  } catch (e) {
+    console.error('[combat-lab-loadouts-delete]', e.message)
+    return { success: false, error: e.message }
+  }
+})
+
+// 世界树「实战最佳搭配」搜索使用：取该角色最近一次保存的分析配置
+ipcMain.handle('combat-lab-latest-config', (_event, characterId) => {
+  try {
+    const udb = ensureUserDb()
+    if (!udb) return { success: true, config: null }
+    ensureCombatLabTable(udb)
+    const id = Number(characterId)
+    const rows = Number.isFinite(id) && id > 0
+      ? safeCombatRows(udb, 'SELECT * FROM combat_lab_loadouts WHERE character_id = ? ORDER BY updated_at DESC LIMIT 1', [id])
+      : safeCombatRows(udb, 'SELECT * FROM combat_lab_loadouts ORDER BY updated_at DESC LIMIT 1')
+    const row = rows[0]
+    if (!row) return { success: true, config: null }
+    const parsed = parseCombatLabRow(row)
+    return {
+      success: true,
+      config: parsed.data?.analysis && typeof parsed.data.analysis === 'object' ? parsed.data.analysis : null,
+      loadoutName: parsed.name,
+      loadoutId: parsed.id,
+      updatedAt: parsed.updatedAt,
+    }
+  } catch (e) {
+    console.error('[combat-lab-latest-config]', e.message)
+    return { success: false, error: e.message, config: null }
+  }
+})
+
+
+// ── 实战分析 v2：增减益包 / 测试组合（基准库 + user.db）──
+function parseCombatPackageRow(row, storage) {
+  let config = {};
+  let data = {};
+  try { config = JSON.parse(row.config_json || '{}') } catch (_) {}
+  try { data = JSON.parse(row.data_json || '{}') } catch (_) {}
+  return {
+    id: row.id,
+    seriesId: row.series_id,
+    name: row.name,
+    ownerType: row.owner_type || 'other',
+    ownerKey: row.owner_key || '',
+    ownerName: row.owner_name || '',
+    ownerImage: row.owner_image || '',
+    config: config && typeof config === 'object' ? config : {},
+    baseVariant: Number(row.base_variant) === 1,
+    data: data && typeof data === 'object' ? data : {},
+    storage,
+    createdAt: row.created_at || '',
+    updatedAt: row.updated_at || '',
+  };
+}
+
+function safeCombatRows(targetDb, sql, params = []) {
+  if (!targetDb) return [];
+  try { return dbAllOnDb(targetDb, sql, params); } catch (_) { return []; }
+}
+
+function combatPackageSortKey(row) {
+  const config = (() => { try { return JSON.parse(row.config_json || '{}'); } catch (_) { return {}; } })();
+  return Number(config.constellation ?? config.refinement ?? config.order ?? 0);
+}
+
+ipcMain.handle('combat-packages-list', () => {
+  try {
+    ensureCombatTables(db);
+    const udb = ensureUserDb();
+    ensureCombatTables(udb);
+    const baseline = safeCombatRows(db, 'SELECT * FROM combat_buff_packages').map((row) => parseCombatPackageRow(row, 'baseline'));
+    const user = safeCombatRows(udb, 'SELECT * FROM combat_buff_packages').map((row) => parseCombatPackageRow(row, 'user'));
+    const merged = new Map();
+    for (const row of baseline) merged.set(row.id, row);
+    // user 覆盖同 id 的基准库包（只在 id 冲突时；系列可以分居两侧）
+    for (const row of user) merged.set(row.id, row);
+    const packages = [...merged.values()].sort((a, b) => (
+      String(a.seriesId).localeCompare(String(b.seriesId))
+      || Number(b.baseVariant) - Number(a.baseVariant)
+      || combatPackageSortKey({ config_json: JSON.stringify(a.config) }) - combatPackageSortKey({ config_json: JSON.stringify(b.config) })
+      || String(a.name).localeCompare(String(b.name))
+    ));
+    return { success: true, packages };
+  } catch (e) {
+    console.error('[combat-packages-list]', e.message);
+    return { success: false, error: e.message, packages: [] };
+  }
+});
+
+ipcMain.handle('combat-packages-save', (_event, payload = {}) => {
+  try {
+    const storage = payload.storage === 'baseline' ? 'baseline' : 'user';
+    if (storage === 'baseline' && !devMode) return { success: false, error: '只有开发者模式可以写入基准库' };
+    const target = storage === 'baseline' ? db : ensureUserDb();
+    if (!target) return { success: false, error: '数据库未初始化' };
+    ensureCombatTables(target);
+    const id = String(payload.id || `pkg-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`);
+    const seriesId = String(payload.seriesId || id);
+    const name = String(payload.name || '未命名增减益包').trim() || '未命名增减益包';
+    const ownerType = String(payload.ownerType || 'other');
+    const config = payload.config && typeof payload.config === 'object' ? payload.config : {};
+    const data = payload.data && typeof payload.data === 'object' ? payload.data : {};
+    const baseVariant = payload.baseVariant === true || payload.baseVariant === 1 ? 1 : 0;
+    dbRunOnDb(target, `INSERT OR REPLACE INTO combat_buff_packages
+      (id, series_id, name, owner_type, owner_key, owner_name, owner_image, config_json, base_variant, data_json, created_at, updated_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, COALESCE((SELECT created_at FROM combat_buff_packages WHERE id = ?), datetime('now','localtime')), datetime('now','localtime'))`,
+      [id, seriesId, name, ownerType, String(payload.ownerKey || ''), String(payload.ownerName || ''),
+        String(payload.ownerImage || ''), JSON.stringify(config), baseVariant, JSON.stringify(data), id]);
+    if (storage === 'baseline') dbSave(); else userDbSave();
+    return { success: true, id, seriesId, storage };
+  } catch (e) {
+    console.error('[combat-packages-save]', e.message);
+    return { success: false, error: e.message };
+  }
+});
+
+ipcMain.handle('combat-packages-delete', (_event, payload = {}) => {
+  try {
+    const storage = payload.storage === 'baseline' ? 'baseline' : 'user';
+    if (storage === 'baseline' && !devMode) return { success: false, error: '基准库包只读；请使用开发者模式' };
+    const target = storage === 'baseline' ? db : ensureUserDb();
+    if (!target) return { success: false, error: '数据库未初始化' };
+    ensureCombatTables(target);
+    const id = String(payload.id || '');
+    if (!id) return { success: false, error: '缺少包 id' };
+    const current = safeCombatRows(target, 'SELECT series_id FROM combat_buff_packages WHERE id = ?', [id])[0];
+    dbRunOnDb(target, 'DELETE FROM combat_buff_packages WHERE id = ?', [id]);
+    // 如果删掉的是标准包，把同系列剩余的最低配置提升为标准
+    if (current?.series_id) {
+      const remaining = safeCombatRows(target, 'SELECT * FROM combat_buff_packages WHERE series_id = ?', [current.series_id]);
+      if (remaining.length && !remaining.some((row) => Number(row.base_variant) === 1)) {
+        const promoted = [...remaining].sort((a, b) => combatPackageSortKey(a) - combatPackageSortKey(b))[0];
+        if (promoted) dbRunOnDb(target, 'UPDATE combat_buff_packages SET base_variant = 1, updated_at = datetime(\'now\',\'localtime\') WHERE id = ?', [promoted.id]);
+      }
+    }
+    if (storage === 'baseline') dbSave(); else userDbSave();
+    return { success: true };
+  } catch (e) {
+    console.error('[combat-packages-delete]', e.message);
+    return { success: false, error: e.message };
+  }
+});
+
+ipcMain.handle('combat-packages-transfer', (_event, payload = {}) => {
+  try {
+    if (!devMode) return { success: false, error: '只有开发者模式可以转移增减益包' };
+    const forward = payload.direction !== 'toUser'; // 默认转入基准库
+    const targetStorage = forward ? 'baseline' : 'user';
+    const target = forward ? db : ensureUserDb();
+    const other = forward ? ensureUserDb() : db;
+    if (!target || !other) return { success: false, error: '数据库未初始化' };
+    ensureCombatTables(target);
+    ensureCombatTables(other);
+    const seriesId = String(payload.seriesId || '');
+    if (!seriesId) return { success: false, error: '缺少系列 id' };
+    const baselineRows = safeCombatRows(db, 'SELECT * FROM combat_buff_packages WHERE series_id = ?', [seriesId]);
+    const userRows = safeCombatRows(ensureUserDb(), 'SELECT * FROM combat_buff_packages WHERE series_id = ?', [seriesId]);
+    // 整系列合并：同一 id 以 user 行为准，避免转移时丢失任一侧的差分
+    const merged = new Map();
+    for (const row of baselineRows) merged.set(row.id, row);
+    for (const row of userRows) merged.set(row.id, row);
+    const rows = [...merged.values()];
+    if (!rows.length) return { success: false, error: '没有找到该系列' };
+    // 先把合并结果提交到目标库，再删除来源库；避免中途失败时两边都被清空。
+    try {
+      target.exec('BEGIN TRANSACTION');
+      for (const row of rows) {
+        dbRunOnDb(target, `INSERT OR REPLACE INTO combat_buff_packages
+          (id, series_id, name, owner_type, owner_key, owner_name, owner_image, config_json, base_variant, data_json, created_at, updated_at)
+          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, datetime('now','localtime'))`,
+          [row.id, row.series_id, row.name, row.owner_type, row.owner_key, row.owner_name, row.owner_image,
+            row.config_json, Number(row.base_variant) || 0, row.data_json, row.created_at || '']);
+      }
+      target.exec('COMMIT');
+    } catch (e) {
+      try { target.exec('ROLLBACK'); } catch (_) {}
+      throw e;
+    }
+    // 目标库已包含两侧全部变体；来源库只删同系列，避免误删目标库刚写入的行。
+    dbRunOnDb(other, 'DELETE FROM combat_buff_packages WHERE series_id = ?', [seriesId]);
+    dbSave();
+    userDbSave();
+    return { success: true, direction: targetStorage, count: rows.length };
+  } catch (e) {
+    console.error('[combat-packages-transfer]', e.message);
+    return { success: false, error: e.message };
+  }
+});
+
+function parseCombatComboRow(row) {
+  let data = {};
+  try { data = JSON.parse(row.data_json || '{}'); } catch (_) {}
+  return {
+    id: row.id,
+    characterId: row.character_id == null ? null : Number(row.character_id),
+    characterName: row.character_name || '',
+    name: row.name,
+    data: data && typeof data === 'object' ? data : {},
+    createdAt: row.created_at || '',
+    updatedAt: row.updated_at || '',
+  };
+}
+
+ipcMain.handle('combat-combos-list', () => {
+  try {
+    const udb = ensureUserDb();
+    if (!udb) return { success: true, combos: [] };
+    ensureCombatTables(udb);
+    const rows = safeCombatRows(udb, 'SELECT * FROM combat_test_combinations ORDER BY updated_at DESC, created_at DESC');
+    return { success: true, combos: rows.map(parseCombatComboRow) };
+  } catch (e) {
+    console.error('[combat-combos-list]', e.message);
+    return { success: false, error: e.message, combos: [] };
+  }
+});
+
+ipcMain.handle('combat-combos-save', (_event, payload = {}) => {
+  try {
+    const udb = ensureUserDb();
+    if (!udb) return { success: false, error: 'user.db 未初始化' };
+    ensureCombatTables(udb);
+    const id = String(payload.id || `combo-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`);
+    const name = String(payload.name || '未命名测试组合').trim() || '未命名测试组合';
+    const data = payload.data && typeof payload.data === 'object' ? payload.data : {};
+    dbRunOnDb(udb, `INSERT OR REPLACE INTO combat_test_combinations
+      (id, character_id, character_name, name, data_json, created_at, updated_at)
+      VALUES (?, ?, ?, ?, ?, COALESCE((SELECT created_at FROM combat_test_combinations WHERE id = ?), datetime('now','localtime')), datetime('now','localtime'))`,
+      [id, payload.characterId == null ? null : Number(payload.characterId), String(payload.characterName || ''),
+        name, JSON.stringify(data), id]);
+    userDbSave();
+    return { success: true, id };
+  } catch (e) {
+    console.error('[combat-combos-save]', e.message);
+    return { success: false, error: e.message };
+  }
+});
+
+ipcMain.handle('combat-combos-rename', (_event, payload = {}) => {
+  try {
+    const udb = ensureUserDb();
+    if (!udb) return { success: false, error: 'user.db 未初始化' };
+    ensureCombatTables(udb);
+    const id = String(payload.id || '');
+    const name = String(payload.name || '').trim();
+    if (!id) return { success: false, error: '缺少组合 id' };
+    if (!name) return { success: false, error: '组合名称不能为空' };
+    dbRunOnDb(udb, "UPDATE combat_test_combinations SET name = ?, updated_at = datetime('now','localtime') WHERE id = ?", [name, id]);
+    userDbSave();
+    return { success: true, id, name };
+  } catch (e) {
+    console.error('[combat-combos-rename]', e.message);
+    return { success: false, error: e.message };
+  }
+});
+
+ipcMain.handle('combat-combos-delete', (_event, id) => {
+  try {
+    const udb = ensureUserDb();
+    if (!udb) return { success: false, error: 'user.db 未初始化' };
+    ensureCombatTables(udb);
+    dbRunOnDb(udb, 'DELETE FROM combat_test_combinations WHERE id = ?', [String(id || '')]);
+    userDbSave();
+    return { success: true };
+  } catch (e) {
+    console.error('[combat-combos-delete]', e.message);
+    return { success: false, error: e.message };
+  }
+});
+
+// ── 养成计算器：计算状态读写（user.db，跨会话保留）──
+// 每个角色/武器一份：进度条区间、已有材料、合成加成选人；'ui' 存全局偏好与上次打开的实体
+ipcMain.handle("traincalc-state-load", (_event, entityKey) => {
+  try {
+    const udb = ensureUserDb()
+    if (!udb) return { success: true, state: null }
+    const stmt = udb.prepare("SELECT data_json FROM traincalc_states WHERE entity_key = ?")
+    stmt.bind([String(entityKey)])
+    if (stmt.step()) {
+      const row = stmt.getAsObject(); stmt.free()
+      return { success: true, state: JSON.parse(row.data_json || '{}') }
+    }
+    stmt.free()
+    return { success: true, state: null }
+  } catch (e) { return { success: false, error: e.message } }
+})
+
+ipcMain.handle("traincalc-state-save", (_event, entityKey, state) => {
+  try {
+    const udb = ensureUserDb()
+    if (!udb) return { success: false, error: "user.db 未初始化" }
+    const stmt = udb.prepare(`INSERT OR REPLACE INTO traincalc_states (entity_key, data_json, updated_at)
+      VALUES (?, ?, datetime('now','localtime'))`)
+    stmt.bind([String(entityKey), JSON.stringify(state || {})]); stmt.step(); stmt.free()
+    userDbSave()
+    return { success: true }
+  } catch (e) { return { success: false, error: e.message } }
+})
+
+// 一次性取回全部状态（打开计算器时用，避免逐条 IPC）
+ipcMain.handle("traincalc-state-load-all", () => {
+  try {
+    const udb = ensureUserDb()
+    if (!udb) return { success: true, states: {} }
+    const stmt = udb.prepare("SELECT entity_key, data_json FROM traincalc_states")
+    const states = {}
+    while (stmt.step()) {
+      const row = stmt.getAsObject()
+      try { states[row.entity_key] = JSON.parse(row.data_json || '{}') } catch (_) { states[row.entity_key] = {} }
+    }
+    stmt.free()
+    return { success: true, states }
+  } catch (e) { return { success: false, error: e.message } }
+})
+
+ipcMain.handle("traincalc-state-clear", (_event, entityKey) => {
+  try {
+    const udb = ensureUserDb()
+    if (!udb) return { success: false, error: "user.db 未初始化" }
+    if (entityKey) {
+      const stmt = udb.prepare("DELETE FROM traincalc_states WHERE entity_key = ?")
+      stmt.bind([String(entityKey)]); stmt.step(); stmt.free()
+    } else {
+      udb.exec("DELETE FROM traincalc_states")
+    }
+    userDbSave()
+    return { success: true }
+  } catch (e) { return { success: false, error: e.message } }
+})
+
 // ── 世界树：刷新实时便笺 ──
 ipcMain.handle("genshin-refetch-daily", async (_event, uid) => {
   try {
+    await refreshAuthConfig().catch(() => {})
     // 重新读取账号获取 cookie
     const udb = ensureUserDb()
     if (!udb) return { success: false, error: "user.db 未初始化" }
@@ -10350,27 +15850,65 @@ ipcMain.handle("genshin-refetch-daily", async (_event, uid) => {
     const crawlData = data.index?.data
     if (!crawlData?.role) return { success: false, error: "无角色数据" }
 
-    // 构建 cookie 并重新抓取 dailyNote
-    const results = {}
-    const hdGen = (serverVal, uidVal) => (ds, post) => ({
+    // 重启后内存里的登录态会丢失：首次同步时从加密文件恢复
+    if (!_genshinCookies) _genshinCookies = loadGenshinSession()
+    if (!_genshinCookies?.cookieStr) return { success: false, error: "登录已失效，请重新扫码登录" }
+
+    // 使用持久化设备指纹与自动刷新的版本号（不再硬编码旧 iOS 指纹 / 版本）
+    let fpNow = loadFingerprint()
+    if (!fpNow.deviceFp) {
+      try {
+        const freshFp = await fetchDeviceFp(fpNow.deviceFp, fpNow.deviceId, fpNow.seedId, fpNow.bbsDeviceId)
+        saveFingerprint(freshFp)
+        fpNow = freshFp
+      } catch (_) {}
+    }
+    const dailyDeviceFp = fpNow.deviceFp || ""
+    const dailyDeviceId = getDeviceId53()
+    const appVersion = getHoyolabAppVersion()
+    const hdGen = (cookieStr) => (ds, post) => ({
       "Accept": "application/json",
-      "x-rpc-app_version": HOYOLAB_APP_VERSION,
+      "x-rpc-app_version": appVersion,
       "x-rpc-client_type": "5",
-      "User-Agent": `Mozilla/5.0 (Linux; Android 15; Pixel 8 Pro) Mobile miHoYoBBS/${HOYOLAB_APP_VERSION}`,
+      "x-rpc-device_id": dailyDeviceId,
+      "x-rpc-device_fp": dailyDeviceFp,
+      "User-Agent": `Mozilla/5.0 (Linux; Android 15; Pixel 8 Pro) Mobile miHoYoBBS/${appVersion}`,
       "DS": ds,
       "Referer": "https://webstatic.mihoyo.com/app/community-game-records/index.html?v=6",
-      "x-rpc-device_fp": "38d81a46da198",
-      ...(!_genshinCookies ? {} : { "Cookie": _genshinCookies.cookieStr || "" }),
+      "Cookie": cookieStr || "",
       ...(post ? { "Content-Type": "application/json" } : {}),
     })
     const BASE = "https://api-takumi-record.mihoyo.com/game_record/app/genshin/api"
     const uidNum = String(uid)
     const serverVal = crawlData.role.region === "天空岛" ? "cn_gf01" : "cn_qd01"
-    const qsDaily = `role_id=${uidNum}&server=${serverVal}`
-    const dsDaily = generateDS(qsDaily, "")
-    const rDaily = await fetch(`${BASE}/dailyNote?${qsDaily}`, { headers: hdGen(serverVal, uidNum)(dsDaily, false) })
-    const dDaily = await rDaily.json()
-    if (dDaily.retcode !== 0) return { success: false, error: `API 返回 ${dDaily.retcode}` }
+    const fetchDaily = async (cookieStr) => {
+      const qsDaily = `role_id=${uidNum}&server=${serverVal}`
+      const dsDaily = generateDS(qsDaily, "")
+      const rDaily = await fetch(`${BASE}/dailyNote?${qsDaily}`, { headers: hdGen(cookieStr)(dsDaily, false) })
+      return rDaily.json()
+    }
+    let dDaily = await fetchDaily(_genshinCookies.cookieStr)
+    if (dDaily.retcode !== 0) {
+      const authCodes = new Set([-100, 10001, 10101, 10102])
+      // 旧会话 / 旧版 V1 凭据失效时，用 stoken 自动 V2 换票后再试一次
+      if (authCodes.has(dDaily.retcode) && _genshinCookies.stokenObj?.stoken) {
+        const refreshed = await refreshSessionCookie(_genshinCookies, { deviceId: dailyDeviceId })
+        if (refreshed) {
+          rememberAuthSession(refreshed)
+          _genshinCookies = refreshed
+          dDaily = await fetchDaily(refreshed.cookieStr)
+        }
+      }
+      if (dDaily.retcode !== 0) {
+        if (authCodes.has(dDaily.retcode)) {
+          // 过期 Cookie 不要反复重试：清掉内存与文件，让界面引导重新登录
+          _genshinCookies = null
+          clearGenshinSession()
+          return { success: false, error: "登录已失效，请重新扫码登录" }
+        }
+        return { success: false, error: `API 返回 ${dDaily.retcode}` }
+      }
+    }
 
     // 更新数据
     data.dailyNote = dDaily
@@ -10383,10 +15921,12 @@ ipcMain.handle("genshin-refetch-daily", async (_event, uid) => {
 
 // ── 祈愿捕捉站：辅助函数 ──
 
-async function generateGachaAuthkey(authObj, uid, region) {
-  // 兼容两种认证格式：stoken 方式 或 cookie_token 方式
-  let cookieStr
-  if (authObj.stoken) {
+async function generateGachaAuthkey(authObj, uid, region, fullCookieStr = '') {
+  // 优先使用完整会话 Cookie（含 V2 字段）；否则兼容 stoken / cookie_token 两种旧格式
+  let cookieStr = ''
+  if (fullCookieStr && /(?:^|;\s*)stoken=/.test(fullCookieStr)) {
+    cookieStr = fullCookieStr
+  } else if (authObj.stoken) {
     cookieStr = `mid=${authObj.mid || ''};stoken=${authObj.stoken};stuid=${authObj.stuid}`
   } else if (authObj.cookieToken) {
     cookieStr = `cookie_token=${authObj.cookieToken};account_id=${authObj.accountId}`
@@ -10396,19 +15936,33 @@ async function generateGachaAuthkey(authObj, uid, region) {
   }
   const bodyData = { auth_appid: 'webview_gacha', game_biz: 'hk4e_cn', game_uid: parseInt(uid), region: region || 'cn_gf01' }
   const body = JSON.stringify(bodyData)
-  const ds = generateDS('', body, HOYOLAB_SALT_LK2)
-  const resp = await fetch('https://api-takumi.mihoyo.com/binding/api/genAuthKey', {
-    method: 'POST',
-    headers: {
-      'Cookie': cookieStr, 'Content-Type': 'application/json',
-      'x-rpc-app_version': HOYOLAB_APP_VERSION, 'x-rpc-client_type': '5',
-      'DS': ds, 'Referer': 'https://app.mihoyo.com',
-      'User-Agent': `Mozilla/5.0 (Linux; Android 9) Mobile miHoYoBBS/${HOYOLAB_APP_VERSION}`,
-    }, body
-  })
-  const data = await resp.json()
-  if (data.retcode !== 0) throw new Error(`生成 authkey 失败: ${data.message || data.retcode}`)
-  return data.data
+  // 按 profile 从新到旧尝试；某个版本的 LK2 salt 失效时自动回退到旧版本
+  let profiles = []
+  try { profiles = getAuthProfiles() } catch (_) {}
+  if (!profiles.length) profiles = [{ version: getHoyolabAppVersion(), salts: { lk2: HOYOLAB_SALT_LK2 } }]
+  let lastError = ''
+  for (const profile of profiles) {
+    const version = profile.version || getHoyolabAppVersion()
+    const salt = profile.salts?.lk2 || profile.salts?.x6 || profile.salts?.x4 || HOYOLAB_SALT_LK2
+    const ds = generateDS('', body, salt)
+    try {
+      const resp = await fetch('https://api-takumi.mihoyo.com/binding/api/genAuthKey', {
+        method: 'POST',
+        headers: {
+          'Cookie': cookieStr, 'Content-Type': 'application/json',
+          'x-rpc-app_version': version, 'x-rpc-client_type': '5',
+          'DS': ds, 'Referer': 'https://app.mihoyo.com',
+          'User-Agent': `Mozilla/5.0 (Linux; Android 9) Mobile miHoYoBBS/${version}`,
+        }, body
+      })
+      const data = await resp.json()
+      if (data.retcode === 0) return data.data
+      lastError = `生成 authkey 失败: ${data.message || data.retcode}`
+    } catch (e) {
+      lastError = `生成 authkey 失败: ${e.message}`
+    }
+  }
+  throw new Error(lastError || '生成 authkey 失败')
 }
 
 async function fetchGachaLogPage(authkeyData, gachaType, endId = '0', maxRetries = 3) {
@@ -10420,7 +15974,7 @@ async function fetchGachaLogPage(authkeyData, gachaType, endId = '0', maxRetries
   for (let attempt = 1; attempt <= maxRetries; attempt++) {
     try {
       const resp = await fetch(`https://public-operation-hk4e.mihoyo.com/gacha_info/api/getGachaLog?${params}`, {
-        headers: { 'User-Agent': `Mozilla/5.0 (Linux; Android 9) Mobile miHoYoBBS/${HOYOLAB_APP_VERSION}` }
+        headers: { 'User-Agent': `Mozilla/5.0 (Linux; Android 9) Mobile miHoYoBBS/${getHoyolabAppVersion()}` }
       })
       const data = await resp.json()
       if (data.retcode !== 0) {
@@ -10518,6 +16072,8 @@ ipcMain.handle("gacha-fetch-and-save", async (_event, uid, server) => {
     try { _event.sender.send('gacha-fetch-progress', { current, done, total }) } catch {}
   }
   try {
+    await refreshAuthConfig().catch(() => {})
+    if (!_gachaCookies) _gachaCookies = _genshinCookies || loadGenshinSession()
     if (!_gachaCookies || !_gachaCookies.stokenObj) {
       return { success: false, error: "未登录，请先扫码登录", needLogin: true }
     }
@@ -10540,7 +16096,17 @@ ipcMain.handle("gacha-fetch-and-save", async (_event, uid, server) => {
       finalServer = roleData.data.list[0].region
     }
     sendProgress('正在生成 authkey...', 0, 6)
-    const authkeyData = await generateGachaAuthkey(_gachaCookies.stokenObj, finalUid, finalServer)
+    let authkeyData
+    try {
+      authkeyData = await generateGachaAuthkey(_gachaCookies.stokenObj, finalUid, finalServer, _gachaCookies.cookieStr)
+    } catch (e) {
+      // 会话凭据过期时用 stoken 自动刷新一次
+      const refreshed = await refreshSessionCookie(_gachaCookies, { deviceId: getDeviceId53() }).catch(() => null)
+      if (!refreshed) throw e
+      rememberAuthSession(refreshed)
+      _gachaCookies = refreshed
+      authkeyData = await generateGachaAuthkey(_gachaCookies.stokenObj, finalUid, finalServer, refreshed.cookieStr)
+    }
     const results = {}; let totalNew = 0
     sendProgress('正在拉取数据...', 0, 6)
     for (const [gi, gt] of GACHA_TYPES.entries()) {
@@ -10619,3 +16185,299 @@ ipcMain.handle("gacha-get-items-by-type", (_event, uid, gachaType) => {
     return { success: true, items, stats }
   } catch (e) { return { success: false, error: e.message } }
 })
+
+// ═══════════════════════════════════════════
+// 析构万理 — 解包引擎（native/xigou 侧车进程）
+// ═══════════════════════════════════════════
+//
+// 与既有模块的约定保持一致：
+//   * 请求-响应走 ipcMain.handle，返回 { success, ... } 而不跨 IPC 抛异常
+//   * 长任务推送走 <channel>-event，渲染进程通过 preload 的 onXxx() 订阅
+//   * 任务注册表 + cancel(id) 的模式对齐 download-manager
+
+function xigou() {
+  // 单例：协议处理器（xigou-media 的可读根目录）与 IPC 必须共用同一实例，
+  // 否则 UI 选择导出目录后协议侧看不到登记结果。
+  return getXigouManager({
+    projectRoot: path.join(__dirname, '..'),
+    resourcesPath: process.resourcesPath,
+    isPackaged: app.isPackaged,
+  });
+}
+
+ipcMain.handle('xigou-detect-runtime', async (_event, force) => {
+  try {
+    return { success: true, runtime: await xigou().detectRuntime({ force: Boolean(force) }) };
+  } catch (e) {
+    return { success: false, error: e.message };
+  }
+});
+
+// ── 全量解包：扫描 + 分批执行 ──────────────────────────────────────────────
+// 把用户选的目录解析成真正的游戏数据目录。
+// 用户常选到 Genshin Impact Game（上一层）甚至更上，这里向下探一层 *_Data。
+ipcMain.handle('xigou-resolve-game-dir', async (_e, picked) => {
+  try {
+    const fs = require('fs');
+    const path = require('path');
+    if (!picked || !fs.existsSync(picked)) return { success: false, error: '目录不存在' };
+
+    const base = path.basename(picked);
+    if (/_Data$/i.test(base)) return { success: true, gameDir: picked };
+
+    const subs = fs.readdirSync(picked, { withFileTypes: true })
+      .filter((d) => d.isDirectory() && /_Data$/i.test(d.name))
+      .map((d) => path.join(picked, d.name));
+
+    if (subs.length === 1) return { success: true, gameDir: subs[0], descended: true };
+    if (subs.length > 1) {
+      // 多个候选（例如同时装了原神与星穹铁道）时挑看起来最像原神的
+      const gi = subs.find((d) => /YuanShen_Data$/i.test(d)) || subs[0];
+      return { success: true, gameDir: gi, descended: true, candidates: subs };
+    }
+
+    // 没有再往下找一层（有些布局是 <根>/<游戏>/<游戏>_Data）
+    for (const d of fs.readdirSync(picked, { withFileTypes: true })) {
+      if (!d.isDirectory()) continue;
+      const inner = path.join(picked, d.name);
+      try {
+        const hit = fs.readdirSync(inner, { withFileTypes: true })
+          .find((x) => x.isDirectory() && /_Data$/i.test(x.name));
+        if (hit) return { success: true, gameDir: path.join(inner, hit.name), descended: true };
+      } catch { /* 读不了就跳过 */ }
+    }
+
+    return { success: true, gameDir: picked };
+  } catch (e) {
+    return { success: false, error: e.message };
+  }
+});
+
+ipcMain.handle('xigou-scan-game', async (_e, gameDir) => {
+  try {
+    return { success: true, ...getXigouManager().scanGameDir(gameDir) };
+  } catch (e) {
+    return { success: false, error: e.message };
+  }
+});
+
+ipcMain.handle('xigou-start-batch', async (e, params) => {
+  try {
+    return await getXigouManager().startBatch(params, e.sender);
+  } catch (e2) {
+    return { success: false, error: e2.message };
+  }
+});
+
+// ── 资源库：扫描已解包的目录 ────────────────────────────────────────────────
+ipcMain.handle('xigou-preview-resume', async (_e, gameDir, outputDir) => {
+  try {
+    return getXigouManager().previewResume(gameDir, outputDir);
+  } catch (e) {
+    return { success: false, error: e.message };
+  }
+});
+
+ipcMain.handle('xigou-pause', async (_e, jobId) => {
+  try {
+    return getXigouManager().pause(jobId);
+  } catch (e) {
+    return { success: false, error: e.message };
+  }
+});
+
+ipcMain.handle('xigou-resume-job', async (_e, jobId) => {
+  try {
+    return getXigouManager().resumeJob(jobId);
+  } catch (e) {
+    return { success: false, error: e.message };
+  }
+});
+
+ipcMain.handle('xigou-diff-packages', async (_e, gameDir, outputDir) => {
+  try {
+    return getXigouManager().previewResume(gameDir, outputDir);
+  } catch (e) {
+    return { success: false, error: e.message };
+  }
+});
+
+// ── 包体索引：反查「想要 X 该解哪个包」 ──────────────────────────────────────
+ipcMain.handle('xigou-build-index', async (e, gameDir, options) => {
+  try {
+    return await getXigouManager().buildPackageIndex(gameDir, options || {}, e.sender);
+  } catch (e2) {
+    return { success: false, error: e2.message };
+  }
+});
+
+ipcMain.handle('xigou-load-index', async (_e, gameDir) => {
+  try {
+    const idx = getXigouManager().loadPackageIndex(gameDir);
+    if (!idx) return { success: false, reason: 'no-index' };
+    return {
+      success: true,
+      builtAt: idx.builtAt,
+      count: Object.keys(idx.packages || {}).length,
+    };
+  } catch (e) {
+    return { success: false, error: e.message };
+  }
+});
+
+ipcMain.handle('xigou-search-index', async (_e, gameDir, query, opts) => {
+  try {
+    return getXigouManager().searchPackageIndex(gameDir, query, opts || {});
+  } catch (e) {
+    return { success: false, error: e.message };
+  }
+});
+
+ipcMain.handle('xigou-library-stats', async (_e, root) => {
+  try {
+    return getXigouManager().libraryStats(root);
+  } catch (e) {
+    return { success: false, error: e.message };
+  }
+});
+
+ipcMain.handle('xigou-library-index-info', async (_e, root) => {
+  try {
+    return { success: true, ...getXigouManager().libraryIndexInfo(root) };
+  } catch (e) {
+    return { success: false, error: e.message };
+  }
+});
+
+ipcMain.handle('xigou-build-library-index', async (e, root, options) => {
+  try {
+    return await getXigouManager().buildLibraryIndex(root, options || {}, e.sender);
+  } catch (e2) {
+    return { success: false, error: e2.message };
+  }
+});
+
+ipcMain.handle('xigou-scan-library', async (_e, root) => {
+  try {
+    return await getXigouManager().scanLibrary(root);
+  } catch (e) {
+    return { success: false, error: e.message };
+  }
+});
+
+ipcMain.handle('xigou-query-library', async (_e, root, opts) => {
+  try {
+    // 走磁盘索引的流式查询：产物可达上千万文件，不能整体读进内存
+    const mgr = getXigouManager();
+    const q = mgr.queryLibraryIndex(root, opts || {});
+    if (!q.success) return q;
+    const page = mgr.libraryPageFromHits(root, q._hits, q.offset | 0, q.limit || 200);
+    return {
+      success: true,
+      total: q.total,
+      indexed: q.indexed,
+      builtAt: q.builtAt,
+      capped: q.capped,
+      offset: q.offset,
+      limit: q.limit,
+      page,
+    };
+  } catch (e) {
+    return { success: false, error: e.message };
+  }
+});
+
+ipcMain.handle('xigou-library-folders', async () => {
+  try {
+    return await getXigouManager().listKnownOutputs();
+  } catch (e) {
+    return { success: false, error: e.message };
+  }
+});
+
+ipcMain.handle('xigou-list-games', async () => {
+  try {
+    return await xigou().listGames();
+  } catch (e) {
+    return { success: false, error: e.message };
+  }
+});
+
+ipcMain.handle('xigou-pick-input', async (_event, mode) => {
+  try {
+    const win = BrowserWindow.getAllWindows()[0];
+    // mode: 'files' 选资源包文件；'folder' 选游戏资源目录（推荐，能带上流式资源）
+    const properties = mode === 'folder'
+      ? ['openDirectory', 'createDirectory']
+      : ['openFile', 'multiSelections'];
+
+    const result = await dialog.showOpenDialog(win, {
+      title: mode === 'folder' ? '选择游戏资源目录' : '选择要解包的资源包',
+      properties,
+      filters: mode === 'folder' ? undefined : [{ name: '资源包', extensions: ['blk', 'block', 'unity3d', 'bundle', 'bin', 'pck', 'bnk'] }],
+    });
+
+    if (result.canceled || !result.filePaths.length) return { canceled: true };
+    return { success: true, paths: result.filePaths };
+  } catch (e) {
+    return { success: false, error: e.message };
+  }
+});
+
+ipcMain.handle('xigou-pick-output', async (_event, defaultPath) => {
+  try {
+    const win = BrowserWindow.getAllWindows()[0];
+    const result = await dialog.showOpenDialog(win, {
+      title: '选择导出目录',
+      properties: ['openDirectory', 'createDirectory'],
+      defaultPath: defaultPath || undefined,
+    });
+    if (result.canceled || !result.filePaths.length) return { canceled: true };
+    return { success: true, path: result.filePaths[0] };
+  } catch (e) {
+    return { success: false, error: e.message };
+  }
+});
+
+ipcMain.handle('xigou-start', async (event, params) => {
+  try {
+    return await xigou().start(params, event.sender);
+  } catch (e) {
+    return { success: false, error: e.message };
+  }
+});
+
+ipcMain.handle('xigou-cancel', (_event, jobId) => {
+  try {
+    return xigou().cancel(jobId);
+  } catch (e) {
+    return { success: false, error: e.message };
+  }
+});
+
+ipcMain.handle('xigou-list-jobs', () => {
+  try {
+    return { success: true, jobs: xigou().getActiveSummaries() };
+  } catch (e) {
+    return { success: false, error: e.message };
+  }
+});
+
+ipcMain.handle('xigou-get-job', (_event, jobId) => {
+  try {
+    const job = xigou().getJob(jobId);
+    return job ? { success: true, job } : { success: false, error: '任务不存在' };
+  } catch (e) {
+    return { success: false, error: e.message };
+  }
+});
+
+ipcMain.handle('xigou-reveal', (_event, targetPath) => {
+  try {
+    if (!targetPath) return { success: false, error: '缺少路径' };
+    shell.showItemInFolder(targetPath);
+    return { success: true };
+  } catch (e) {
+    return { success: false, error: e.message };
+  }
+});

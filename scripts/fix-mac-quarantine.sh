@@ -61,12 +61,57 @@ xattr -cr "$APP_PATH" 2>/dev/null || true
 echo "   ✅ 已清除"
 
 # ── 2. Ad-hoc 签名 ──
-if command -v codesign &>/dev/null; then
-  echo "🔑 执行 ad-hoc 签名..."
-  # --no-strict 避免 strict mode 下因未签名 framework 报错
-  codesign --force --deep --sign - "$APP_PATH" 2>/dev/null && echo "   ✅ 签名完成" || echo "   ⚠️  签名失败（不影响运行，可跳过）"
-else
+if ! command -v codesign &>/dev/null; then
   echo "⚠️  未检测到 codesign（可跳过）"
+else
+  echo "🔑 执行 ad-hoc 签名..."
+
+  # 2a. 先逐个签名「非标准位置」的内嵌可执行文件。
+  #
+  # 为什么必须先做这一步：`codesign --deep` 只把 Frameworks/、PlugIns/、
+  # MacOS/ 等**标准嵌套代码位置**当作代码来签，而 `Contents/Resources/` 下的
+  # 文件一律按「资源」用哈希封存。侧车引擎就放在 Resources/xigou/，
+  # 它自带 ad-hoc 签名却不是以嵌套代码身份登记 —— 于是外层签名的封存与
+  # 内层二进制自带的签名对不上，整包签名判定为无效。
+  #
+  # 后果不是「启动被拦」，而是 **macOS 直接把整个 .app 移进废纸篓**
+  # （现象：构建完明明在，跑一次 fix 脚本后目录都没了）。
+  #
+  # 正确顺序是「由内而外」：先签所有内嵌 Mach-O，再签外层 bundle。
+  NESTED_SIGNED=0
+  for nested_root in "$APP_PATH/Contents/Resources/xigou" "$APP_PATH/Contents/Resources/app.asar.unpacked"; do
+    [ -d "$nested_root" ] || continue
+    while IFS= read -r -d '' f; do
+      # 只处理真正的 Mach-O（跳过 .dll/.json 等托管产物与配置）
+      if file -b "$f" 2>/dev/null | grep -q "Mach-O"; then
+        if codesign --force --sign - --timestamp=none "$f" 2>/dev/null; then
+          NESTED_SIGNED=$((NESTED_SIGNED + 1))
+        else
+          echo "   ⚠️  内嵌签名失败: ${f#$APP_PATH/}"
+        fi
+      fi
+    done < <(find "$nested_root" -type f -print0 2>/dev/null)
+  done
+  [ "$NESTED_SIGNED" -gt 0 ] && echo "   ✅ 内嵌可执行文件已签名（$NESTED_SIGNED 个）"
+
+  # 2b. 再签外层 bundle
+  if codesign --force --deep --sign - "$APP_PATH" 2>/dev/null; then
+    echo "   ✅ 外层签名完成"
+  else
+    echo "   ⚠️  外层签名失败（不影响运行，可跳过）"
+  fi
+
+  # 2c. 校验：签名无效时 macOS 会把整个 .app 移走（进废纸篓），
+  #     所以这里必须显式验证并给出明确结论，不能让问题在用户那里才暴露。
+  if codesign --verify --deep --strict "$APP_PATH" 2>/dev/null; then
+    echo "   ✅ 签名校验通过"
+  else
+    echo ""
+    echo "   ⚠️  签名校验未通过 —— macOS 可能会把整个 .app 移入废纸篓。"
+    echo "      若应用已消失，请重新构建后再运行本脚本。"
+    echo "      排查：codesign --verify --deep --strict --verbose=2 \"$APP_PATH\""
+    echo ""
+  fi
 fi
 
 echo ""

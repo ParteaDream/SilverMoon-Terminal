@@ -114,8 +114,8 @@ test('collectBookImageRequests / collectBookIcons：封面 + 正文插图一起�
     ],
   }
   assert.deepEqual(collectBookImageRequests(data), [
-    { name: 'Book_ab12cd34ef56', url: 'https://patchwiki/x.png', altUrl: 'https://mihoyo/y.png' },
-    { name: 'BookImg_aaa', url: 'https://patchwiki/i1.png', altUrl: '' },
+    { name: 'Book_ab12cd34ef56', url: 'https://patchwiki/x.png', altUrl: 'https://mihoyo/y.png', force: true, subdir: 'Book' },
+    { name: 'BookImg_aaa', url: 'https://patchwiki/i1.png', altUrl: '', subdir: 'Book' },
   ])
   assert.deepEqual(collectBookIcons(data), ['Book_ab12cd34ef56', 'BookImg_aaa', 'BookImg_bbb'])
 })
@@ -123,7 +123,7 @@ test('collectBookImageRequests / collectBookIcons：封面 + 正文插图一起�
 test('collectBookIcons / collectBookImageRequests：封面基名与主备地址', () => {
   assert.deepEqual(collectBookIcons(baseData), ['Book_ab12cd34ef56'])
   assert.deepEqual(collectBookImageRequests(baseData), [
-    { name: 'Book_ab12cd34ef56', url: 'https://patchwiki/x.png', altUrl: 'https://mihoyo/y.png' },
+    { name: 'Book_ab12cd34ef56', url: 'https://patchwiki/x.png', altUrl: 'https://mihoyo/y.png', force: true, subdir: 'Book' },
   ])
   // 没有地址时（例如手工新增的书）不产生下载请求
   assert.deepEqual(collectBookImageRequests({ image: 'Book_x.png' }), [])

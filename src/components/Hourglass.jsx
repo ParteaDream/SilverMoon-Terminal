@@ -1,402 +1,23 @@
 import { useState, useCallback, useEffect, useRef } from 'react'
 import {
-  Hourglass, ArrowLeft, Upload, Database, FileSpreadsheet,
-  ChevronRight, AlertTriangle, CheckCircle, X, Loader2,
+  Hourglass, ArrowLeft, Upload, Database,
+  ChevronRight, CheckCircle, Loader2, ShieldCheck,
 } from 'lucide-react'
+// 差异算法（含对比范围 TABLES）都在纯逻辑模块里 —— 见 utils/hourglassDiff.mjs
+import {
+  TABLE_SPECS, compareDatabases, firstTabWithDiff,
+  formatPath, isSimple, stripFormatTags, JSON_STRING_FIELDS,
+} from '../utils/hourglassDiff.mjs'
+import {
+  wordDiff, mergeSkillTableDiffs, compareSkillRows, safeParse, isSkillTable,
+} from '../utils/hourglassText.mjs'
+import { InlineDiffText } from './hourglass/DiffText.jsx'
+import { SkillTableReadonly } from './hourglass/SkillTable.jsx'
+import PageCompareView from './hourglass/PageCompareView.jsx'
 
 // ═══════════════════════════════════════
-// 差异对比工具函数
+// 差异渲染工具（纯算法部分见 utils/hourglassDiff.mjs）
 // ═══════════════════════════════════════
-
-/** 字段名 → 中文标签映射 */
-const FIELD_LABELS = {
-  // 通用
-  name: '名称', name_zh: '中文名', name_en: '英文名', rarity: '稀有度',
-  description_zh: '描述', story: '背景故事', sort_order: '排序',
-  release_date: '上线日期', birthday: '生日', affiliation: '所属',
-  title_zh: '称号', constellation_zh: '命之座',
-  // 角色属性
-  hp_80: '生命值(Lv80)', hp_90: '生命值(Lv90)', hp_100: '生命值(Lv100)',
-  atk_80: '攻击力(Lv80)', atk_90: '攻击力(Lv90)', atk_100: '攻击力(Lv100)',
-  def_80: '防御力(Lv80)', def_90: '防御力(Lv90)', def_100: '防御力(Lv100)',
-  ascension_stat: '突破属性', ascension_stat_value: '突破属性值',
-  element_id: '元素', weapon_type_id: '武器类型', region_id: '地区',
-  model_type: '模型类型', join_date: '加入日期',
-  // 武器
-  base_atk: '基础攻击力', max_base_atk: '满级攻击力',
-  secondary_stat: '副属性', secondary_stat_value: '副属性值',
-  max_secondary_stat_value: '满级副属性值',
-  passive_name_zh: '被动技能', passive_description_zh: '被动描述',
-  weapon_series_id: '武器系列',
-  // 圣遗物
-  max_rarity: '最高稀有度',
-  two_piece_bonus: '2件套效果', four_piece_bonus: '4件套效果',
-  flower_name_zh: '生之花(名)', plume_name_zh: '死之羽(名)',
-  sands_name_zh: '时之沙(名)', goblet_name_zh: '空之杯(名)', circlet_name_zh: '理之冠(名)',
-  // 天赋技能
-  type: '类型', skill_table: '技能倍率表', icon: '图标',
-  // 命之座
-  level: '等级', effect: '效果',
-  // 图片字段
-  splash_art: '立绘', card_art: '头像', namecard_art: '名片',
-  simple_art: '装备图',
-  flower_image: '生之花图', circlet_image: '理之冠图',
-  // 额外效果
-  content: '效果正文',
-  // 额外 data_json 内部常见字段
-  talent_type: '天赋类型', description: '描述',
-  upgrades: '升级材料', materials: '材料',
-  value: '数值', values: '数值列表',
-  // 圣遗物来源关联（炼武秘境标点）
-  sourceLink: '来源关联（炼武秘境）',
-}
-
-/** 递归深度比较两个 JSON 值，返回差异路径列表 */
-function deepDiff(a, b, path = '') {
-  const diffs = []
-  // 如果一个是 null/undefined 而另一个不是
-  if (a == null && b != null) { diffs.push({ path, type: 'changed', oldVal: a, newVal: b }); return diffs }
-  if (a != null && b == null) { diffs.push({ path, type: 'changed', oldVal: a, newVal: b }); return diffs }
-  if (typeof a !== typeof b) { diffs.push({ path, type: 'changed', oldVal: a, newVal: b }); return diffs }
-
-  if (typeof a === 'object' && a !== null && b !== null) {
-    if (Array.isArray(a) && Array.isArray(b)) {
-      const maxLen = Math.max(a.length, b.length)
-      for (let i = 0; i < maxLen; i++) {
-        if (i >= a.length) { diffs.push({ path: `${path}[${i}]`, type: 'added', oldVal: undefined, newVal: b[i] }); continue }
-        if (i >= b.length) { diffs.push({ path: `${path}[${i}]`, type: 'removed', oldVal: a[i], newVal: undefined }); continue }
-        diffs.push(...deepDiff(a[i], b[i], `${path}[${i}]`))
-      }
-    } else {
-      const allKeys = new Set([...Object.keys(a), ...Object.keys(b)])
-      for (const k of allKeys) {
-        if (!(k in a)) { diffs.push({ path: `${path}.${k}`, type: 'added', oldVal: undefined, newVal: b[k] }); continue }
-        if (!(k in b)) { diffs.push({ path: `${path}.${k}`, type: 'removed', oldVal: a[k], newVal: undefined }); continue }
-        diffs.push(...deepDiff(a[k], b[k], `${path}.${k}`))
-      }
-    }
-  } else if (a !== b) {
-    diffs.push({ path, type: 'changed', oldVal: a, newVal: b })
-  }
-  return diffs
-}
-
-/** 解析 data_json 字段并对比两条记录 */
-function compareRecords(extRecord, curRecord) {
-  try {
-    const extData = typeof extRecord.data_json === 'string' ? JSON.parse(extRecord.data_json) : extRecord.data_json || extRecord
-    const curData = typeof curRecord.data_json === 'string' ? JSON.parse(curRecord.data_json) : curRecord.data_json || curRecord
-    return deepDiff(extData, curData)
-  } catch {
-    return deepDiff(extRecord, curRecord)
-  }
-}
-
-/**
- * 圣遗物 ↔ 炼武秘境标点 关联索引
- * 从 map_marker_placements.special_function.tooltip.artifacts 提取；
- * 展示名称优先取标点自定义名称（custom_name），为空时回退标点模板名。
- * 返回 Map<artifactId, Array<{ key, markerName }>>，key = map_id|marker_id|custom_name
- * （同一标点模板可放置多个不同自定义名称的标点，如多个炼武秘境，因此 key 含自定义名称）
- */
-function buildSourceLinkIndex(placements, markers) {
-  const markerNameMap = new Map()
-  for (const m of markers || []) markerNameMap.set(m.id, m.name_zh || '')
-  const index = new Map()
-  const push = (map, id, entry) => {
-    if (!map.has(id)) map.set(id, [])
-    map.get(id).push(entry)
-  }
-  for (const p of placements || []) {
-    let sf = null
-    try {
-      sf = typeof p.special_function === 'string' ? JSON.parse(p.special_function) : p.special_function
-    } catch { continue }
-    const arts = sf?.tooltip?.artifacts
-    if (!Array.isArray(arts) || arts.length === 0) continue
-    const customName = (p.custom_name || '').trim()
-    const markerName = customName || markerNameMap.get(p.marker_id) || '未命名标点'
-    const key = `${p.map_id}|${p.marker_id}|${customName}`
-    for (const id of arts) push(index, Number(id), { key, markerName })
-  }
-  // 排序保证跨库对比顺序确定
-  for (const arr of index.values()) {
-    arr.sort((a, b) => (a.key < b.key ? -1 : a.key > b.key ? 1 : 0))
-  }
-  return index
-}
-
-/** 对比某圣遗物在两个库中的来源关联标点，生成差异条目（以标点自定义名称呈现） */
-function buildSourceLinkDiffs(extLinks, curLinks) {
-  const diffs = []
-  const extKeyed = new Map(extLinks.map(l => [l.key, l]))
-  const curKeyed = new Map(curLinks.map(l => [l.key, l]))
-  // 当前库新增的关联标点
-  for (const [key, l] of curKeyed) {
-    const old = extKeyed.get(key)
-    if (!old) {
-      diffs.push({ path: '.sourceLink', type: 'added', oldVal: undefined, newVal: l.markerName })
-    } else if (old.markerName !== l.markerName) {
-      diffs.push({ path: '.sourceLink', type: 'changed', oldVal: old.markerName, newVal: l.markerName })
-    }
-  }
-  // 导入库中存在、当前库已移除的关联标点
-  for (const [key, l] of extKeyed) {
-    if (!curKeyed.has(key)) {
-      diffs.push({ path: '.sourceLink', type: 'removed', oldVal: l.markerName, newVal: undefined })
-    }
-  }
-  return diffs
-}
-
-/** 格式化路径为可读标签 */
-function formatPath(path) {
-  // 保留前导点用于匹配嵌套结构
-  let p = path
-  // 将 .skills[N] 转换为 > 技能N
-  p = p.replace(/\.skills\[(\d+)\]/g, (_, idx) => ` > 技能${parseInt(idx) + 1}`)
-  p = p.replace(/\.constellations\[(\d+)\]/g, (_, idx) => ` > 命之座${parseInt(idx) + 1}`)
-  p = p.replace(/\.talents\[(\d+)\]/g, (_, idx) => ` > 天赋${parseInt(idx) + 1}`)
-  p = p.replace(/\.relatedEffects\[(\d+)\]/g, (_, idx) => ` > 额外效果${parseInt(idx) + 1}`)
-  p = p.replace(/\.outfits\[(\d+)\]/g, (_, idx) => ` > 衣装${parseInt(idx) + 1}`)
-  p = p.replace(/\.(\w+)/g, (_, field) => {
-    const label = FIELD_LABELS[field]
-    return label ? ` > ${label}` : ` > ${field}`
-  })
-  // 去掉开头的 >
-  p = p.replace(/^ > /, '')
-  // 处理数组索引
-  p = p.replace(/\[(\d+)\]/g, (_, idx) => `[${idx}]`)
-  return p
-}
-
-/** 判断值是否为简单类型（可直接展示） */
-function isSimple(val) {
-  return val === null || val === undefined || typeof val === 'string' || typeof val === 'number' || typeof val === 'boolean'
-}
-
-/** 将值转为展示文本 */
-function valToText(val, maxLen = 200) {
-  if (val === null || val === undefined) return '—'
-  if (typeof val === 'string') return val.length > maxLen ? val.slice(0, maxLen) + '…' : val
-  if (typeof val === 'object') {
-    try { return JSON.stringify(val, null, 1).slice(0, maxLen) } catch { return String(val) }
-  }
-  return String(val)
-}
-
-/** 富文本格式标记白名单（与 colorMarkup 的 tokenize/stripFormatting 保持一致）：
- *  [color=#xxx]/[color=name]/[/color]、[b]/[/b]、[i]/[/i]、[note="..."]/[/note]
- *  其余方括号内容（如武器精炼数值 [52/65/78/91/104]、[effect:名称] 引用等）
- *  属于数据本身，一律原样保留，避免误过滤重要信息 */
-const FORMAT_TAG_PATTERNS = [
-  /\[color=(?:#[0-9a-fA-F]{3,8}|[a-zA-Z]+)\]/g,
-  /\[\/color\]/g,
-  /\[b\]/g,
-  /\[\/b\]/g,
-  /\[i\]/g,
-  /\[\/i\]/g,
-  /\[note="[^"]*"\]/g,
-  /\[\/note\]/g,
-]
-
-/** 去除富文本格式标记（白名单制），保留数据型方括号内容 */
-function stripFormatTags(str) {
-  if (typeof str !== 'string') return str
-  let out = str
-  for (const re of FORMAT_TAG_PATTERNS) out = out.replace(re, '')
-  return out
-}
-
-/** 元数据字段名 — 过滤不展示 */
-const METADATA_FIELDS = ['id', 'sort_order', 'character_id', 'weapon_id', 'element_id', 'element']
-
-/** 存储 JSON 字符串的字段名 — 跳过 stripFormatTags，直接比较原始值 */
-const JSON_STRING_FIELDS = new Set(['skill_table', 'gallery_images'])
-
-/** 基于 LCS 的词级文本差异：返回分段数组 [{ type: 'same'|'added'|'removed', text }] */
-function wordDiff(oldText, newText) {
-  if (typeof oldText !== 'string' || typeof newText !== 'string') return null
-  // 分词：按词边界分割，保留分隔符（含 [ ]，使精炼数值 [52/65/78/91/104] 等可按单元高亮）
-  const tokenize = (s) => {
-    const tokens = []
-    let last = 0
-    const re = /(\s+|[,.!?;:，。！？；：、()（）【】·\n\r+\-*/×%\[\]])/g
-    let m
-    while ((m = re.exec(s)) !== null) {
-      if (m.index > last) tokens.push(m.input.slice(last, m.index))
-      tokens.push(m[0])
-      last = m.index + m[0].length
-    }
-    if (last < s.length) tokens.push(s.slice(last))
-    return tokens
-  }
-
-  const oldTokens = tokenize(oldText)
-  const newTokens = tokenize(newText)
-  const m = oldTokens.length, n = newTokens.length
-
-  // DP 求 LCS
-  const dp = Array.from({ length: m + 1 }, () => new Uint16Array(n + 1))
-  for (let i = 1; i <= m; i++) {
-    for (let j = 1; j <= n; j++) {
-      dp[i][j] = oldTokens[i - 1] === newTokens[j - 1]
-        ? dp[i - 1][j - 1] + 1
-        : Math.max(dp[i - 1][j], dp[i][j - 1])
-    }
-  }
-
-  // 回溯构建分段
-  const segments = []
-  let i = m, j = n
-  const stack = []
-  while (i > 0 || j > 0) {
-    if (i > 0 && j > 0 && oldTokens[i - 1] === newTokens[j - 1]) {
-      stack.push({ type: 'same', text: oldTokens[i - 1] })
-      i--; j--
-    } else if (j > 0 && (i === 0 || dp[i][j - 1] >= dp[i - 1][j])) {
-      stack.push({ type: 'added', text: newTokens[j - 1] })
-      j--
-    } else {
-      stack.push({ type: 'removed', text: oldTokens[i - 1] })
-      i--
-    }
-  }
-  // 合并连续的相同类型
-  const result = []
-  for (const seg of stack.reverse()) {
-    const lastIdx = result.length - 1
-    if (lastIdx >= 0 && result[lastIdx].type === seg.type) {
-      result[lastIdx].text += seg.text
-    } else {
-      result.push({ ...seg })
-    }
-  }
-  return result
-}
-
-/** 内联差异文本渲染：wordDiff 分段数组 → 逐段着色 */
-function InlineDiffText({ text, side, inlineDiff }) {
-  if (!inlineDiff) {
-    return (
-      <span className={side === 'old' ? 'text-red-300/80' : 'text-green-300/80'}>
-        {valToText(text)}
-      </span>
-    )
-  }
-  return (
-    <span className="whitespace-pre-wrap break-words font-mono leading-relaxed">
-      {inlineDiff.map((seg, i) => {
-        if (seg.type === 'same')
-          return <span key={i} className="text-surface-400/70">{seg.text}</span>
-        if (side === 'old' && seg.type === 'removed')
-          return <span key={i} className="text-red-300 bg-red-500/20 rounded px-0.5">{seg.text}</span>
-        if (side === 'new' && seg.type === 'added')
-          return <span key={i} className="text-green-300 bg-green-500/20 rounded px-0.5">{seg.text}</span>
-        return null
-      })}
-    </span>
-  )
-}
-
-/** 归并 skill_table 子路径的差异为一条表格差异 */
-function mergeSkillTableDiffs(diffs) {
-  const merged = []
-  const tableGroups = {}
-
-  for (const d of diffs) {
-    // 匹配 .skills[N].skill_table.rows[...] 或 .skills[N].skill_table（整表变化）
-    const match = d.path.match(/^(.*\.skill_table)(\.|$)/)
-    if (match) {
-      const prefix = match[1]
-      if (!tableGroups[prefix]) {
-        tableGroups[prefix] = { idx: merged.length }
-        merged.push({ __tableDiff: true, path: prefix, subDiffs: [] })
-      }
-      merged[tableGroups[prefix].idx].subDiffs.push(d)
-    } else {
-      merged.push(d)
-    }
-  }
-  return merged
-}
-
-/** 对比两个 skill_table rows 数组，返回变化信息 */
-function compareSkillRows(extRows, curRows) {
-  const changedCells = new Set()   // "ri-ci" 格式，ri 在各自的 rows 数组中的索引
-  const rowStatus = new Map()      // ri → 'modified' | 'added' | 'removed'
-  const labelChanged = new Set()   // ri — label 不同的行
-
-  // 阶段一：按 label 精确匹配
-  const curByLabel = new Map()
-  curRows.forEach((r, i) => { if (r.label) curByLabel.set(r.label, i) })
-  const matchedExt = new Set()
-  const matchedCur = new Set()
-
-  for (let ei = 0; ei < extRows.length; ei++) {
-    const extRow = extRows[ei]
-    const ci = curByLabel.get(extRow.label)
-    if (ci !== undefined && !matchedCur.has(ci)) {
-      matchedExt.add(ei)
-      matchedCur.add(ci)
-      const curRow = curRows[ci]
-      // 逐值对比
-      const maxVals = Math.max(extRow.values?.length || 0, curRow.values?.length || 0)
-      let hasDiff = false
-      for (let vi = 0; vi < maxVals; vi++) {
-        if (extRow.values?.[vi] !== curRow.values?.[vi]) {
-          changedCells.add(`${ei}-${vi}`)
-          changedCells.add(`${ci}-${vi}`)
-          hasDiff = true
-        }
-      }
-      if (hasDiff) {
-        rowStatus.set(ei, 'modified')
-        rowStatus.set(ci, 'modified')
-      }
-    }
-  }
-
-  // 阶段二：未匹配的行按位置索引 fallback（处理 label 被修改等场景）
-  const maxLen = Math.max(extRows.length, curRows.length)
-  for (let i = 0; i < maxLen; i++) {
-    const extRow = extRows[i]
-    const curRow = curRows[i]
-    const extUnmatched = extRow && !matchedExt.has(i)
-    const curUnmatched = curRow && !matchedCur.has(i)
-
-    if (extUnmatched && curUnmatched) {
-      // 位置匹配：label 不同但在同一位置 → 修改（label 可能变了）
-      matchedExt.add(i)
-      matchedCur.add(i)
-      rowStatus.set(i, 'modified')
-      if (extRow.label !== curRow.label) {
-        labelChanged.add(i)
-      }
-      // 逐值对比
-      const maxVals = Math.max(extRow.values?.length || 0, curRow.values?.length || 0)
-      for (let vi = 0; vi < maxVals; vi++) {
-        if (extRow.values?.[vi] !== curRow.values?.[vi]) {
-          changedCells.add(`${i}-${vi}`)
-        }
-      }
-    } else if (extUnmatched) {
-      // extRows 中独有的行 → old 侧为 removed
-      rowStatus.set(i, 'removed')
-      for (let vi = 0; vi < (extRow.values?.length || 0); vi++) {
-        changedCells.add(`${i}-${vi}`)
-      }
-    } else if (curUnmatched) {
-      // curRows 中独有的行 → new 侧为 added
-      rowStatus.set(i, 'added')
-      for (let vi = 0; vi < (curRow.values?.length || 0); vi++) {
-        changedCells.add(`${i}-${vi}`)
-      }
-    }
-  }
-
-  return { changedCells, rowStatus, labelChanged }
-}
 
 /** 技能倍率表格差异（优先从 diff 子项的值中提取数据） */
 function SkillTableDiffView({ diff, extData, curData, itemId, side }) {
@@ -547,64 +168,6 @@ function SkillTableDiffView({ diff, extData, curData, itemId, side }) {
     </div>
   )
 }
-function safeParse(v) {
-  if (typeof v === 'object' && v !== null) return v
-  if (typeof v !== 'string') return null
-  try { return JSON.parse(v) } catch { return null }
-}
-
-/** 检测值是否为 skill_table 对象 { rows: [{ label, values }] } */
-function isSkillTable(val) {
-  if (!val || typeof val !== 'object' || Array.isArray(val)) return false
-  const obj = typeof val === 'string' ? safeParse(val) : val
-  if (!obj || !Array.isArray(obj.rows) || obj.rows.length === 0) return false
-  return obj.rows.every(r => r && typeof r.label === 'string' && Array.isArray(r.values))
-}
-
-/** 只读倍率表格组件 */
-function SkillTableReadonly({ data, side }) {
-  const st = typeof data === 'string' ? safeParse(data) : data
-  const rows = st?.rows || []
-  if (!rows.length) return null
-  // 取最长行的列数
-  const maxLevels = Math.max(...rows.map(r => (r.values || []).length))
-  const cellColor = side === 'old' ? 'text-red-300/80' : 'text-green-300/80'
-  const bgColor = side === 'old' ? 'bg-red-950/30' : 'bg-green-950/30'
-
-  return (
-    <div className="overflow-x-auto mt-1 rounded border border-white/5">
-      <table className="text-[10px] border-collapse w-full min-w-[200px]">
-        <thead>
-          <tr className="bg-surface-700/40">
-            <th className="sticky left-0 py-1 px-2 text-left font-medium border border-surface-700 whitespace-nowrap bg-surface-800 z-[5]"
-              style={{ boxShadow: '2px 0 4px rgba(0,0,0,0.4)' }}></th>
-            {Array.from({ length: maxLevels }, (_, i) => (
-              <th key={i} className={`py-1 px-1.5 text-center font-medium border border-surface-700 whitespace-nowrap ${side === 'old' ? 'text-red-400/60' : 'text-green-400/60'}`}>
-                Lv.{i + 1}
-              </th>
-            ))}
-          </tr>
-        </thead>
-        <tbody>
-          {rows.map((row, ri) => (
-            <tr key={ri}>
-              <td className="sticky left-0 py-1 px-2 text-surface-300 border border-surface-700 font-medium whitespace-nowrap bg-surface-900 z-[5]"
-                style={{ boxShadow: '2px 0 4px rgba(0,0,0,0.4)' }}>
-                {row.label}
-              </td>
-              {row.values.map((v, ci) => (
-                <td key={ci} className={`px-1.5 py-1 text-center border border-surface-700 whitespace-nowrap ${cellColor} ${bgColor}`}>
-                  {v || '—'}
-                </td>
-              ))}
-            </tr>
-          ))}
-        </tbody>
-      </table>
-    </div>
-  )
-}
-
 // ═══════════════════════════════════════
 // 主组件
 // ═══════════════════════════════════════
@@ -631,105 +194,12 @@ export default function HourglassApp() {
 
       setCurData(cur)
 
-      // 对比主表 + 关联表
-      const tables = ['characters', 'weapons', 'artifacts']
-      const tableLabels = { characters: '角色', weapons: '武器', artifacts: '圣遗物' }
-      const subTables = ['character_talents', 'character_constellations', 'character_related_effects', 'character_outfits']
-      const subTableLabels = {
-        character_talents: '天赋', character_constellations: '命之座',
-      }
-      const result = {}
-
-      // 圣遗物来源关联（炼武秘境标点 tooltip.artifacts）索引，供圣遗物对比使用
-      const extLinkIndex = buildSourceLinkIndex(extData.map_marker_placements, extData.map_markers)
-      const curLinkIndex = buildSourceLinkIndex(cur.map_marker_placements, cur.map_markers)
-
-      for (const table of tables) {
-        const extRows = extData[table] || []
-        const curRows = cur[table] || []
-        const extMap = {}
-        for (const r of extRows) if (r.id) extMap[r.id] = r
-        const curMap = {}
-        for (const r of curRows) if (r.id) curMap[r.id] = r
-
-        const commonIds = Object.keys(extMap).filter(id => id in curMap)
-        const items = []
-        for (const id of commonIds) {
-          // 主表对比，过滤 strip 后无差异的项和元数据字段
-          const diffs = compareRecords(extMap[id], curMap[id])
-            .filter(d => {
-              const leafField = d.path.split('.').pop()
-              if (METADATA_FIELDS.includes(leafField)) return false
-              if (typeof d.oldVal !== 'string' || typeof d.newVal !== 'string') return true
-              if (JSON_STRING_FIELDS.has(leafField)) return d.oldVal !== d.newVal
-              return stripFormatTags(d.oldVal) !== stripFormatTags(d.newVal)
-            })
-
-          // 关联表对比（角色天赋、命之座）
-          for (const sub of subTables) {
-            const extSubs = (extData[sub] || [])
-              .filter(r => r.character_id == id)
-              .sort((a, b) => (a.sort_order || 0) - (b.sort_order || 0))
-            const curSubs = (cur[sub] || [])
-              .filter(r => r.character_id == id)
-              .sort((a, b) => (a.sort_order || 0) - (b.sort_order || 0))
-            const maxLen = Math.max(extSubs.length, curSubs.length)
-            for (let i = 0; i < maxLen; i++) {
-              const extSub = extSubs[i] || {}
-              const curSub = curSubs[i] || {}
-              const prefixMap = {
-                character_talents: 'skills',
-                character_constellations: 'constellations',
-                character_related_effects: 'relatedEffects',
-                character_outfits: 'outfits',
-              }
-              const prefix = `.${prefixMap[sub] || sub}[${i}]`
-              const subDiffs = compareRecords(extSub, curSub)
-                .filter(d => {
-                  const leafField = d.path.split('.').pop()
-                  if (METADATA_FIELDS.includes(leafField)) return false
-                  if (typeof d.oldVal !== 'string' || typeof d.newVal !== 'string') return true
-                  if (JSON_STRING_FIELDS.has(leafField)) return d.oldVal !== d.newVal
-                  return stripFormatTags(d.oldVal) !== stripFormatTags(d.newVal)
-                })
-              for (const d of subDiffs) {
-                diffs.push({ ...d, path: prefix + d.path })
-              }
-            }
-          }
-
-          // 圣遗物来源关联标点对比（新增/移除/改名，以关联标点的自定义名称呈现）
-          if (table === 'artifacts') {
-            diffs.push(...buildSourceLinkDiffs(
-              extLinkIndex.get(Number(id)) || [],
-              curLinkIndex.get(Number(id)) || [],
-            ))
-          }
-
-          if (diffs.length > 0) {
-            // 提取可读名称
-            let name = id
-            const row = curMap[id] || extMap[id]
-            if (row?.name_zh) name = row.name_zh
-
-            // 提取图片字段
-            let imageFile = null
-            if (table === 'characters') {
-              imageFile = curMap[id]?.card_art || curMap[id]?.splash_art || null
-            } else if (table === 'weapons') {
-              imageFile = curMap[id]?.simple_art || null
-            } else if (table === 'artifacts') {
-              imageFile = curMap[id]?.flower_image || curMap[id]?.circlet_image || null
-            }
-
-            items.push({ id, name, diffs, count: diffs.length, imageFile, table })
-          }
-        }
-        items.sort((a, b) => b.count - a.count)
-        result[table] = { label: tableLabels[table], items, total: items.length }
-      }
+      // 对比主表 + 关联表：范围与算法都在 utils/hourglassDiff.mjs 的 TABLE_SPECS 里
+      // （角色/武器/圣遗物 + 幽境危战及其 BOSS 子表）
+      const result = compareDatabases(extData, cur)
       setDiffResult(result)
-      setResultTab('characters') // 新对比默认从角色分类开始
+      // 默认 Tab：第一个有差异的分类（只有幽境危战有差异时不必再手点一下）
+      setResultTab(firstTabWithDiff(result))
       setView('result')
     } catch (e) {
       console.error('[Hourglass] comparison error:', e)
@@ -832,190 +302,154 @@ export default function HourglassApp() {
 
   // 首页
   return (
-    <div className="h-full flex flex-col bg-gradient-to-br from-indigo-950/60 via-surface-950 to-violet-950/60">
-      {/* 标题栏 */}
-      <div className="flex items-center gap-3 px-5 py-3 border-b border-white/5 shrink-0">
-        <div className="w-8 h-8 rounded-lg bg-indigo-500/20 border border-indigo-500/30 flex items-center justify-center">
-          <Hourglass className="w-4 h-4 text-indigo-400" />
-        </div>
-        <h2 className="text-sm font-semibold text-white">时之沙 · 基准库对比</h2>
-      </div>
+    <div className="flex h-full flex-col bg-surface-950">
+      <header className="flex shrink-0 items-center gap-2.5 border-b border-white/[0.06] px-5 py-3">
+        <Hourglass className="h-4 w-4 text-indigo-300" />
+        <h1 className="text-[12px] font-semibold text-surface-100">时之沙</h1>
+        <span className="text-[10px] text-surface-600">基准库对比</span>
+        <span className="ml-auto flex items-center gap-1.5 text-[9px] text-surface-500">
+          <ShieldCheck className="h-3 w-3 text-emerald-400/70" />
+          只读 · 不修改基准库
+        </span>
+      </header>
 
-      {/* 沙漏主区域 */}
-      <div
-        ref={dropRef}
-        className="flex-1 flex flex-col items-center justify-center gap-6 p-6 overflow-auto"
-        onDragOver={handleDragOver}
-        onDragLeave={handleDragLeave}
-        onDrop={handleDrop}
-      >
-        {/* ── SVG 沙漏 ── */}
-        <div className="relative w-64 h-80 shrink-0">
-          <svg viewBox="0 0 256 320" className="w-full h-full drop-shadow-2xl">
-            {/* 沙漏外框 */}
+      <div className="flex-1 overflow-y-auto px-6 py-5">
+        <div className="mx-auto flex min-h-full w-full max-w-[520px] flex-col items-center justify-center">
+          <div className="flex items-center gap-2 text-[10px]">
+            <span className="h-1.5 w-1.5 rounded-full bg-violet-400" />
+            <span className="text-surface-300">导入库</span>
+            <span className="text-surface-600">外部 .db</span>
+          </div>
+
+          {/* 沙漏：上方倒入导入库，下方沉淀为当前基准库 */}
+          <svg
+            viewBox="0 0 300 380"
+            role="img"
+            aria-label="沙漏：上方是导入库，下方是当前基准库"
+            className="mt-1.5 h-[300px] w-auto shrink-0"
+          >
             <defs>
-              <linearGradient id="topGrad" x1="0" y1="0" x2="0" y2="1">
-                <stop offset="0%" stopColor="#a78bfa" stopOpacity="0.6" />
-                <stop offset="100%" stopColor="#7c3aed" stopOpacity="0.3" />
+              <linearGradient id="hg-frame" x1="0" y1="0" x2="0" y2="1">
+                <stop offset="0%" stopColor="#52525b" />
+                <stop offset="50%" stopColor="#27272a" />
+                <stop offset="100%" stopColor="#3f3f46" />
               </linearGradient>
-              <linearGradient id="bottomGrad" x1="0" y1="0" x2="0" y2="1">
-                <stop offset="0%" stopColor="#f59e0b" stopOpacity="0.4" />
-                <stop offset="100%" stopColor="#d97706" stopOpacity="0.7" />
+              <linearGradient id="hg-sand-top" x1="0" y1="0" x2="0" y2="1">
+                <stop offset="0%" stopColor="#c4b5fd" />
+                <stop offset="100%" stopColor="#6d28d9" />
               </linearGradient>
-              <linearGradient id="sandStream" x1="0" y1="0" x2="0" y2="1">
-                <stop offset="0%" stopColor="#a78bfa" stopOpacity="0.8" />
-                <stop offset="100%" stopColor="#f59e0b" stopOpacity="0.8" />
+              <linearGradient id="hg-sand-bottom" x1="0" y1="0" x2="0" y2="1">
+                <stop offset="0%" stopColor="#fcd34d" />
+                <stop offset="100%" stopColor="#b45309" />
               </linearGradient>
-              <filter id="glow">
-                <feGaussianBlur stdDeviation="3" result="coloredBlur"/>
-                <feMerge><feMergeNode in="coloredBlur"/><feMergeNode in="SourceGraphic"/></feMerge>
-              </filter>
+              <linearGradient id="hg-stream" x1="0" y1="0" x2="0" y2="1">
+                <stop offset="0%" stopColor="#a78bfa" />
+                <stop offset="100%" stopColor="#f59e0b" />
+              </linearGradient>
+              <linearGradient id="hg-glass" x1="0" y1="0" x2="1" y2="1">
+                <stop offset="0%" stopColor="#ffffff" stopOpacity="0.10" />
+                <stop offset="55%" stopColor="#ffffff" stopOpacity="0.02" />
+                <stop offset="100%" stopColor="#ffffff" stopOpacity="0.07" />
+              </linearGradient>
+              <clipPath id="hg-upper">
+                <path d="M78 40 C78 114 128 134 150 186 C172 134 222 114 222 40 Z" />
+              </clipPath>
+              <clipPath id="hg-lower">
+                <path d="M78 340 C78 266 128 246 150 194 C172 246 222 266 222 340 Z" />
+              </clipPath>
             </defs>
 
-            {/* 沙漏边框 */}
-            <path
-              d="M48 8 L208 8 L176 160 L208 312 L48 312 L80 160 Z"
-              fill="none"
-              stroke="rgba(255,255,255,0.12)"
-              strokeWidth="3"
-              strokeLinejoin="round"
-            />
-            <path
-              d="M48 8 L208 8 L176 160 L208 312 L48 312 L80 160 Z"
-              fill="none"
-              stroke="rgba(255,255,255,0.06)"
-              strokeWidth="1"
-              strokeLinejoin="round"
-            />
+            <ellipse cx="150" cy="360" rx="90" ry="7" fill="#000000" opacity="0.4" />
 
-            {/* 上半部（导入数据库）— 紫色半透明 */}
-            <path
-              d={extData
-                ? "M56 16 L200 16 L172 148 L84 148 Z"
-                : "M56 16 L200 16 L172 148 L84 148 Z"
-              }
-              fill="url(#topGrad)"
-              opacity={extData ? 0.8 : 0.3}
-              stroke="rgba(167,139,250,0.3)"
-              strokeWidth="1"
-            />
+            <path d="M78 40 C78 114 128 134 150 186 C172 134 222 114 222 40 Z" fill="url(#hg-glass)" stroke="rgba(255,255,255,0.18)" strokeWidth="1.5" />
+            <path d="M78 340 C78 266 128 246 150 194 C172 246 222 266 222 340 Z" fill="url(#hg-glass)" stroke="rgba(255,255,255,0.18)" strokeWidth="1.5" />
 
-            {/* 上半部无数据时的虚线网格 */}
-            {!extData && (
-              <g opacity="0.15">
-                {[0,1,2,3,4,5].map(i => (
-                  <line key={`hg-${i}`} x1={80 + i*16} y1={30} x2={60 + i*20} y2={140} stroke="#a78bfa" strokeWidth="0.5" strokeDasharray="2,3" />
-                ))}
-              </g>
-            )}
+            <g clipPath="url(#hg-upper)">
+              <rect x="70" y="86" width="160" height="108" fill="url(#hg-sand-top)" opacity="0.9" />
+              <ellipse cx="150" cy="88" rx="82" ry="8" fill="#ede9fe" opacity="0.45" />
+            </g>
+            <g clipPath="url(#hg-lower)">
+              <rect x="70" y="316" width="160" height="28" fill="url(#hg-sand-bottom)" opacity="0.85" />
+              <path d="M88 340 Q150 250 212 340 Z" fill="url(#hg-sand-bottom)" opacity="0.92" />
+            </g>
 
-            {/* 上半部标签 */}
-            <text x="128" y="80" textAnchor="middle" fill="rgba(255,255,255,0.5)" fontSize="11" fontFamily="sans-serif">
-              {extData ? (extDbName.length > 12 ? extDbName.slice(0,12)+'…' : extDbName) : ''}
-            </text>
-
-            {/* 沙漏腰部 — 细颈 */}
-            <rect x="116" y="148" width="24" height="24" rx="4" fill="rgba(255,255,255,0.06)" stroke="rgba(255,255,255,0.1)" strokeWidth="1" />
-
-            {/* 流动沙粒动画 */}
+            <path d="M150 190 L150 252" stroke="url(#hg-stream)" strokeWidth="2.5" strokeLinecap="round" opacity="0.35" />
             {loading && (
               <>
-                <circle cx="128" cy="160" r="3" fill="#c084fc" filter="url(#glow)">
-                  <animate attributeName="cy" values="156;172" dur="1.2s" repeatCount="indefinite" />
-                  <animate attributeName="opacity" values="1;0.3" dur="1.2s" repeatCount="indefinite" />
+                <circle cx="150" cy="194" r="2.4" fill="#c4b5fd">
+                  <animate attributeName="cy" values="194;336" dur="1.5s" repeatCount="indefinite" />
+                  <animate attributeName="opacity" values="0.9;0" dur="1.5s" repeatCount="indefinite" />
                 </circle>
-                <circle cx="128" cy="160" r="2" fill="#fbbf24">
-                  <animate attributeName="cy" values="156;172" dur="1.2s" begin="0.4s" repeatCount="indefinite" />
-                  <animate attributeName="opacity" values="1;0.3" dur="1.2s" begin="0.4s" repeatCount="indefinite" />
+                <circle cx="150" cy="194" r="2" fill="#fbbf24">
+                  <animate attributeName="cy" values="194;336" dur="1.5s" begin="0.5s" repeatCount="indefinite" />
+                  <animate attributeName="opacity" values="0.9;0" dur="1.5s" begin="0.5s" repeatCount="indefinite" />
                 </circle>
-                <circle cx="128" cy="160" r="2.5" fill="#a78bfa">
-                  <animate attributeName="cy" values="156;172" dur="1.2s" begin="0.8s" repeatCount="indefinite" />
-                  <animate attributeName="opacity" values="1;0.3" dur="1.2s" begin="0.8s" repeatCount="indefinite" />
+                <circle cx="150" cy="194" r="2.2" fill="#a78bfa">
+                  <animate attributeName="cy" values="194;336" dur="1.5s" begin="1s" repeatCount="indefinite" />
+                  <animate attributeName="opacity" values="0.9;0" dur="1.5s" begin="1s" repeatCount="indefinite" />
                 </circle>
               </>
             )}
 
-            {/* 下半部（当前基准库）— 琥珀色半透明 */}
-            <path
-              d="M84 172 L172 172 L200 304 L56 304 Z"
-              fill="url(#bottomGrad)"
-              opacity={0.7}
-              stroke="rgba(245,158,11,0.3)"
-              strokeWidth="1"
-            />
+            <path d="M96 62 C96 112 126 134 141 166" fill="none" stroke="#ffffff" strokeOpacity="0.16" strokeWidth="3" strokeLinecap="round" />
+            <path d="M204 62 C204 112 174 134 159 166" fill="none" stroke="#ffffff" strokeOpacity="0.06" strokeWidth="2" strokeLinecap="round" />
 
-            {/* 下半部标签 */}
-            <text x="128" y="248" textAnchor="middle" fill="rgba(255,255,255,0.6)" fontSize="11" fontFamily="sans-serif">
-              当前基准库
-            </text>
-
-            {/* 装饰点：四角 */}
-            {[
-              [48, 8], [208, 8], [48, 312], [208, 312]
-            ].map(([cx, cy], i) => (
-              <circle key={`dot-${i}`} cx={cx} cy={cy} r="4" fill="rgba(255,255,255,0.15)" />
-            ))}
+            <rect x="50" y="12" width="200" height="20" rx="9" fill="url(#hg-frame)" stroke="rgba(255,255,255,0.14)" strokeWidth="1" />
+            <rect x="50" y="348" width="200" height="20" rx="9" fill="url(#hg-frame)" stroke="rgba(255,255,255,0.14)" strokeWidth="1" />
+            <rect x="52" y="30" width="9" height="320" rx="4.5" fill="url(#hg-frame)" stroke="rgba(255,255,255,0.10)" strokeWidth="1" />
+            <rect x="239" y="30" width="9" height="320" rx="4.5" fill="url(#hg-frame)" stroke="rgba(255,255,255,0.10)" strokeWidth="1" />
+            <circle cx="62" cy="22" r="2.5" fill="#a1a1aa" opacity="0.45" />
+            <circle cx="238" cy="22" r="2.5" fill="#a1a1aa" opacity="0.45" />
+            <circle cx="62" cy="358" r="2.5" fill="#a1a1aa" opacity="0.45" />
+            <circle cx="238" cy="358" r="2.5" fill="#a1a1aa" opacity="0.45" />
           </svg>
 
-          {/* 覆盖在沙漏上半部的导入按钮 */}
-          {!extData && !loading && (
-            <button
-              onClick={handleImport}
-              className="absolute top-1/4 left-1/2 -translate-x-1/2 -translate-y-1/2
-                         flex items-center gap-2 px-5 py-2.5 rounded-xl
-                         bg-indigo-500/20 hover:bg-indigo-500/30 border border-indigo-500/30
-                         text-indigo-300 text-sm font-medium transition-all
-                         hover:scale-105 active:scale-95 shadow-lg"
-            >
-              <Upload className="w-4 h-4" />
-              导入基准库
-            </button>
-          )}
+          <div className="mt-1.5 flex items-center gap-2 text-[10px]">
+            <span className="h-1.5 w-1.5 rounded-full bg-amber-400" />
+            <span className="text-surface-300">当前基准库</span>
+            <span className="text-surface-600">只读</span>
+          </div>
 
-          {/* 已导入后的重新导入按钮 */}
-          {extData && !loading && (
-            <button
-              onClick={handleImport}
-              className="absolute top-[22%] left-1/2 -translate-x-1/2
-                         px-3 py-1.5 rounded-lg
-                         bg-indigo-500/15 hover:bg-indigo-500/25 border border-indigo-500/20
-                         text-indigo-400 text-[11px] font-medium transition-all
-                         hover:scale-105"
-            >
-              重新导入
-            </button>
-          )}
-        </div>
-
-        {/* ── 拖拽提示 ── */}
-        {!extData && !loading && (
-          <div
-            className={`w-full max-w-md px-6 py-4 rounded-xl border-2 border-dashed text-center transition-all ${
+          <button
+            ref={dropRef}
+            data-hourglass-drop
+            type="button"
+            onClick={handleImport}
+            disabled={loading}
+            onDragOver={handleDragOver}
+            onDragLeave={handleDragLeave}
+            onDrop={handleDrop}
+            className={`mt-7 flex w-full items-center gap-3 rounded-xl border px-4 py-3.5 text-left transition-colors disabled:cursor-wait ${
               dragOver
-                ? 'border-indigo-400 bg-indigo-500/10'
-                : 'border-surface-600/50 hover:border-surface-500/70 bg-surface-900/30'
+                ? 'border-indigo-400/70 bg-indigo-500/[0.08]'
+                : 'border-white/[0.12] bg-white/[0.02] hover:border-indigo-400/40 hover:bg-white/[0.04]'
             }`}
           >
-            <FileSpreadsheet className="w-6 h-6 mx-auto mb-2 opacity-40" />
-            <p className="text-xs text-surface-500">
-              或将基准库 <span className="text-indigo-400 font-medium">.db</span> 文件拖拽到此处
-            </p>
-          </div>
-        )}
+            <span className={`flex h-9 w-9 shrink-0 items-center justify-center rounded-lg border ${dragOver ? 'border-indigo-400/30 bg-indigo-500/15' : 'border-white/[0.08] bg-white/[0.03]'}`}>
+              {loading
+                ? <Loader2 className="h-4 w-4 animate-spin text-indigo-300" />
+                : <Upload className={`h-4 w-4 ${dragOver ? 'text-indigo-200' : 'text-surface-400'}`} />}
+            </span>
+            <span className="min-w-0 flex-1">
+              <span className="block text-[11px] font-medium text-surface-200">
+                {loading ? '正在读取并对比…' : dragOver ? '松开开始对比' : '拖入 .db 文件，或点击选择'}
+              </span>
+              <span className="mt-0.5 block text-[9px] text-surface-500">支持 .db / .sqlite · 只读取，不写入基准库</span>
+            </span>
+            {!loading && <ChevronRight className="h-4 w-4 shrink-0 text-surface-600" />}
+          </button>
 
-        {/* ── 加载中状态 ── */}
-        {loading && (
-          <div className="flex items-center gap-3 text-surface-400 text-sm">
-            <Loader2 className="w-5 h-5 animate-spin text-indigo-400" />
-            正在读取并对比数据…
+          <div className="mt-2.5 flex w-full items-center gap-1.5 px-1 text-[9px] text-surface-500">
+            <span className="h-1 w-1 rounded-full bg-emerald-400/80" />
+            <span>当前基准库正在使用</span>
+            <span className="rounded border border-emerald-400/20 px-1 py-px text-[8px] text-emerald-300/80">只读</span>
+            <span className="ml-auto hidden text-surface-600 sm:inline">角色 · 武器 · 圣遗物 · 幽境危战</span>
           </div>
-        )}
 
-        {/* ── 底部提示 ── */}
-        <p className="text-[10px] text-surface-600 text-center max-w-md leading-relaxed">
-          导入一个基准库与当前使用的基准库进行差异对比。
-          仅对比两者共有的角色、武器、圣遗物条目信息。
-        </p>
+          <p className="mt-6 max-w-[430px] text-center text-[9px] leading-relaxed text-surface-600">
+            只对比两边共有的条目，缺项留空；导入后可并排查看两个版本的页面，差异逐处定位。
+          </p>
+        </div>
       </div>
     </div>
   )
@@ -1059,11 +493,11 @@ function ItemThumb({ imageFile, fallback, className }) {
 // 差异列表视图
 // ═══════════════════════════════════════
 function ResultView({ diffResult, extDbName, activeTab, onTabChange, onSelectItem, onBack, onReimport, loading }) {
-  const tabs = [
-    { key: 'characters', label: '角色', icon: '🎭' },
-    { key: 'weapons', label: '武器', icon: '⚔️' },
-    { key: 'artifacts', label: '圣遗物', icon: '💎' },
-  ]
+  // 分类与对比范围同源：TABLE_SPECS 里有什么就显示什么（图标只属于界面）
+  const TAB_ICONS = { characters: '🎭', weapons: '⚔️', artifacts: '💎', perilous_trail: '⚡' }
+  const tabs = TABLE_SPECS.map(spec => ({
+    key: spec.key, label: spec.label, icon: TAB_ICONS[spec.key] || '📄',
+  }))
   const currentTab = diffResult[activeTab]
 
   return (
@@ -1102,6 +536,7 @@ function ResultView({ diffResult, extDbName, activeTab, onTabChange, onSelectIte
           return (
             <button
               key={tab.key}
+              data-hourglass-tab={tab.key}
               onClick={() => onTabChange(tab.key)}
               className={`flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium transition-colors ${
                 activeTab === tab.key
@@ -1136,6 +571,7 @@ function ResultView({ diffResult, extDbName, activeTab, onTabChange, onSelectIte
             {currentTab.items.map(item => (
               <button
                 key={item.id}
+                data-hourglass-item={item.id}
                 onClick={() => onSelectItem(activeTab, item)}
                 className="w-full text-left p-3.5 rounded-xl bg-surface-800/50 border border-white/5
                            hover:bg-surface-800 hover:border-indigo-500/20 transition-all group"
@@ -1170,6 +606,8 @@ function DetailView({ item, extData, curData, extDbName, onBack }) {
   const rightScrollRef = useRef(null)
   const alignMouseDown = useRef({ x: 0, y: 0 })
   const [hoveredDiffIndex, setHoveredDiffIndex] = useState(null)
+  // 页面视图是默认视图：同一条目的两版页面并排，字段差异视图保留给逐字段核对
+  const [mode, setMode] = useState('page')
 
   const handleAlignMouseDown = useCallback((e) => {
     alignMouseDown.current = { x: e.clientX, y: e.clientY }
@@ -1197,13 +635,6 @@ function DetailView({ item, extData, curData, extDbName, onBack }) {
 
     targetRef.current.scrollTo({ top: Math.max(0, targetScroll), behavior: 'smooth' })
   }, [])
-
-  // 获取两个数据库中该条目的完整数据
-  const table = item.table
-  const extRows = extData?.[table] || []
-  const curRows = curData?.[table] || []
-  const extRecord = extRows.find(r => r.id === item.id)
-  const curRecord = curRows.find(r => r.id === item.id)
 
   const diffs = item.diffs || []
   // 归并 skill_table 子差异为表格差异
@@ -1239,9 +670,38 @@ function DetailView({ item, extData, curData, extDbName, onBack }) {
           <h2 className="text-sm font-semibold text-white truncate">{item.name || item.id}</h2>
           <p className="text-[10px] text-surface-500">{item.count} 处差异</p>
         </div>
+        <div className="flex items-center gap-0.5 p-0.5 rounded-lg bg-surface-800/70 border border-white/5 shrink-0">
+          {[
+            { key: 'page', label: '页面视图' },
+            { key: 'fields', label: '字段差异' },
+          ].map(tab => (
+            <button
+              key={tab.key}
+              data-hourglass-mode={tab.key}
+              onClick={() => setMode(tab.key)}
+              className={`px-2.5 py-1 rounded-md text-[11px] font-medium transition-colors ${
+                mode === tab.key
+                  ? 'bg-indigo-500/25 text-indigo-200'
+                  : 'text-surface-400 hover:text-surface-200 hover:bg-white/5'
+              }`}
+            >
+              {tab.label}
+            </button>
+          ))}
+        </div>
       </div>
 
-      {/* 左右对比主体 */}
+      {mode === 'page' ? (
+        <PageCompareView
+          table={item.table}
+          itemId={item.id}
+          itemName={item.name || item.id}
+          extData={extData}
+          curData={curData}
+          extDbName={extDbName}
+        />
+      ) : (
+      /* 左右对比主体（字段差异） */
       <div className="flex-1 flex min-h-0">
         {/* 左列：导入数据库 */}
         <div className="flex-1 flex flex-col min-w-0 border-r border-white/5">
@@ -1256,6 +716,8 @@ function DetailView({ item, extData, curData, extDbName, onBack }) {
               <div
                 key={i}
                 data-diff-index={i}
+                data-hourglass-diff={i}
+                data-hourglass-side="old"
                 onClick={(e) => handleAlignClick(e, leftScrollRef, rightScrollRef)}
                 onMouseDown={handleAlignMouseDown}
                 onMouseEnter={() => setHoveredDiffIndex(i)}
@@ -1304,6 +766,8 @@ function DetailView({ item, extData, curData, extDbName, onBack }) {
               <div
                 key={i}
                 data-diff-index={i}
+                data-hourglass-diff={i}
+                data-hourglass-side="new"
                 onClick={(e) => handleAlignClick(e, rightScrollRef, leftScrollRef)}
                 onMouseDown={handleAlignMouseDown}
                 onMouseEnter={() => setHoveredDiffIndex(i)}
@@ -1339,6 +803,7 @@ function DetailView({ item, extData, curData, extDbName, onBack }) {
           </div>
         </div>
       </div>
+      )}
     </div>
   )
 }

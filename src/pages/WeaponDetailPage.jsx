@@ -1,15 +1,22 @@
 import { useState, useEffect, useRef } from 'react'
-import { useParams, useNavigate } from 'react-router-dom'
+import { useParams, useNavigate, useLocation } from 'react-router-dom'
 import { useDb } from '../context/DbContext'
 import { useNav } from '../context/NavContext'
+import { useTerminal } from '../context/TerminalContext'
 import { PageMemoryProvider, usePageMemory } from '../context/PageMemoryContext'
 import { useDetailScroll } from '../hooks/useDetailState'
 import { useImageDrag } from '../hooks/useImageDrag'
-import { ArrowLeft, Edit3, Sword, Info, Star, ChevronDown, Plus, Upload, Trash2, Image, FlaskConical, Package } from 'lucide-react'
+import { Edit3, Sword, Info, Star, ChevronDown, Plus, Upload, Trash2, Image, FlaskConical, Package, Calculator } from 'lucide-react'
+import AutoGrid from '../components/AutoGrid'
 import EditModal, { FormInput, FormSelect, ImagePicker, SearchSelect } from '../components/EditModal'
 import ColoredText from '../components/ColoredText'
 import Lightbox from '../components/Lightbox'
 import GalleryDropConfirm from '../components/GalleryDropConfirm'
+import MaterialPhaseInfo from '../components/MaterialPhaseInfo'
+import { ShareButton, useShareCard } from '../components/ShareCard'
+import { buildWeaponShareSpec } from '../utils/shareCardSpecs.mjs'
+import { buildWeaponMatIndex, computeWeaponTotals } from '../utils/trainCalcMath.js'
+import { buildWeaponMaterialGroups, weaponPhaseRows, weaponSeriesFor } from '../utils/materialPhases.js'
 
 const RARITY_STARS = { 1: '★', 2: '★★', 3: '★★★', 4: '★★★★', 5: '★★★★★' }
 const CATEGORY_OPTIONS = [
@@ -39,19 +46,32 @@ function applyRefinement(text, rank) {
   })
 }
 
+/**
+ * 武器详情 —— 现为「武器」板块右侧详情栏的内容，不再是独立页面。
+ * 仍保留默认导出，供 /weapons/:id 这种深链直接渲染（见 App.jsx 路由）。
+ */
 export default function WeaponDetailPage() {
   const { id } = useParams()
+  return <WeaponDetailPanel id={id} />
+}
+
+/**
+ * @param {object} props
+ * @param {string|number} props.id 武器 id（详情栏当前选中项）
+ */
+export function WeaponDetailPanel({ id }) {
   return (
     <PageMemoryProvider pageKey={`weapon_${id}`}>
-      <WeaponDetailContent />
+      <WeaponDetailContent id={id} />
     </PageMemoryProvider>
   )
 }
 
-function WeaponDetailContent() {
-  const { id } = useParams()
+function WeaponDetailContent({ id }) {
   const { query } = useDb()
-  const { backToList, consumeBackToList } = useNav()
+  const location = useLocation()
+  const { launchTrainCalc } = useTerminal()
+  const share = useShareCard()
   const [weapon, setWeapon] = useState(null)
   const [weaponTypes, setWeaponTypes] = useState([])
   const [loading, setLoading] = useState(true)
@@ -71,7 +91,7 @@ function WeaponDetailContent() {
   const fileInputRef = useRef(null)
   useDetailScroll('weapon', id)
 
-  useEffect(() => { consumeBackToList(); loadAll() }, [id])
+  useEffect(() => { loadAll() }, [id])
 
   async function loadAll() {
     try {
@@ -84,8 +104,8 @@ function WeaponDetailContent() {
                WHERE wam.weapon_id = ?`, [id]).catch(() => ({ data: [] })),
         query('SELECT * FROM materials').catch(() => ({ data: [] })),
       ])
-      if (wps.data?.length > 0) {
-        const w = wps.data[0]
+      const w = wps.data?.[0] || null
+      if (w) {
         setWeapon(w)
         setForm(w)
         if (w.gallery_images) {
@@ -95,7 +115,25 @@ function WeaponDetailContent() {
         }
       }
       setWeaponTypes(wtypes.data || [])
-      setAscMats(amRaw.data || [])
+      // DB 里的 quantity 是单次突破最大数量；这里补一份满级累计需求，
+      // 与养成计算器共用同一张阶段表，避免两处显示对不上。
+      const am = amRaw.data || []
+      if (w) {
+        const index = buildWeaponMatIndex(am.map(m => ({
+          material_id: m.material_id,
+          name_zh: m.material_name,
+          type: m.material_type,
+          rarity: m.rarity,
+          image: m.image,
+        })))
+        const totals = computeWeaponTotals(w, index)
+        const totalById = new Map((totals?.rows || []).map(r => [String(r.id), r.count]))
+        for (const m of am) {
+          m.total = totalById.get(String(m.material_id)) ?? null
+          m.phases = weaponPhaseRows(m, w.rarity, weaponSeriesFor(m, index))
+        }
+      }
+      setAscMats(am)
       setAllMaterials(matsRaw.data || [])
     } catch (e) {
       console.error('Failed to load weapon:', e)
@@ -261,10 +299,6 @@ function WeaponDetailContent() {
     await loadAll()
   }
 
-  function handleBack() {
-    backToList('/weapons', weapon?.id)
-  }
-
   if (loading) {
     return (
       <div className="h-full flex items-center justify-center">
@@ -275,39 +309,41 @@ function WeaponDetailContent() {
 
   if (!weapon) {
     return (
-      <div className="p-8 text-center text-surface-500">
-        武器未找到
-        <button onClick={handleBack} className="ml-2 text-primary-400 hover:underline">返回列表</button>
-      </div>
+      <div className="p-8 text-center text-surface-500">武器未找到</div>
     )
   }
 
   const wt = weaponTypes.find(w => w.id === weapon.weapon_type_id)
   const descriptionText = applyRefinement(weapon.passive_description_zh, refinement)
+  const materialPhaseGroups = buildWeaponMaterialGroups(ascMats)
+
+  function openShareWeapon() {
+    share.open({
+      title: '分享武器',
+      subtitle: [weapon.name_zh, wt?.name_zh].filter(Boolean).join(' · '),
+      buildSpec: () => buildWeaponShareSpec({ weapon, weaponTypes, ascMats, refinement }),
+    })
+  }
 
   return (
     <div className="animate-fade-in">
       {/* Banner */}
-      <div className="relative px-8 py-10 border-b border-surface-800 overflow-hidden">
+      <div className="relative px-5 py-6 border-b border-surface-800 overflow-hidden">
         <div className="absolute inset-0 bg-surface-900" />
-        <button onClick={handleBack} className="relative z-10 self-start inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs bg-[rgb(var(--color-1))] text-[rgb(var(--btn-text-1)_/_0.8)] hover:bg-[rgb(var(--scrollbar-thumb))] hover:text-[rgb(var(--btn-text-4th))] hover:scale-105 transition-all mb-6">
-          <ArrowLeft className="w-3.5 h-3.5" />
-          返回武器列表
-        </button>
-        <div className="relative z-10 flex items-start justify-between">
-          <div className="flex items-start gap-6">
-            <div className="w-28 h-28 rounded-2xl bg-surface-800/50 border border-surface-600 flex items-center justify-center flex-shrink-0 overflow-hidden shadow-lg">
+        <div className="relative z-10 flex flex-wrap items-start justify-between gap-4">
+          <div className="flex items-start gap-4 min-w-0">
+            <div className="w-20 h-20 rounded-2xl bg-surface-800/50 border border-surface-600 flex items-center justify-center flex-shrink-0 overflow-hidden shadow-lg">
               {(weapon.simple_art || weapon.image) ? (
                 <LocalImage filename={weapon.simple_art || weapon.image} className="w-full h-full object-cover" />
               ) : (
                 <Sword className="w-10 h-10 text-surface-500" />
               )}
             </div>
-            <div>
-              <div className="flex items-center gap-3 mb-1">
-                <h1 className="text-2xl font-bold tracking-tight">{weapon.name_zh}</h1>
+            <div className="min-w-0">
+              <div className="flex flex-wrap items-center gap-x-3 gap-y-1 mb-1">
+                <h1 className="text-xl font-bold tracking-tight"><ColoredText text={weapon.name_zh} /></h1>
                 <span className="text-accent-gold text-sm">{RARITY_STARS[weapon.rarity] || '★★★★'}</span>
-                {weapon.name_en && <span className="text-sm text-surface-500 font-mono">{weapon.name_en}</span>}
+                {weapon.name_en && <span className="text-sm text-surface-500 font-mono break-all line-clamp-1">{weapon.name_en}</span>}
               </div>
               {wt && <p className="text-sm text-surface-400 mb-3">{wt.name_zh}{weapon.category && weapon.category !== '武器' ? <span className="ml-2 text-xs text-surface-500">· {weapon.category}</span> : ''}</p>}
               <div className="flex flex-wrap items-center gap-x-4 gap-y-1.5 text-xs text-surface-400">
@@ -316,13 +352,19 @@ function WeaponDetailContent() {
               </div>
             </div>
           </div>
-          <button onClick={() => setEditOpen(true)} className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs bg-[rgb(var(--color-1))] text-[rgb(var(--btn-text-1)_/_0.8)] hover:bg-[rgb(var(--scrollbar-thumb))] hover:text-[rgb(var(--btn-text-4th))] hover:scale-105 transition-all">
+          <div className="flex items-center gap-2 flex-shrink-0">
+            <ShareButton onClick={openShareWeapon} />
+            <button onClick={() => launchTrainCalc({ weaponId: weapon.id }, location.pathname)} className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs whitespace-nowrap bg-white/10 hover:bg-white/20 text-surface-200 hover:scale-105 transition-all flex-shrink-0">
+              <Calculator className="w-3.5 h-3.5" />养成计算
+            </button>
+          </div>
+          <button onClick={() => setEditOpen(true)} className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs whitespace-nowrap bg-[rgb(var(--color-1))] text-[rgb(var(--btn-text-1)_/_0.8)] hover:bg-[rgb(var(--scrollbar-thumb))] hover:text-[rgb(var(--btn-text-4th))] hover:scale-105 transition-all flex-shrink-0">
             <Edit3 className="w-3.5 h-3.5" />编辑
           </button>
         </div>
       </div>
 
-      <div className="px-8 py-6 space-y-8 max-w-5xl">
+      <div className="px-5 py-5 space-y-6" data-ui-glass-read="">
         {/* Basic Info — 攻击力一行、副属性一行 */}
         <SectionCard icon={<Info className="w-4 h-4" />} title="基本信息">
           <div className="space-y-2 text-sm">
@@ -388,13 +430,18 @@ function WeaponDetailContent() {
         )}
 
         {/* Ascension Materials */}
-        <SectionCard icon={<FlaskConical className="w-4 h-4" />} title="培养素材" onAdd={() => setEditAscMat({ material_id: '', quantity: '' })}>
+        <SectionCard
+          icon={<FlaskConical className="w-4 h-4" />}
+          title="培养素材"
+          extra={<MaterialPhaseInfo groups={materialPhaseGroups} />}
+          onAdd={() => setEditAscMat({ material_id: '', quantity: '' })}
+        >
           {ascMats.length > 0 ? (
-            <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 gap-2">
+            <AutoGrid min={158} gap={8} minCols={2}>
               {ascMats.map(m => (
                 <MaterialBadge key={m.id} material={m} onEdit={() => setEditAscMat({ ...m })} onDelete={() => handleDeleteAscMat(m)} />
               ))}
-            </div>
+            </AutoGrid>
           ) : (
             <Empty text="暂无培养素材" />
           )}
@@ -402,7 +449,7 @@ function WeaponDetailContent() {
 
         {/* Gallery */}
         <SectionCard icon={<Image className="w-4 h-4" />} title="图库">
-          <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 gap-3">
+          <AutoGrid min={170} gap={12} minCols={2}>
             {weapon.image && (
               <GalleryTile filename={weapon.image} label="武器图片" onClick={() => setLightbox(weapon.image)} />
             )}
@@ -438,7 +485,7 @@ function WeaponDetailContent() {
               </span>
             </button>
             <input ref={fileInputRef} type="file" accept="image/*" multiple className="hidden" onChange={handleFileSelect} />
-          </div>
+          </AutoGrid>
           {!weapon.image && !weapon.simple_art && gallery.length === 0 && (
             <p className="text-xs text-surface-500 py-2">暂无图片，点击或拖拽添加</p>
           )}
@@ -489,7 +536,7 @@ function WeaponDetailContent() {
           title={editAscMat.id ? '编辑培养素材' : '添加培养素材'}>
           <SearchSelect label="材料" value={editAscMat.material_id} onChange={v => setEditAscMat({ ...editAscMat, material_id: v ? Number(v) : '' })}
             options={allMaterials.map(m => ({ value: m.id, label: `${m.name_zh} (${MATERIAL_TYPE_ZH[m.type] || m.type})`, image: m.image }))} />
-          <FormInput label="数量" value={editAscMat.quantity} onChange={v => setEditAscMat({ ...editAscMat, quantity: v })} placeholder="例: 168" />
+          <FormInput label="单次突破数量" value={editAscMat.quantity} onChange={v => setEditAscMat({ ...editAscMat, quantity: v })} placeholder="例: 18" />
         </EditModal>
       )}
     </div>
@@ -503,6 +550,9 @@ function MaterialBadge({ material, onEdit, onDelete }) {
   const { savePage } = useNav()
   const { saveNow } = usePageMemory()
   const RARITY_COLORS = { 1: 'border-gray-500/30', 2: 'border-green-500/30', 3: 'border-blue-500/30', 4: 'border-purple-500/30', 5: 'border-amber-500/30' }
+  const single = Number(material.quantity) || 0
+  const total = Number(material.total) || 0
+  const hasTotal = total > 0 && Number.isFinite(total)
 
   function handleClick() {
     if (material.material_id) {
@@ -523,9 +573,14 @@ function MaterialBadge({ material, onEdit, onDelete }) {
         </div>
       )}
       <div className="min-w-0 flex-1">
-        <p className="text-xs font-medium text-surface-200 truncate">{material.material_name || material.material_id}</p>
-        {(material.quantity) && (
-          <p className="text-[10px] text-surface-500">数量: {material.quantity}</p>
+        <p className="text-xs font-medium text-surface-200 break-words leading-tight line-clamp-2">{material.material_name || material.material_id}</p>
+        {hasTotal && (
+          <p className="text-[10px] text-surface-500 leading-tight" title={`满级累计需要 ${total} 个`}>
+            累计: {total}
+          </p>
+        )}
+        {!hasTotal && single > 0 && (
+          <p className="text-[10px] text-surface-500">数量: {single}</p>
         )}
       </div>
       {(onEdit || onDelete) && (
@@ -542,26 +597,36 @@ function Empty({ text }) {
   return <p className="text-xs text-surface-500 py-2">{text}</p>
 }
 
-function SectionCard({ icon, title, children, onAdd }) {
+function SectionCard({ icon, title, children, onAdd, extra }) {
   const [collapsed, setCollapsed] = useState(false)
   return (
     <div className="rounded-xl border border-surface-800 bg-surface-900/50 overflow-hidden">
       <div
+        data-search-expandable
+        data-collapsed={collapsed ? '1' : '0'}
+        aria-expanded={!collapsed}
         className="flex items-center gap-2 px-5 py-3 border-b border-surface-800 cursor-pointer select-none hover:bg-surface-800/30 transition-colors"
-        onClick={() => setCollapsed(!collapsed)}
+        onClick={e => {
+          if (e.target.closest('button, a, input, select, textarea')) return
+          setCollapsed(!collapsed)
+        }}
       >
         <ChevronDown className={`w-3.5 h-3.5 text-surface-500 transition-transform ${collapsed ? '-rotate-90' : ''}`} />
         <span className="text-primary-400">{icon}</span>
         <h2 className="text-sm font-semibold flex-1">{title}</h2>
-        {onAdd && (
-          <button
-            onClick={e => { e.stopPropagation(); onAdd() }}
-            className="p-1 rounded hover:bg-surface-600 text-surface-400 hover:text-white transition-colors"
-            title="添加"
-          >
-            <Plus className="w-3.5 h-3.5" />
-          </button>
-        )}
+        <div className="flex items-center gap-1">
+          {extra}
+          {onAdd && (
+            <button
+              onClick={onAdd}
+              aria-label="添加培养素材"
+              className="p-1 rounded hover:bg-surface-600 text-surface-400 hover:text-white transition-colors"
+              title="添加"
+            >
+              <Plus className="w-3.5 h-3.5" />
+            </button>
+          )}
+        </div>
       </div>
       {!collapsed && <div className="px-5 py-4">{children}</div>}
     </div>
@@ -574,11 +639,13 @@ function GalleryTile({ filename, label, onClick }) {
   const { readImage } = useDb()
   useEffect(() => {
     let cancelled = false
-    async function load() {
+    setSrc(null)
+    setNatural({ w: 0, h: 0 })
+    if (!filename) return () => { cancelled = true }
+    ;(async () => {
       const data = await readImage(filename)
       if (!cancelled && data) setSrc(data)
-    }
-    load()
+    })()
     return () => { cancelled = true }
   }, [filename, readImage])
 
@@ -607,7 +674,7 @@ function GalleryTile({ filename, label, onClick }) {
         )}
       </div>
       <div className="p-2">
-        <p className="text-[10px] text-surface-400 text-center truncate">{label}</p>
+        <p className="text-[10px] text-surface-400 text-center break-words leading-tight line-clamp-2">{label}</p>
       </div>
     </div>
   )
@@ -619,13 +686,13 @@ function LocalImage({ filename, className = '' }) {
   const handleDrag = useImageDrag(filename)
   useEffect(() => {
     let cancelled = false
-    async function load() {
-      if (filename) {
-        const data = await readImage(filename)
-        if (!cancelled && data) setSrc(data)
-      }
-    }
-    load()
+    // 切换条目时先清掉旧图；否则新条目没有图片（或读取失败）会继续显示上一条的图。
+    setSrc(null)
+    if (!filename) return () => { cancelled = true }
+    ;(async () => {
+      const data = await readImage(filename)
+      if (!cancelled && data) setSrc(data)
+    })()
     return () => { cancelled = true }
   }, [filename, readImage])
   if (!src) return <span className="text-surface-500 text-xs">-</span>

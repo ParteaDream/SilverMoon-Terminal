@@ -18,6 +18,7 @@ import {
 } from '../utils/wishSimulator.js'
 import {
   listImportableWishes, loadWishDetail, groupWishesByPeriod, IMPORT_BANNER_TYPES, pityFromGachaArchive,
+  emptyPoolConfig,
 } from '../utils/wishSimData.js'
 import { SimButton, SimItemIcon, rarityStyle, useSimImages } from './SimulankaShared'
 
@@ -178,18 +179,25 @@ function HistoryImport({ open, onClose, roster, onApply, mode = 'period', type =
     } finally { setBusy(null) }
   }
 
-  /** 整期导入：把这期开放的全部池一次性安排上，该期没有的类型不安排 */
+  /**
+   * 整期导入：把这期开放的全部池一次性安排上，该期没有的类型不安排。
+   * 例外：**常驻祈愿始终一并导入** —— 常驻从开服到现在只有一期，不随版本轮替，
+   * 每一期导入都该把它安排上（数据库里它的 version/phase 停在最早那期）。
+   */
   const applyPeriod = async (g) => {
     setBusy(g.key)
     try {
-      const details = await Promise.all(g.wishes.map(w => loadWishDetail(query, w.id, roster)))
+      const std = rows.find(w => w.banner_type === 'standard' && !g.wishes.some(x => x.id === w.id))
+      const list = std ? [...g.wishes, std] : g.wishes
+      const details = await Promise.all(list.map(w => loadWishDetail(query, w.id, roster)))
       const merged = {}
       for (const d of details) {
         if (!d?.pools) continue
         for (const [k, v] of Object.entries(d.pools)) merged[k] = v
       }
+      const types = std && !g.types.includes('standard') ? [...g.types, 'standard'] : g.types
       onApply(merged, { version: g.version, phase: g.phase, id: g.wishes[0]?.id ?? null },
-        { scope: 'period', types: g.types })
+        { scope: 'period', types })
       onClose()
     } finally { setBusy(null) }
   }
@@ -206,7 +214,7 @@ function HistoryImport({ open, onClose, roster, onApply, mode = 'period', type =
             <h3 className="text-sm font-medium text-white">{title}</h3>
             <p className="text-[10px] text-white/45 mt-0.5">
               {isType ? '只替换该类型卡池，其余池保持不变；导入后仍可手工调整 UP 内容'
-                : '选择某一期即可把这期开放的卡池全部导入；该期没有的祈愿类型不会安排'}
+                : '选择某一期即可把这期开放的卡池全部导入；该期没有的祈愿类型不会安排（常驻祈愿始终一并导入）'}
             </p>
           </div>
           <div className="flex items-center gap-2">
@@ -249,7 +257,7 @@ function HistoryImport({ open, onClose, roster, onApply, mode = 'period', type =
                   coverFiles={g.covers.filter(Boolean).slice(0, 3)}
                   version={g.version} phase={g.phase}
                   title={g.label}
-                  meta={`${g.types.length} 类卡池`}
+                  meta={`${g.types.length} 类卡池${g.types.includes('standard') ? '' : ' ＋常驻'}`}
                   busy={busy === g.key}
                   onClick={() => applyPeriod(g)}
                 />
@@ -427,6 +435,56 @@ function ArchiveImport({ open, onClose, roster, onApply }) {
   const [loading, setLoading] = useState(false)
   const [preview, setPreview] = useState(null)
   const [error, setError] = useState('')
+  // ── 世界树账号的角色获取情况（用于判断「重复获取 → 命星/星辉」）──
+  const [wtAccounts, setWtAccounts] = useState([])
+  const [wtUid, setWtUid] = useState(null)
+  const [wtOn, setWtOn] = useState(false)
+  const [wtLoading, setWtLoading] = useState(false)
+  const [wtOwned, setWtOwned] = useState(null)   // { [localCharId]: 已获得份数 }
+  const [wtInfo, setWtInfo] = useState(null)     // { matched, total, c6 }
+
+  // 打开时拉一次世界树账号列表；多于一个账号时必须让用户挑一个
+  useEffect(() => {
+    if (!open) return
+    let cancelled = false
+    window.electronAPI?.genshinListAccounts?.()
+      .then(r => {
+        if (cancelled) return
+        const list = r?.accounts || []
+        setWtAccounts(list)
+        setWtUid(list[0]?.uid ? String(list[0].uid) : null)
+      })
+      .catch(() => { if (!cancelled) setWtAccounts([]) })
+    return () => { cancelled = true }
+  }, [open])
+
+  // 选定账号后把「角色 → 已获得份数」算出来：
+  // 份数 = 1（本体）+ actived_constellation_num（每点亮一层命座 = 多吃一份）
+  useEffect(() => {
+    if (!open || !wtOn || !wtUid || !roster) { setWtOwned(null); setWtInfo(null); return }
+    let cancelled = false
+    setWtLoading(true)
+    window.electronAPI?.genshinGetAccount?.(String(wtUid))
+      .then(r => {
+        if (cancelled) return
+        const list = r?.account?.data?.characters?.data?.list || []
+        const byName = new Map((roster.characters || []).map(c => [c.name, c]))
+        const out = {}
+        let c6 = 0
+        for (const c of list) {
+          const local = byName.get(c.name)
+          if (!local) continue
+          const cons = Number(c.actived_constellation_num) || 0
+          out[local.id] = 1 + cons
+          if (cons >= 6) c6 += 1
+        }
+        setWtOwned(out)
+        setWtInfo({ matched: Object.keys(out).length, total: list.length, c6 })
+      })
+      .catch(() => { if (!cancelled) { setWtOwned(null); setWtInfo(null) } })
+      .finally(() => { if (!cancelled) setWtLoading(false) })
+    return () => { cancelled = true }
+  }, [open, wtOn, wtUid, roster])
 
   useEffect(() => {
     if (!open) return
@@ -516,6 +574,56 @@ function ArchiveImport({ open, onClose, roster, onApply }) {
             </div>
           )}
           {error && <p className="text-[11px] text-rose-300">{error}</p>}
+
+          {/* ── 世界树：角色获取情况（判断重复获取 → 命星 / 星辉）── */}
+          <div className="rounded-lg border border-white/10 bg-black/25 p-3 space-y-2">
+            <label className="flex items-start gap-2 cursor-pointer">
+              <input type="checkbox" checked={wtOn} onChange={e => setWtOn(e.target.checked)}
+                className="accent-primary-500 mt-0.5" />
+              <span className="text-[11px] text-white/75 leading-relaxed">
+                同时导入世界树的<span className="text-white/95">角色获取情况</span>
+                <span className="block text-[10px] text-white/45">
+                  按账号里每个角色的命座层数推算「已经拿到过几份」，模拟时再抽到同名角色才能正确算成
+                  命星 / 星辉（满命后再出五星角色即无主的命星）。不导入则只按本局内的抽取计数。
+                </span>
+              </span>
+            </label>
+
+            {wtOn && (
+              wtAccounts.length === 0 ? (
+                <div className="flex items-start gap-2 px-3 py-2 rounded-lg bg-amber-500/10 border border-amber-400/25">
+                  <AlertCircle className="w-4 h-4 text-amber-300 shrink-0 mt-0.5" aria-hidden="true" />
+                  <p className="text-[11px] text-amber-100/85 leading-relaxed">
+                    世界树里还没有账号数据。先到「世界树」板块登录并同步一次，再回来导入。
+                  </p>
+                </div>
+              ) : (
+                <div className="space-y-1.5">
+                  <p className="text-[10px] text-white/45">
+                    {wtAccounts.length > 1 ? `检测到 ${wtAccounts.length} 个账号，请选择要导入哪一个：` : '将从此账号导入：'}
+                  </p>
+                  {wtAccounts.map(a => (
+                    <button key={a.uid} type="button" onClick={() => setWtUid(String(a.uid))}
+                      aria-pressed={String(a.uid) === String(wtUid)}
+                      className={`w-full flex items-center gap-3 px-3 py-2 rounded-lg border text-left transition-colors ${
+                        String(a.uid) === String(wtUid) ? 'bg-primary-500/15 border-primary-400/50' : 'bg-white/5 border-white/10 hover:bg-white/10'
+                      }`}>
+                      <span className="text-xs text-white/90 flex-1 truncate">{a.nickname || '旅行者'} · {a.uid}</span>
+                      {a.level != null && <span className="text-[10px] text-white/40">Lv.{a.level}</span>}
+                      <span className="text-[10px] text-white/40">{a.server}</span>
+                    </button>
+                  ))}
+                  {wtLoading && <p className="text-center text-[11px] text-white/40 py-2">读取角色列表…</p>}
+                  {!wtLoading && wtInfo && (
+                    <p className="text-[10px] text-white/40">
+                      已匹配 {wtInfo.matched} / {wtInfo.total} 个角色 · 其中 {wtInfo.c6} 个已满命
+                      {wtInfo.matched === 0 ? '（名单里的角色与本模拟器的角色表对不上，请检查图包/数据版本）' : ''}
+                    </p>
+                  )}
+                </div>
+              )
+            )}
+          </div>
         </div>
 
         <div className="px-4 py-2.5 border-t border-white/10 space-y-2">
@@ -527,7 +635,11 @@ function ArchiveImport({ open, onClose, roster, onApply }) {
           <div className="flex justify-end gap-2">
             <SimButton onClick={onClose}>取消</SimButton>
             <SimButton variant="primary" disabled={!preview} onClick={() => {
-              onApply({ pity: preview.pity, records: withRecords ? preview.records : [] })
+              onApply({
+                pity: preview.pity,
+                records: withRecords ? preview.records : [],
+                owned: wtOn && wtOwned ? wtOwned : undefined,
+              })
               onClose()
             }}>
               <Check className="w-3.5 h-3.5" aria-hidden="true" />导入
@@ -556,7 +668,7 @@ function PityLine({ label, p, hard, extra }) {
 // ═════════════════════════════════════════════════════════════════
 // 主配置面板
 // ═════════════════════════════════════════════════════════════════
-export default function SimulankaSetup({ roster, config, setConfig, resources, setResources, pity, setPity, onImportRecords, onStart, onBack }) {
+export default function SimulankaSetup({ roster, config, setConfig, resources, setResources, pity, setPity, owned, setOwned, onImportRecords, onStart, onBack }) {
   const [section, setSection] = useState('pools')
   const [picker, setPicker] = useState(null)   // { poolId, slot: 'up5'|'up4'|'pool5'|'pool4' }
   const [historyOpen, setHistoryOpen] = useState(false)
@@ -570,7 +682,10 @@ export default function SimulankaSetup({ roster, config, setConfig, resources, s
   const [toast, setToast] = useState('')
 
   const pots = config?.pools || {}
-  const char2On = pots.character2?.enabled !== false
+  const char2On = !!pots.character2 && pots.character2.enabled !== false
+  // 集录祈愿是可选池：pools.chronicled 为 null（整期导入时该期没开）或
+  // enabled === false 都算「不安排」。默认配置里有内容则默认安排。
+  const chronOn = !!pots.chronicled && pots.chronicled.enabled !== false
   const counts = roster?.counts || {}
 
   const showToast = useCallback((msg) => {
@@ -583,6 +698,23 @@ export default function SimulankaSetup({ roster, config, setConfig, resources, s
       ...prev,
       pools: { ...prev.pools, [poolId]: { ...prev.pools[poolId], ...patch } },
     }))
+  }, [setConfig])
+
+  /**
+   * 打开/关闭一个可选池（角色池-2 / 集录祈愿）。
+   * 关闭只写 enabled:false，不清内容 —— 重新打开时之前的安排还在，
+   * 不会因为点一下开关就把导入的整期卡池清空。
+   */
+  const setPoolEnabled = useCallback((poolId, on) => {
+    setConfig(prev => {
+      const current = prev.pools?.[poolId]
+      if (!on) {
+        if (!current) return prev
+        return { ...prev, pools: { ...prev.pools, [poolId]: { ...current, enabled: false } } }
+      }
+      const base = current || emptyPoolConfig()[poolId] || {}
+      return { ...prev, pools: { ...prev.pools, [poolId]: { ...base, enabled: true } } }
+    })
   }, [setConfig])
 
   const pickerCandidates = useMemo(() => {
@@ -617,7 +749,8 @@ export default function SimulankaSetup({ roster, config, setConfig, resources, s
   /**
    * 导入历史卡池。
    *   scope='type'   只替换选中的那一类卡池，其余保持不动
-   *   scope='period' 整期导入：把这期开放的池全部安排上，该期没有的类型则不安排（置空）
+   *   scope='period' 整期导入：把这期开放的池全部安排上，该期没有的类型则不安排
+   *                  （角色池-1/武器置空；角色池-2/集录祈愿保留内容但关闭开关）
    */
   const applyHistory = useCallback((imported, wish, opts = {}) => {
     const scope = opts.scope || 'type'
@@ -634,12 +767,25 @@ export default function SimulankaSetup({ roster, config, setConfig, resources, s
         else next.pools.character2 = { ...(next.pools.character2 || {}), enabled: false }
         if (!hasChar1) next.pools.character1 = null   // 该期没有角色池：不安排
         next.pools.weapon = imported.weapon ? { ...(next.pools.weapon || {}), ...imported.weapon } : null
-        next.pools.chronicled = imported[CHRON] ? { ...(next.pools[CHRON] || {}), ...imported[CHRON] } : null
-        next.pools.standard = imported.standard ? { ...(next.pools.standard || {}), ...imported.standard } : null
+        // 集录祈愿：该期有导入就安排上；没有导入就保持内容但关闭开关，
+        // 而不是置空 —— 这样用户仍能一键重新打开，也不会被校验强制要求填池。
+        next.pools.chronicled = imported[CHRON]
+          ? { ...(next.pools[CHRON] || emptyPoolConfig()[CHRON]), ...imported[CHRON], enabled: true }
+          : { ...(next.pools[CHRON] || emptyPoolConfig()[CHRON]), enabled: false }
+        // 常驻祈愿：拿到了就更新，没拿到也保持原样（常驻一直都在，不该被整期导入清掉）
+        next.pools.standard = imported.standard
+          ? { ...(next.pools.standard || {}), ...imported.standard, enabled: true }
+          : (next.pools.standard || null)
         void openTypes
       } else {
         for (const [k, v] of Object.entries(imported)) {
-          next.pools[k] = { ...(next.pools[k] || {}), ...v, enabled: k === 'character2' ? true : next.pools[k]?.enabled }
+          // 显式导入某一类卡池 = 用户希望安排它：角色池-2 / 集录祈愿顺手打开开关
+          const autoEnable = k === 'character2' || k === 'chronicled'
+          next.pools[k] = {
+            ...(next.pools[k] || emptyPoolConfig()[k] || {}),
+            ...v,
+            enabled: autoEnable ? true : next.pools[k]?.enabled,
+          }
         }
         if (!imported.character2 && imported.character1) {
           next.pools.character2 = { ...(next.pools.character2 || {}), enabled: false }
@@ -663,28 +809,32 @@ export default function SimulankaSetup({ roster, config, setConfig, resources, s
     showToast(`已导入北国银行 ${rec.date} 明细`)
   }, [setResources, showToast])
 
-  const applyArchive = useCallback(({ pity: p, records }) => {
+  const applyArchive = useCallback(({ pity: p, records, owned: ow }) => {
     setPity(p)
     if (records?.length) onImportRecords?.(records)
-    showToast(records?.length ? `已导入垫池状态与 ${records.length} 条历史记录` : '已导入垫池状态')
-  }, [setPity, onImportRecords, showToast])
+    if (ow) setOwned?.(ow)
+    const parts = ['已导入垫池状态']
+    if (records?.length) parts.push(`${records.length} 条历史记录`)
+    if (ow) parts.push(`${Object.keys(ow).length} 个角色的获取情况`)
+    showToast(parts.join('、'))
+  }, [setPity, onImportRecords, setOwned, showToast])
 
-  // 「不安排」的池（整期导入时该期没开放的类型，config.pools[id] 为 null）不参与校验，
-  // 否则导入一个没有集录祈愿的时段后会永远无法开始模拟。
+  // 「不安排」的池不参与校验：整期导入时该期没开放的类型会是 null 或 enabled:false
+  //（集录祈愿默认也允许关闭），否则导入一个没有集录祈愿的时段会被永久卡住。
   const valid = useMemo(() => {
-    const arranged = POOL_IDS.filter(id => pots[id])
-    const ok1 = !pots.character1 || (pots.character1.up5 || []).length > 0
+    const arranged = POOL_IDS.filter(id => pots[id] && pots[id].enabled !== false)
+    const ok1 = !pots.character1 || pots.character1.enabled === false || (pots.character1.up5 || []).length > 0
     const ok2 = !char2On || (pots.character2?.up5 || []).length > 0
-    const ok3 = !pots.weapon || (pots.weapon.up5 || []).length > 0
-    const ok4 = !pots.chronicled || (pots.chronicled.pool5 || []).length > 0
+    const ok3 = !pots.weapon || pots.weapon.enabled === false || (pots.weapon.up5 || []).length > 0
+    const ok4 = !chronOn || (pots.chronicled?.pool5 || []).length > 0
     const missing = []
     if (!ok1) missing.push('「角色活动祈愿」需要指定 1 名五星 UP 角色')
     if (!ok2) missing.push('「角色活动祈愿-2」需要指定 1 名五星 UP 角色（或关闭该池）')
     if (!ok3) missing.push('「武器活动祈愿」需要指定至少 1 把五星 UP 武器')
-    if (!ok4) missing.push('「集录祈愿」需要指定至少 1 件池内五星物品')
+    if (!ok4) missing.push('「集录祈愿」需要指定至少 1 件池内五星物品（或关闭该池）')
     if (arranged.length === 0) missing.push('至少要安排一个卡池')
     return { ok1, ok2, ok3, ok4, missing, all: missing.length === 0 }
-  }, [pots, char2On])
+  }, [pots, char2On, chronOn])
 
   return (
     <div className="h-full flex flex-col bg-surface-950">
@@ -723,7 +873,8 @@ export default function SimulankaSetup({ roster, config, setConfig, resources, s
               <div className="min-w-0">
                 <div className="text-xs text-white/85">按版本整期导入</div>
                 <div className="text-[10px] text-white/45">
-                  选择某一期即可同时安排这期的角色/武器/集录/常驻卡池；该期没有的祈愿类型不会被安排
+                  选择某一期即可同时安排这期的角色/武器/集录卡池；该期没有的类型不会被安排，
+                  常驻祈愿则始终一并导入（常驻一直只有一期，不随版本变）
                 </div>
               </div>
               <SimButton variant="primary" className="ml-auto shrink-0"
@@ -746,7 +897,7 @@ export default function SimulankaSetup({ roster, config, setConfig, resources, s
               <div className="flex items-center gap-2 px-3 py-2 rounded-lg bg-white/5 border border-white/10">
                 <label className="flex items-center gap-2 text-xs text-white/75 cursor-pointer">
                   <input type="checkbox" checked={char2On} className="accent-primary-500"
-                    onChange={e => patchPool('character2', { enabled: e.target.checked })} />
+                    onChange={e => setPoolEnabled('character2', e.target.checked)} />
                   安排「角色活动祈愿-2」
                 </label>
                 <span className="text-[10px] text-white/40">两个角色池共享保底与捕获明光连保（与原版一致）</span>
@@ -761,19 +912,41 @@ export default function SimulankaSetup({ roster, config, setConfig, resources, s
               { id: 'weapon', icon: Swords, label: '武器活动祈愿', t: 'weapon-event' },
               { id: 'chronicled', icon: Sparkles, label: '集录祈愿', t: 'chronicled' },
               { id: 'standard', icon: Star, label: '常驻祈愿', t: 'standard' },
-            ].map(({ id, icon: Icon, label, t }) => (
-              <div key={id} className="rounded-xl border border-white/10 bg-white/5 p-2 space-y-2">
-                <div className="flex items-center gap-2 px-1">
-                  <Icon className="w-3.5 h-3.5 text-white/50" aria-hidden="true" />
-                  <span className="text-[11px] text-white/60">{label}</span>
-                  <SimButton className="ml-auto shrink-0" onClick={() => openHistory('type', t)}>
-                    <FolderInput className="w-3.5 h-3.5" aria-hidden="true" />导入历史卡池
-                  </SimButton>
+            ].map(({ id, icon: Icon, label, t }) => {
+              const isChron = id === 'chronicled'
+              return (
+                <div key={id} className="rounded-xl border border-white/10 bg-white/5 p-2 space-y-2">
+                  <div className="flex items-center gap-2 px-1">
+                    <Icon className="w-3.5 h-3.5 text-white/50" aria-hidden="true" />
+                    <span className="text-[11px] text-white/60">{label}</span>
+                    {isChron && (
+                      <label className="flex items-center gap-1.5 ml-1 text-[10px] text-white/65 cursor-pointer select-none">
+                        <input
+                          type="checkbox"
+                          checked={chronOn}
+                          aria-label="安排集录祈愿"
+                          className="accent-primary-500"
+                          onChange={e => setPoolEnabled('chronicled', e.target.checked)}
+                        />
+                        安排此池
+                      </label>
+                    )}
+                    <SimButton className="ml-auto shrink-0" onClick={() => openHistory('type', t)}>
+                      <FolderInput className="w-3.5 h-3.5" aria-hidden="true" />导入历史卡池
+                    </SimButton>
+                  </div>
+                  {isChron && !chronOn ? (
+                    <div className="px-3 py-2 rounded-lg bg-black/20 border border-white/5 text-[10px] text-white/35 leading-relaxed">
+                      未安排集录祈愿：本次模拟不会出现这个卡池。需要时打开上方「安排此池」即可，
+                      之前选好的池内内容仍然保留。
+                    </div>
+                  ) : (
+                    <PoolRow id={id} icon={Icon} pools={pots} imgMap={imgMap}
+                      onPick={setPicker} onPatch={patchPool} roster={roster} />
+                  )}
                 </div>
-                <PoolRow id={id} icon={Icon} pools={pots} imgMap={imgMap}
-                  onPick={setPicker} onPatch={patchPool} roster={roster} />
-              </div>
-            ))}
+              )
+            })}
           </div>
         )}
 
@@ -821,6 +994,15 @@ export default function SimulankaSetup({ roster, config, setConfig, resources, s
                 <RefreshCw className="w-3.5 h-3.5" aria-hidden="true" />导入垫池
               </SimButton>
             </div>
+            {owned && Object.keys(owned).length > 0 && (
+              <div className="flex items-center gap-2 px-3 py-2 rounded-lg border border-primary-400/30 bg-primary-500/10">
+                <Users className="w-3.5 h-3.5 text-primary-200 shrink-0" aria-hidden="true" />
+                <span className="text-[11px] text-primary-100/90 flex-1">
+                  已导入 {Object.keys(owned).length} 个角色的获取情况：重复角色会按已有的命座层数继续计数（满命后出五星角色转化无主的命星）
+                </span>
+                <SimButton size="sm" onClick={() => setOwned?.({})}>清除</SimButton>
+              </div>
+            )}
             <div className="grid grid-cols-2 gap-3">
               <PityEditor label="角色池（含角色池-2）" hard={90} value={pity.character}
                 onChange={v => setPity(p => ({ ...p, character: { ...p.character, ...v } }))}
@@ -912,6 +1094,7 @@ function PoolRow({ id, icon: Icon, pools, imgMap, onPick, onPatch, roster }) {
           <div className="px-2 py-1.5 rounded bg-black/25">常驻四星武器 <span className="text-white/85 tabular-nums">{roster?.counts?.weapons4 ?? 0}</span> 把</div>
         </div>
         <p className="text-[10px] text-white/35 mt-2">三星武器 {roster?.counts?.weapons3 ?? 0} 把，全池共用</p>
+        <p className="text-[10px] text-white/35 mt-1">御三家（安柏 / 凯亚 / 丽莎）只在常驻池出，角色活动祈愿与武器活动祈愿抽不到</p>
       </div>
     )
   }

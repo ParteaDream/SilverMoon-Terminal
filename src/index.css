@@ -283,7 +283,8 @@ html, body, #root {
 }
 
 body {
-  font-family: 'Genshin Impact', 'Inter', system-ui, -apple-system, sans-serif;
+  /* 不依赖外网字体：优先随包字体，其次各平台系统 UI 字体（中文落到苹方 / 微软雅黑）。 */
+  font-family: 'Genshin Impact', system-ui, -apple-system, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'Noto Sans CJK SC', sans-serif;
   background: var(--color-bg);
   color: var(--color-text);
   -webkit-font-smoothing: antialiased;
@@ -328,6 +329,17 @@ body {
    所以用页面容器末尾的伪元素补出一块空白。高度由 useDevToolbarReserve 测量后给出：
    会滚动的页面 64px（工具栏 40 + 呼吸 24），满高页面不滚动则保持 0（否则会凭空
    多出一条滚动条）。 */
+/* 旅记阅读页自己就是滚动容器（h-full overflow-y-auto），<main> 不滚动，
+   useDevToolbarReserve 测不到预留；这里直接让「步骤目录」和浮动回顶避开工具栏：
+   目录高度减掉标题栏 + 上间距 + 工具栏，浮动按钮整体抬高到工具栏之上。 */
+main.dev-reserve-bottom [data-quest-aside] {
+  max-height: calc(100dvh - 6.5rem);
+}
+
+main.dev-reserve-bottom [data-quest-backtop] {
+  bottom: 3.75rem;
+}
+
 main.dev-reserve-bottom > [data-page-host]::after {
   content: '';
   display: block;
@@ -379,6 +391,20 @@ button:where(:not([class*="hover:"])):hover:not(:disabled) {
 .skill-table-scroll::-webkit-scrollbar-thumb:hover {
   background: rgb(var(--color-1) / 0.8);
 }
+
+/* border-collapse 下 sticky 首列的左边框不会由单元格绘制，横向滚动时
+   下层内容会从最左侧 1px 接缝透出来。用与单元格同色的伪元素盖住接缝。 */
+.skill-table-scroll thead th.sticky::before,
+.skill-table-scroll tbody td.sticky::before {
+  content: '';
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: -4px;
+  width: 4px;
+  background: inherit;
+  pointer-events: none;
+}
 .betamemo-scroll::-webkit-scrollbar-track {
   background: rgba(255, 255, 255, 0.03);
   border-radius: 4px;
@@ -411,6 +437,18 @@ button:where(:not([class*="hover:"])):hover:not(:disabled) {
 *:focus-visible {
   outline: var(--focus-ring-width) solid var(--focus-ring-color);
   outline-offset: var(--focus-ring-offset);
+}
+/* 角色语音搜索框：焦点只把描边提亮到主题色，不画浏览器焦点框 */
+[data-voice-search-field]:focus {
+  border-color: var(--voice-accent, currentColor);
+}
+
+/* 文本输入框不画浏览器焦点框：银月终端是桌面应用，不是网页。
+   光标 + 作者自己写的 focus:border / focus-within 描边已经足够表达焦点；
+   按钮、链接、select 的键盘焦点环保留。这里特异性高于 *:focus-visible 才盖得住。 */
+input:not([type='range']):not([type='checkbox']):not([type='radio']):not([type='file']):not([type='color']):focus-visible,
+textarea:focus-visible {
+  outline: none;
 }
 /* 键盘 roving 活动项视觉态（区别于键盘焦点，供网格/菜单活动项使用） */
 .roving-active {
@@ -498,19 +536,76 @@ body.cursor-ring-on main :focus-visible {
   18%  { opacity: 0.9; }
   100% { transform: translateX(640px) rotate(12deg); opacity: 0; }
 }
-/* 希穆兰卡 · 四/五星揭示（两层叠放，只动 opacity —— drop-shadow 逐帧重算会掉帧）：
-   simulankaSilhouette：黑色剪影层，边缘带稀有度色光辉，先亮起再淡出
-   simulankaRekindle   ：原图层，剪影亮到顶点时开始点亮 */
-@keyframes simulankaSilhouette {
-  0%   { opacity: 0; }
-  18%  { opacity: 1; }
-  62%  { opacity: 1; }
-  100% { opacity: 0; }
+
+/* ── 希穆兰卡 · 逐件展示：剪影「拍」到桌面 → 让位给原图 ──
+   时间轴以 T_IGNITE 为总长，46% 处即「落地」，SimulankaWishFx 的 T_LAND 与之对齐：
+     simulankaNudge    ：承载位移的整层，「落地」后向右挪一点（百分比 = 自身宽度，
+                         因为该层铺满整个展示区，窄窗下位移会等比缩小）
+     simulankaSlam     ：剪影从「脸前（大、虚）」被拍到「桌上（小、实）」，
+                         62% 起淡出，把画面交给原图
+     simulankaRekindle ：原图在剪影落定时接手淡入（与 Nudge 同步，故两层不会错位重影）
+   三层都只动 opacity / transform —— drop-shadow 逐帧重算会掉帧。 */
+@keyframes simulankaNudge {
+  0%, 46% { transform: translateX(0); }
+  100%    { transform: translateX(4.2%); }
+}
+@keyframes simulankaSlam {
+  0%   { opacity: 0;    transform: scale(1.52); }
+  14%  { opacity: 0.5;  transform: scale(1.36); }
+  46%  { opacity: 1;    transform: scale(1); }
+  53%  { opacity: 1;    transform: scale(1.035); }
+  62%  { opacity: 1;    transform: scale(1); }
+  76%  { opacity: 0;    transform: scale(1); }
+  100% { opacity: 0;    transform: scale(1); }
 }
 @keyframes simulankaRekindle {
-  0%   { opacity: 0; }
-  55%  { opacity: 0; }
-  100% { opacity: 1; }
+  0%, 46% { opacity: 0; }
+  100%    { opacity: 1; }
+}
+/* 名称从左侧推入（落地那一刻起） */
+@keyframes simulankaNameIn {
+  0%   { opacity: 0; transform: translate(-16px, -50%); }
+  100% { opacity: 1; transform: translate(0, -50%); }
+}
+/* 星级：一颗颗「拍」出来（从大到小 + 轻微回弹，与剪影落地同一种手感） */
+@keyframes simulankaStarPop {
+  0%   { opacity: 0; transform: scale(2.3) rotate(-16deg); }
+  55%  { opacity: 1; transform: scale(0.84) rotate(5deg); }
+  78%  { transform: scale(1.1) rotate(-2deg); }
+  100% { opacity: 1; transform: scale(1) rotate(0deg); }
+}
+/* 右侧「额外获得」逐条推入 */
+@keyframes simulankaExtraIn {
+  0%   { opacity: 0; transform: translateX(22px); }
+  100% { opacity: 1; transform: translateX(0); }
+}
+/* 罗列长条悬停时补出的名称 */
+@keyframes simulankaHoverIn {
+  0%   { opacity: 0; transform: translate(-50%, -4px); }
+  100% { opacity: 1; transform: translate(-50%, 0); }
+}
+
+/* ── 希穆兰卡 · 落地那一刻的一次性稀有度强光（播完即灭，不常驻）── */
+@keyframes simulankaFlash {
+  0%   { opacity: 0;    transform: scale(0.32); }
+  16%  { opacity: 0.9;  }
+  100% { opacity: 0;    transform: scale(1.16); }
+}
+@keyframes simulankaRing {
+  0%   { opacity: 0;    transform: scale(0.28); }
+  12%  { opacity: 0.85; }
+  100% { opacity: 0;    transform: scale(1.5); }
+}
+@keyframes simulankaRays {
+  0%   { opacity: 0;    transform: scale(0.72) rotate(-5deg); }
+  14%  { opacity: 0.72; }
+  100% { opacity: 0;    transform: scale(1.12) rotate(4deg); }
+}
+/* 星屑：方向由内联的 --dx / --dy 给出 */
+@keyframes simulankaSpark {
+  0%   { opacity: 0;   transform: translate(0, 0) scale(0.4); }
+  12%  { opacity: 0.95; }
+  100% { opacity: 0;   transform: translate(var(--dx, 0), var(--dy, 0)) scale(1); }
 }
 
 .animate-fade-in { animation: fadeIn 0.2s ease-out; }
@@ -603,4 +698,2435 @@ img[src^="data:image/"]:not(.no-fade-in) {
   position: absolute;
   pointer-events: none;
   z-index: 0;
+}
+
+/* ═══════════════════════════════════════════════════════════════════
+   角色卡液态玻璃（设置 → 外观 → 液态玻璃）
+   ───────────────────────────────────────────────────────────────────
+   默认开启，固定标准观感；不再提供通透性 / 强度调节。
+   已删除：背景光晕 / 边缘折射 / 指针高光 / 信息条压住立绘 / 光晕流动。
+   ⚠️ 卡片没有 backdrop-filter：背后是统一的页面底色，模糊它没有视觉收益。
+   玻璃观感由四层合成：半透明元素色底 + 白霜 / 内缘高光 / 色散 + 颗粒 + 信息条玻璃。
+   ═══════════════════════════════════════════════════════════════════ */
+
+/* 霜面颗粒（只有网格上这一份图；卡片通过继承拿）。 */
+.lg-grid {
+  --lg-grain-img: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='160' height='160'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='0.85' numOctaves='3' stitchTiles='stitch'/%3E%3CfeColorMatrix type='saturate' values='0'/%3E%3C/filter%3E%3Crect width='160' height='160' filter='url(%23n)' opacity='0.4'/%3E%3C/svg%3E");
+  --lg-tint: 0.037;
+  --lg-base-top: 0.63;
+  --lg-base-mid: 0.50;
+  --lg-base-bot: 0.68;
+  --lg-bar-alpha: 0.50;
+  --lg-rim-top: 0.57;
+  --lg-rim-bottom: 0.21;
+  --lg-disp: 0.59;
+  --lg-grain: 0.07;
+}
+
+/* 玻璃卡本体：白霜 + 外投影。没有滤镜。 */
+.lg-card {
+  background-color: rgb(255 255 255 / var(--lg-tint, 0.037));
+  box-shadow: 0 14px 34px -14px rgb(0 0 0 / 0.85);
+}
+
+/* 内缘高光：::after 画在子元素之上（inset box-shadow 画在背景层，会被立绘整块盖住）。 */
+.lg-card::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  pointer-events: none;
+  z-index: 3;
+  box-shadow:
+    inset 0 1.5px 0 rgb(255 255 255 / var(--lg-rim-top)),
+    inset 1px 0 0 rgb(255 255 255 / calc(var(--lg-rim-top) * 0.38)),
+    inset -1px 0 0 rgb(255 255 255 / calc(var(--lg-rim-top) * 0.28)),
+    inset 0 -1.5px 0 rgb(255 255 255 / var(--lg-rim-bottom));
+}
+/* 色散描边：左右两道极淡的青 / 品红，顶缘再压一点青色。 */
+.lg-card[data-lg-disp='on']::after {
+  box-shadow:
+    inset 0 1.5px 0 rgb(255 255 255 / var(--lg-rim-top)),
+    inset 0 -1.5px 0 rgb(255 255 255 / var(--lg-rim-bottom)),
+    inset 1.5px 0 0 rgb(130 225 255 / calc(var(--lg-disp) * 0.55)),
+    inset -1.5px 0 0 rgb(255 135 205 / calc(var(--lg-disp) * 0.45)),
+    inset 0 1.5px 0 rgb(130 225 255 / calc(var(--lg-disp) * 0.22));
+}
+
+/* 颗粒（霜面质感）：微微的噪点，让玻璃不像是「一层纯色滤镜」 */
+.lg-grain {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  z-index: 2;
+  background-image: var(--lg-grain-img, none);
+  background-size: 160px 160px;
+  opacity: var(--lg-grain, 0.07);
+}
+
+/* ── 立绘区的玻璃底 ────────────────────────────────────────────── */
+/* 两层：元素色（固定浓度递减，原色由 JS 以 --tc-art-rgb 给）+ 压暗底。 */
+.lg-art-base {
+  background-image:
+    linear-gradient(to bottom,
+      rgb(var(--tc-art-rgb, 71 85 105) / 0.34),
+      rgb(var(--tc-art-rgb, 71 85 105) / 0.22) 46%,
+      rgb(var(--tc-art-rgb, 71 85 105) / 0.13)),
+    linear-gradient(to bottom,
+      rgb(var(--surface-800) / var(--lg-base-top, 0.63)),
+      rgb(var(--surface-900) / var(--lg-base-mid, 0.50)) 46%,
+      rgb(var(--surface-950) / var(--lg-base-bot, 0.68)));
+}
+
+/* ── 信息条玻璃 ────────────────────────────────────────────────── */
+/* 底色仍是「元素色压暗后的实色」，只是变成半透明 + 顶部更透；
+   文字颜色沿用原来的明暗判定。**不挂 backdrop-filter**（压立绘选项已删除）。 */
+.lg-bar[data-lg-bar='on'] {
+  --lg-bar-a1: calc(var(--lg-bar-alpha) * 0.74);
+  --lg-bar-a2: var(--lg-bar-alpha);
+  background:
+    linear-gradient(to bottom,
+      rgb(0 0 0 / 0.16), rgb(0 0 0 / 0.03) 58%, rgb(0 0 0 / 0.10)),
+    linear-gradient(to bottom,
+      rgb(var(--lg-bar-color, 30 41 59) / var(--lg-bar-a1)),
+      rgb(var(--lg-bar-color, 30 41 59) / var(--lg-bar-a2)));
+  box-shadow: inset 0 1.5px 0 rgb(255 255 255 / calc(var(--lg-rim-top) * 0.9));
+}
+/* 万一层叠错位：底部信息条永远压在立绘之上 */
+.lg-bar {
+  position: relative;
+  z-index: 2;
+}
+
+/* ═══════════════════════════════════════════════════════════════════
+   卡片 Q弹（默认体验，不依赖液态玻璃）
+   ───────────────────────────────────────────────────────────────────
+   悬停/按住的位移量用带回弹的缓动（cubic-bezier 第二段 y>1 = 冲过头再弹回来）。
+   按下 120ms 快进、松手由 420ms 的回弹曲线弹回，所以"压下去"和"弹回来"手感不同。
+   ⚠️ 这一段曾被误删过（清理重复块时连正本一起删了）：卡片上的 hover 弹起 / 按住压下
+      靠的就是它，没了之后卡片会变成"点下去毫无反馈"。
+   ═══════════════════════════════════════════════════════════════════ */
+
+.card-spring {
+  transition:
+    transform 420ms cubic-bezier(0.34, 1.56, 0.64, 1),
+    box-shadow 420ms cubic-bezier(0.34, 1.56, 0.64, 1),
+    border-color 200ms ease;
+}
+/* 悬停弹起：抬 4px + 放大 2.5%，由回弹曲线带过去（会冲过头一点再落回）。
+   z-index 必须抬：放大后的卡片要压住邻居，不然边缘被下一张盖住。
+   缩放刻意只做 2.5%：幅度越大，每帧重栅格化的开销越明显。 */
+.card-spring:hover {
+  z-index: 2;
+  transform: translateY(-4px) scale(1.025);
+  box-shadow: 0 26px 48px -18px rgb(0 0 0 / 0.92);
+}
+/* 按住：受力压下去 —— 立刻（120ms）缩到 0.965 并收紧投影，松手弹回悬停态 */
+.card-spring:active {
+  transform: translateY(-1px) scale(0.965);
+  box-shadow: 0 10px 20px -10px rgb(0 0 0 / 0.9);
+  transition-duration: 120ms, 120ms, 200ms, 300ms, 300ms;
+}
+
+/* ═══════════════════════════════════════════════════════════════════
+   打开动画（默认体验）：点卡片 → 从卡片往外"开一扇窗"，露出详情页
+   ───────────────────────────────────────────────────────────────────
+   click up 时浮层盖住被点的卡片；列表页整体复制到 .co-backdrop 垫在下面
+   （z-49，低于窗口的 z-50），窗口还没铺满时，没被盖到的角色卡保持可见，
+   不会因为路由切到详情页就整片消失。窗口铺满、进入淡出后再撤掉背景层。
+   之后只有一层 .co-clip：铺满视口，用 clip-path 裁出一个矩形；
+   矩形从"被点卡片那一格"长大到"整个视口"——卡片的位置是窗口的起点。
+   ⚠️ 别把浮层做成"带 transform 的盒子"再去缩放它：
+      那样框的左上角会从卡片位置漂到终点位置（终点那格在卡片左上方），
+      内容会被一起拖到左上角。改用 clip-path 之后内容不需要反变换。
+   ═══════════════════════════════════════════════════════════════════ */
+/* ⚠️ 克隆体一律不许重播入场动画（详情页里的 <img> 带 animate-fade-in，克隆出来会
+   从 opacity 0 重新淡入，交棒那一帧立绘凭空消失）。 */
+.co-clip,
+.co-clip * {
+  animation: none !important;
+}
+
+/* 列表页背景克隆：路由一换列表就会卸载，这层把"刚才那页"留在窗口下面。
+   只负责看，不接事件；窗口（.co-clip）盖满它之后再移除。 */
+.co-backdrop {
+  position: fixed;
+  z-index: 49;
+  overflow: hidden;
+  pointer-events: none;
+  background: rgb(var(--surface-950));
+}
+.co-backdrop,
+.co-backdrop * {
+  animation: none !important;
+  transition: none !important;
+}
+.co-backdrop-inner {
+  position: absolute;
+  top: 0;
+  left: 0;
+  pointer-events: none;
+  transform-origin: 0 0;
+}
+
+.co-clip {
+  position: fixed;
+  inset: 0;
+  /* 与 App 的侧栏 / 开发者工具栏同处一个层叠上下文：
+     动画只压在页面内容上，系统级组件用更高的 z 保持可见、可点击。 */
+  z-index: 50;
+  overflow: hidden;
+  background: rgb(var(--surface-950));
+  pointer-events: none;
+  transition: opacity 120ms ease-out;
+}
+
+/* 开屏背景（开屏动画模式）：
+   几何由 JS 写 left/top/width/height + transform，这里只负责底色。
+   ⚠️ transform-origin 必须是 0 0：与 .co-page-inner 共用同一套从卡片到 <main> 的
+      缩放几何。内容层 .co-launch-screen 固定在 <main> 那块，不跟着做非等比缩放。 */
+.co-launch {
+  position: absolute;
+  overflow: hidden;
+  transform-origin: 0 0;
+  pointer-events: none;
+  background:
+    radial-gradient(64% 58% at 50% 40%, rgb(var(--surface-800) / 0.72), transparent 72%),
+    rgb(var(--surface-950));
+}
+/* 开屏内容层：128px logo / 名字 / 称号都是固定像素，靠外层 clip-path 随窗揭开。
+   它不参与窗的 kx/ky 缩放，所以 logo 全程是正方形（不会被 3:4 → 横屏拉成长条）。 */
+.co-launch-screen {
+  position: absolute;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 14px;
+  pointer-events: none;
+  will-change: opacity;
+}
+.co-launch-glow {
+  position: absolute;
+  left: 50%;
+  top: 50%;
+  width: min(64%, 720px);
+  aspect-ratio: 1;
+  transform: translate(-50%, -50%);
+  border-radius: 50%;
+  filter: blur(48px);
+  opacity: 0.9;
+  pointer-events: none;
+}
+.co-launch-logo {
+  position: relative;
+  width: 128px;
+  height: 128px;
+  border-radius: 30px;
+  overflow: hidden;
+  border: 1px solid rgb(255 255 255 / 0.20);
+  background: rgb(var(--surface-800));
+  box-shadow:
+    0 26px 60px -22px rgb(0 0 0 / 0.90),
+    inset 0 1px 0 rgb(255 255 255 / 0.22);
+}
+.co-launch-logo img {
+  display: block;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  /* 卡片立绘是 3:4 竖图，方形 logo 取上半部分（头/脸）而不是胸口 */
+  object-position: 50% 14%;
+}
+.co-launch-name {
+  position: relative;
+  margin: 0;
+  font-size: 20px;
+  line-height: 1.2;
+  font-weight: 600;
+  color: rgb(255 255 255 / 0.95);
+  text-shadow: 0 2px 10px rgb(0 0 0 / 0.55);
+}
+.co-launch-title {
+  position: relative;
+  margin: -8px 0 0;
+  font-size: 12px;
+  line-height: 1.3;
+  color: rgb(255 255 255 / 0.58);
+  text-shadow: 0 1px 6px rgb(0 0 0 / 0.5);
+}
+
+/* 内容插座：详情页克隆挂在这里。左上角钉在卡片左上角，按 k 放大
+   （起手 = 卡片那一格，收尾 = 终点那一格）。
+   ⚠️ will-change 推进合成层：整页 DOM 每帧重新栅格化是掉帧的大头。 */
+.co-page-inner {
+  position: absolute;
+  transform-origin: 0 0;
+  pointer-events: none;
+  will-change: transform;
+  backface-visibility: hidden;
+}
+
+/* 点一下跳过：整屏热区用语义 button */
+.co-skip {
+  position: fixed;
+  inset: 0;
+  z-index: 51;
+  border: 0;
+}
+
+/* 打开动画进行中：压掉页面自己的入场动画 ——
+   [data-page-host] 带 animate-slide-up（translateY(12px) → 0，300ms），
+   而克隆体是在动画中途取的，会把详情页"还在往下 12px"的中间态一起抄进来；
+   等浮层拆掉、真页面落定时就会看到一次上跳（用户反馈的"页面突然的位置调整"之一）。 */
+html[data-co-live='1'] [data-page-host] {
+  animation: none !important;
+}
+
+/* 实战分析弹窗：内容密集、灰色小字多，不跟随 UI 液态玻璃变透明。
+   半透明面板叠在优化器玻璃上会把底层文字透进来，长表格很难读。 */
+[data-combat-analysis-dialog] {
+  background-color: rgb(var(--surface-950)) !important;
+}
+html[data-ui-glass='on'] [data-combat-analysis-dialog] {
+  background-color: rgb(var(--surface-950)) !important;
+  backdrop-filter: none !important;
+  -webkit-backdrop-filter: none !important;
+}
+/* 弹窗内部也去掉玻璃高光/颗粒，否则密集小字会被背景纹理进一步压低对比度。 */
+html[data-ui-glass='on'] [data-combat-analysis-dialog][data-ui-glass-dialog] :is([class*='bg-surface-']) {
+  background-image: none !important;
+  backdrop-filter: none !important;
+  -webkit-backdrop-filter: none !important;
+}
+
+/* ═══════════════════════════════════════════════════════════════════
+   终端液态玻璃（OS 级）—— 自定义 → 液态玻璃
+   ───────────────────────────────────────────────────────────────────
+   生效范围：终端桌面 / Dock 栏 / 所有小程序窗口 / 资源库与右键菜单。
+   状态由 src/utils/osGlass.mjs 写在 <html> 上：
+     data-os-glass="on"            选择器开关
+     --os-glass-*                  通透性派生变量（滑杆拖一下全在这组变量上变）
+   这一层与「设置 → 外观」里的角色卡液态玻璃（.lg-*）是两套：
+   后者是卡片装饰，前者是整台终端的外观。两边可以同时开。
+   ═══════════════════════════════════════════════════════════════════ */
+
+/* 终端桌面：没有壁纸时也要有一层彩色底，玻璃才有东西可折射 */
+html[data-os-glass='on'] .os-glass-desktop {
+  background:
+    radial-gradient(120% 90% at 18% 0%, rgb(var(--primary-500) / 0.18), transparent 62%),
+    radial-gradient(90% 80% at 88% 12%, rgb(212 168 83 / 0.10), transparent 60%),
+    linear-gradient(160deg, rgb(var(--surface-900)), rgb(var(--surface-950)) 58%, #03050b);
+}
+.os-glass-ambient { display: none; }
+html[data-os-glass='on'] .os-glass-ambient {
+  display: block;
+  position: absolute;
+  inset: -14%;
+  z-index: 0;
+  pointer-events: none;
+  background:
+    radial-gradient(38% 34% at 16% 26%, rgb(var(--primary-400) / 0.42), transparent 70%),
+    radial-gradient(34% 38% at 82% 20%, rgb(236 72 153 / 0.20), transparent 70%),
+    radial-gradient(46% 44% at 54% 82%, rgb(34 211 238 / 0.18), transparent 72%),
+    radial-gradient(30% 28% at 68% 62%, rgb(var(--primary-700) / 0.34), transparent 72%);
+  /* 不加 filter: blur()：径向渐变本身已经是软边，再套一层 34px 高斯模糊只会
+     多出一整屏的离屏滤镜表面（首帧/窗口打开都要付一次），观感几乎没有差别。 */
+  opacity: 0.9;
+  animation: osGlassFloat 28s ease-in-out infinite alternate;
+  will-change: transform;
+}
+/* 有壁纸时环境光晕只轻轻补色，别把用户自己的壁纸洗掉 */
+html[data-os-glass='on'] .os-glass-ambient[data-os-ambient='subtle'] {
+  opacity: 0.34;
+}
+@keyframes osGlassFloat {
+  0% { transform: translate3d(-1.2%, -0.8%, 0) scale(1.02) rotate(-0.6deg); }
+  50% { transform: translate3d(1.4%, 1.1%, 0) scale(1.06) rotate(0.5deg); }
+  100% { transform: translate3d(-0.6%, 1.6%, 0) scale(1.03) rotate(-0.3deg); }
+}
+html[data-os-glass='on'] .os-glass-wallpaper-scrim {
+  background: rgb(0 0 0 / calc(0.16 + var(--os-glass-veil))) !important;
+}
+
+/* ── 桌面图标：玻璃化 + 去色化 ───────────────────────────────────────
+   刻意**不用 backdrop-filter**：桌面图标是「几十个 64×64 小面 + 几十个文字胶囊」
+   的高密度层，每个都开独立模糊表面。实测（1440×960、7 个图标）滚动 4000 行列表时
+   p95 帧时间 25.2ms / 均值 19.2ms；摘掉这些滤镜后回到 16.7ms / 9.0ms。
+   玻璃感改由「半透明深色底 + 白色斜向高光 + 内缘亮线」合成 —— 没有真实折射，
+   但图标底本来就该是均匀的玻璃片，观感差别只在背景极花时。
+   去色化：覆盖 app.color 的彩色渐变（background-image），并把字形统一成霜白；
+   选中环（ring）与 hover 缩放仍由 Tailwind 提供，不受影响。 */
+html[data-os-glass='on'] [data-app-icon-tile] {
+  position: relative;
+  background-image:
+    linear-gradient(145deg, rgb(255 255 255 / calc(var(--os-glass-spec) * 0.85)), transparent 46%),
+    linear-gradient(330deg, rgb(255 255 255 / calc(var(--os-glass-spec) * 0.28)), transparent 58%) !important;
+  background-color: rgb(var(--surface-950) / min(0.62, calc(var(--os-glass-alpha) + 0.18))) !important;
+  color: rgb(255 255 255 / 0.88) !important;
+  backdrop-filter: none !important;
+  -webkit-backdrop-filter: none !important;
+}
+html[data-os-glass='on'] [data-app-icon-tile] > svg,
+html[data-os-glass='on'] [data-app-icon-tile] > span {
+  color: rgb(255 255 255 / 0.88) !important;
+}
+/* 有色玻璃：只给**本来就有 App 颜色**的图标恢复渐变（约 22% 可见度）；
+   没有 data-app-icon-gradient 的系统工具 / 未运行图标保持中性玻璃，不硬加颜色。
+   上面盖一层 surface 膜 + 原来的白色高光。 */
+html[data-os-glass='on'][data-os-glass-colored='on'] [data-app-icon-tile][data-app-icon-gradient='1'] {
+  background-image:
+    linear-gradient(145deg, rgb(255 255 255 / calc(var(--os-glass-spec) * 0.85)), transparent 46%),
+    linear-gradient(330deg, rgb(255 255 255 / calc(var(--os-glass-spec) * 0.28)), transparent 58%),
+    linear-gradient(rgb(var(--surface-950) / 0.78), rgb(var(--surface-950) / 0.78)),
+    linear-gradient(to bottom right,
+      var(--tw-gradient-from),
+      var(--tw-gradient-to)) !important;
+}
+html[data-os-glass='on'] [data-app-icon-tile]::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  z-index: 1;
+  border-radius: inherit;
+  pointer-events: none;
+  box-shadow:
+    inset 0 1px 0 rgb(255 255 255 / calc(var(--os-glass-rim) * 1.15)),
+    inset 0 -1px 0 rgb(0 0 0 / 0.22),
+    inset 0 0 0 1px rgb(255 255 255 / calc(var(--os-glass-border) * 0.55));
+}
+html[data-os-glass='on'] [data-app-icon-tile]:hover {
+  background-color: rgb(var(--surface-950) / min(0.72, calc(var(--os-glass-alpha) + 0.28))) !important;
+}
+
+/* ── iOS 桌面编辑模式：图标缓慢摆动，每个图标按 id 错开速度与相位 ── */
+@keyframes desktop-icon-jiggle {
+  0% { transform: rotate(-1.5deg); }
+  100% { transform: rotate(1.5deg); }
+}
+.desktop-icon-jiggle {
+  animation: desktop-icon-jiggle 0.44s ease-in-out infinite alternate;
+  transform-origin: 50% 28%;
+  will-change: transform;
+}
+@media (prefers-reduced-motion: reduce) {
+  .desktop-icon-jiggle { animation: none; }
+}
+
+/* ── 桌面图标文字：一层薄玻璃胶囊，避免压在花壁纸上看不清 ──
+   同样去掉每标签一层的 backdrop-filter（这是实测里最贵的单层，见上）；改用
+   更实一点的半透明底 + text-shadow 保证可读性。 */
+html[data-os-glass='on'] .os-glass-desktop-label {
+  background: rgb(var(--surface-950) / min(0.72, calc(0.30 + var(--os-glass-app-alpha) * 0.5)));
+  border: 1px solid rgb(255 255 255 / calc(var(--os-glass-border) * 0.7));
+  box-shadow: inset 0 1px 0 rgb(255 255 255 / calc(var(--os-glass-rim) * 0.55));
+  text-shadow: 0 1px 2px rgb(0 0 0 / 0.65);
+  transition: background-color 160ms ease, border-color 160ms ease;
+}
+html[data-os-glass='on'] .group:hover .os-glass-desktop-label {
+  background: rgb(255 255 255 / 0.14);
+  border-color: rgb(255 255 255 / 0.24);
+}
+
+/* ── Dock：比窗口更薄、更亮；顶部一道镜面反光（::before）── */
+html[data-os-glass='on'] .os-glass-dock {
+  position: relative;
+  isolation: isolate;
+  background:
+    linear-gradient(180deg, rgb(255 255 255 / calc(var(--os-glass-spec) * 0.52)), transparent 44%),
+    linear-gradient(155deg, rgb(var(--primary-400) / calc(var(--os-glass-tint) * 1.05)), rgb(var(--primary-500) / calc(var(--os-glass-tint) * 0.55))),
+    rgb(var(--surface-800) / var(--os-glass-dock-alpha)) !important;
+  backdrop-filter: blur(var(--os-glass-blur-dock)) saturate(var(--os-glass-sat)) !important;
+  -webkit-backdrop-filter: blur(var(--os-glass-blur-dock)) saturate(var(--os-glass-sat)) !important;
+  border-color: rgb(255 255 255 / var(--os-glass-border)) !important;
+  box-shadow:
+    inset 0 1px 0 rgb(255 255 255 / var(--os-glass-rim)),
+    inset 0 -1px 0 rgb(0 0 0 / 0.35),
+    inset 0 0 0 1px rgb(125 211 252 / calc(var(--os-glass-border) * 0.50)),
+    inset 0 0 0 2px rgb(244 114 182 / calc(var(--os-glass-border) * 0.28)),
+    0 24px 60px -18px rgb(0 0 0 / var(--os-glass-shadow)),
+    0 0 0 1px rgb(0 0 0 / 0.18) !important;
+}
+html[data-os-glass='on'] .os-glass-dock::before {
+  content: '';
+  position: absolute;
+  inset: 0;
+  z-index: 0;
+  border-radius: inherit;
+  pointer-events: none;
+  background:
+    linear-gradient(112deg,
+      rgb(255 255 255 / calc(var(--os-glass-spec) * 0.85)) 0%,
+      rgb(255 255 255 / 0) 34%,
+      rgb(255 255 255 / 0) 68%,
+      rgb(255 255 255 / calc(var(--os-glass-spec) * 0.30)) 100%);
+  mix-blend-mode: screen;
+}
+html[data-os-glass='on'] .os-glass-dock > * {
+  position: relative;
+  z-index: 1;
+}
+/* Dock 图标不再各自开 backdrop-filter：Dock 本身已经有一层整条栏的磨砂，
+   图标再模糊一次在视觉上看不出来（图标底是半透明的），却让每个图标都多一层
+   采样表面。玻璃质感交给 [data-app-icon-tile] 的高光与内缘亮线。 */
+
+/* ── 小浮层：Dock 提示、右键菜单、资源库 ── */
+html[data-os-glass='on'] .os-glass-tooltip {
+  background: rgb(var(--surface-900) / var(--os-glass-panel-alpha)) !important;
+  backdrop-filter: blur(14px) saturate(165%) !important;
+  -webkit-backdrop-filter: blur(14px) saturate(165%) !important;
+  border-color: rgb(255 255 255 / var(--os-glass-border)) !important;
+}
+html[data-os-glass='on'] .os-glass-panel {
+  background:
+    linear-gradient(180deg, rgb(255 255 255 / calc(var(--os-glass-spec) * 0.32)), transparent 38%),
+    linear-gradient(150deg, rgb(var(--primary-400) / var(--os-glass-tint)), rgb(var(--primary-500) / calc(var(--os-glass-tint) * 0.55))),
+    rgb(var(--surface-900) / var(--os-glass-panel-alpha)) !important;
+  backdrop-filter: blur(calc(var(--os-glass-blur) * 0.8)) saturate(var(--os-glass-sat)) !important;
+  -webkit-backdrop-filter: blur(calc(var(--os-glass-blur) * 0.8)) saturate(var(--os-glass-sat)) !important;
+  border-color: rgb(255 255 255 / var(--os-glass-border)) !important;
+  box-shadow:
+    inset 0 1px 0 rgb(255 255 255 / var(--os-glass-rim)),
+    0 24px 56px -18px rgb(0 0 0 / var(--os-glass-shadow)) !important;
+}
+
+/* ── 所有小程序窗口：窗框 / 标题栏 / 内容区三层 ── */
+html[data-os-glass='on'] [data-os-glass-frame] {
+  background:
+    linear-gradient(180deg, rgb(255 255 255 / calc(var(--os-glass-spec) * 0.48)), transparent 28%),
+    linear-gradient(155deg, rgb(var(--primary-400) / var(--os-glass-tint)), rgb(var(--primary-500) / calc(var(--os-glass-tint) * 0.55))),
+    rgb(var(--surface-900) / var(--os-glass-alpha)) !important;
+  backdrop-filter: blur(var(--os-glass-blur)) saturate(var(--os-glass-sat)) !important;
+  -webkit-backdrop-filter: blur(var(--os-glass-blur)) saturate(var(--os-glass-sat)) !important;
+  border-color: rgb(255 255 255 / var(--os-glass-border)) !important;
+  box-shadow:
+    inset 0 1px 0 rgb(255 255 255 / var(--os-glass-rim)),
+    inset 0 0 0 1px rgb(255 255 255 / calc(var(--os-glass-border) * 0.55)),
+    /* 极淡的青/品红内缘，模拟玻璃边缘的色散 */
+    inset 0 0 0 1px rgb(125 211 252 / calc(var(--os-glass-border) * 0.55)),
+    inset 0 0 0 2px rgb(244 114 182 / calc(var(--os-glass-border) * 0.30)),
+    0 30px 80px -24px rgb(0 0 0 / var(--os-glass-shadow)) !important;
+}
+html[data-os-glass='on'] [data-os-glass-titlebar] {
+  background:
+    linear-gradient(180deg, rgb(255 255 255 / calc(var(--os-glass-spec) * 0.42)), transparent 100%),
+    linear-gradient(90deg, rgb(var(--primary-400) / var(--os-glass-tint)), rgb(var(--primary-500) / calc(var(--os-glass-tint) * 0.55))),
+    rgb(var(--surface-800) / calc(var(--os-glass-alpha) * 0.92)) !important;
+  /* 标题栏不再单独模糊：它整块压在窗框的玻璃层上，窗框那层 backdrop-filter
+     已经把壁纸糊过了；再叠一层只是多一次全宽采样（打开窗口/滚动都要付）。 */
+  backdrop-filter: none !important;
+  -webkit-backdrop-filter: none !important;
+  border-bottom-color: rgb(255 255 255 / calc(var(--os-glass-border) * 0.65)) !important;
+  text-shadow: 0 1px 2px rgb(0 0 0 / calc(var(--os-glass-t) * 0.5));
+}
+html[data-os-glass='on'] [data-os-glass-content] {
+  background:
+    linear-gradient(180deg, rgb(255 255 255 / calc(var(--os-glass-spec) * 0.10)), transparent 26%),
+    rgb(var(--surface-950) / var(--os-glass-app-alpha));
+  /* 高通透档背后是花壁纸时，浅灰辅助文字容易糊掉；随通透度加一层很淡的暗描边 */
+  text-shadow: 0 1px 2px rgb(0 0 0 / calc(var(--os-glass-t) * 0.45));
+}
+
+/* 小程序自己的「整页底色」不要再叠一层模糊：窗框已经是一整块玻璃，
+   app 根节点（相册的 h-full / 带图的欢迎页）再开 backdrop-blur 等于把壁纸
+   模糊两次，视觉上看不出，却多出一层全窗口大小的采样表面。 */
+html[data-os-glass='on'] [data-os-glass-content] > [class*='backdrop-blur'] {
+  backdrop-filter: none !important;
+  -webkit-backdrop-filter: none !important;
+}
+
+/* ── 滚动降级 ─────────────────────────────────────────────────────
+   小程序内容区里仍有大量「吸顶表头 / 浮动 HUD / 缩略图角标」按需使用
+   backdrop-blur。它们跟着内容一起滚动，每一帧都要重新采样背后的内容；
+   4000 行列表 + 吸顶表头时这是滚动手感最大的变量。
+   滚动期间（由 useOsGlassScrollGuard 在 <html> 上挂 data-os-glass-scrolling）
+   把这些工具类滤镜整体摘掉，停手 140ms 后恢复 —— 与角色卡的滚动降级同一口径
+   （见 LiquidGlass.jsx / useLiquidGlassScrollGuard 的实测说明）。
+   只影响内容区，窗框那层玻璃与 Dock 保持不动，所以滚动时玻璃不会「变实」。 */
+html[data-os-glass='on'][data-os-glass-scrolling='1'] [data-os-glass-content]
+  :is(.backdrop-blur-sm, .backdrop-blur, .backdrop-blur-md, .backdrop-blur-lg,
+      .backdrop-blur-xl, .backdrop-blur-2xl, .backdrop-blur-3xl) {
+  backdrop-filter: none !important;
+  -webkit-backdrop-filter: none !important;
+}
+
+/* 小程序内部的底色块：保留较高不透明度（正文可读），只轻轻透出背后壁纸。
+   用 :is() 压成一条规则；alpha 由 --os-glass-surface-alpha 控制。 */
+html[data-os-glass='on'] [data-window-root] :is(.bg-surface-950, .bg-surface-900, .bg-surface-850) {
+  background-color: rgb(var(--surface-900) / var(--os-glass-surface-alpha)) !important;
+}
+/* 不覆盖 .bg-surface-800 / .bg-surface-700：这两档多是按钮与输入框的基色，
+   覆盖后会把 `hover:bg-surface-700` 之类的手感顶掉（玻璃模式也不该吃掉交互反馈）。 */
+/* 内容区直属的整页底色直接交给玻璃层，避免「内容底 + 应用根底」叠两层变实。
+   必须写在上面三条之后：同为 !important 时按后出现者胜。 */
+html[data-os-glass='on'] [data-os-glass-content] > :is(.bg-surface-950, .bg-surface-900, .bg-surface-850, .bg-surface-800) {
+  background-color: transparent !important;
+}
+
+/* ── 自定义页里的实时预览（变量与真实玻璃同源）── */
+.os-glass-preview {
+  position: relative;
+  height: 214px;
+  border-radius: 20px;
+  overflow: hidden;
+  border: 1px solid rgb(255 255 255 / 0.10);
+  background: #05070f;
+  isolation: isolate;
+}
+.os-glass-preview-wall {
+  position: absolute;
+  inset: 0;
+  background:
+    radial-gradient(80% 90% at 18% 12%, #1e3a8a 0%, transparent 55%),
+    radial-gradient(70% 80% at 86% 18%, #7c2d6b 0%, transparent 58%),
+    radial-gradient(90% 80% at 52% 104%, #0e5a63 0%, transparent 62%),
+    linear-gradient(155deg, #070b18, #03040a 70%);
+}
+.os-glass-preview-blob {
+  position: absolute;
+  border-radius: 999px;
+  filter: blur(22px);
+  opacity: 0.75;
+  pointer-events: none;
+}
+.os-glass-preview-blob-a {
+  width: 44%; height: 52%;
+  left: 8%; top: 16%;
+  background: rgb(96 165 250 / 0.55);
+}
+.os-glass-preview-blob-b {
+  width: 36%; height: 44%;
+  right: 8%; top: 8%;
+  background: rgb(244 114 182 / 0.42);
+}
+.os-glass-preview-blob-c {
+  width: 46%; height: 40%;
+  left: 36%; bottom: -8%;
+  background: rgb(45 212 191 / 0.32);
+}
+.os-glass-preview-window {
+  position: absolute;
+  left: 9%;
+  top: 13%;
+  width: 70%;
+  height: 56%;
+  overflow: hidden;
+  border-radius: 16px;
+  border: 1px solid rgb(255 255 255 / var(--os-glass-border));
+  background:
+    linear-gradient(180deg, rgb(255 255 255 / calc(var(--os-glass-spec) * 0.48)), transparent 30%),
+    linear-gradient(155deg, rgb(var(--primary-400) / var(--os-glass-tint)), rgb(var(--primary-500) / calc(var(--os-glass-tint) * 0.55))),
+    rgb(var(--surface-900) / var(--os-glass-alpha));
+  backdrop-filter: blur(var(--os-glass-blur)) saturate(var(--os-glass-sat));
+  -webkit-backdrop-filter: blur(var(--os-glass-blur)) saturate(var(--os-glass-sat));
+  box-shadow:
+    inset 0 1px 0 rgb(255 255 255 / var(--os-glass-rim)),
+    0 18px 40px -16px rgb(0 0 0 / var(--os-glass-shadow));
+}
+.os-glass-preview-titlebar {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  height: 22px;
+  padding: 0 8px;
+  border-bottom: 1px solid rgb(255 255 255 / calc(var(--os-glass-border) * 0.7));
+  background:
+    linear-gradient(90deg, rgb(var(--primary-400) / var(--os-glass-tint)), rgb(var(--primary-500) / calc(var(--os-glass-tint) * 0.55))),
+    rgb(var(--surface-800) / calc(var(--os-glass-alpha) * 0.9));
+}
+.os-glass-preview-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 999px;
+  flex: none;
+}
+.os-glass-preview-title {
+  margin-left: 4px;
+  font-size: 8px;
+  line-height: 1;
+  color: rgb(255 255 255 / 0.55);
+}
+.os-glass-preview-body {
+  display: flex;
+  height: calc(100% - 22px);
+  background:
+    rgb(var(--surface-950) / var(--os-glass-app-alpha));
+}
+.os-glass-preview-sidebar {
+  width: 22%;
+  flex: none;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  padding: 8px 6px;
+  border-right: 1px solid rgb(255 255 255 / calc(var(--os-glass-border) * 0.6));
+  background: rgb(255 255 255 / 0.03);
+}
+.os-glass-preview-sidebar span {
+  height: 5px;
+  border-radius: 999px;
+  background: rgb(255 255 255 / calc(0.10 + var(--os-glass-rim) * 0.35));
+}
+.os-glass-preview-sidebar span:nth-child(2) { width: 72%; }
+.os-glass-preview-sidebar span:nth-child(4) { width: 56%; }
+.os-glass-preview-content {
+  flex: 1;
+  min-width: 0;
+  padding: 8px;
+}
+.os-glass-preview-hero {
+  height: 46%;
+  border-radius: 8px;
+  background:
+    radial-gradient(90% 120% at 20% 0%, rgb(var(--primary-400) / 0.55), transparent 62%),
+    linear-gradient(135deg, rgb(255 255 255 / 0.14), rgb(255 255 255 / 0.04));
+  border: 1px solid rgb(255 255 255 / 0.10);
+}
+.os-glass-preview-lines {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  margin-top: 8px;
+}
+.os-glass-preview-lines span {
+  height: 5px;
+  border-radius: 999px;
+  background: rgb(255 255 255 / 0.16);
+}
+.os-glass-preview-lines span:nth-child(2) { width: 82%; }
+.os-glass-preview-lines span:nth-child(3) { width: 64%; }
+.os-glass-preview-dock {
+  position: absolute;
+  left: 50%;
+  bottom: 12px;
+  transform: translateX(-50%);
+  display: flex;
+  gap: 7px;
+  padding: 7px 10px;
+  border-radius: 16px;
+  border: 1px solid rgb(255 255 255 / var(--os-glass-border));
+  background:
+    linear-gradient(180deg, rgb(255 255 255 / calc(var(--os-glass-spec) * 0.5)), transparent 50%),
+    linear-gradient(155deg, rgb(var(--primary-400) / calc(var(--os-glass-tint) * 1.05)), rgb(var(--primary-500) / calc(var(--os-glass-tint) * 0.55))),
+    rgb(var(--surface-800) / var(--os-glass-dock-alpha));
+  backdrop-filter: blur(var(--os-glass-blur-dock)) saturate(var(--os-glass-sat));
+  -webkit-backdrop-filter: blur(var(--os-glass-blur-dock)) saturate(var(--os-glass-sat));
+  box-shadow:
+    inset 0 1px 0 rgb(255 255 255 / var(--os-glass-rim)),
+    0 12px 28px -10px rgb(0 0 0 / var(--os-glass-shadow));
+}
+.os-glass-preview-icon {
+  --preview-icon: 96 165 250;
+  width: 20px;
+  height: 20px;
+  border-radius: 8px;
+  border: 1px solid rgb(255 255 255 / 0.18);
+  background:
+    linear-gradient(145deg, rgb(255 255 255 / calc(var(--os-glass-spec) * 0.9)), transparent 48%),
+    rgb(var(--surface-950) / min(0.62, calc(var(--os-glass-alpha) + 0.18)));
+  box-shadow:
+    inset 0 1px 0 rgb(255 255 255 / calc(var(--os-glass-rim) * 1.1)),
+    inset 0 -1px 0 rgb(0 0 0 / 0.2);
+}
+.os-glass-preview-icon-b { --preview-icon: 244 114 182; }
+.os-glass-preview-icon-c { --preview-icon: 45 212 191; }
+.os-glass-preview-icon-d { --preview-icon: 251 191 36; }
+.os-glass-preview[data-colored='1'] :is(.os-glass-preview-icon-a, .os-glass-preview-icon-b) {
+  background:
+    linear-gradient(145deg, rgb(255 255 255 / calc(var(--os-glass-spec) * 0.9)), transparent 48%),
+    linear-gradient(rgb(var(--surface-950) / 0.78), rgb(var(--surface-950) / 0.78)),
+    linear-gradient(145deg, rgb(var(--preview-icon)), rgb(var(--preview-icon) / 0.55));
+}
+.os-glass-preview-caption {
+  position: absolute;
+  right: 10px;
+  top: 9px;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 3px 7px;
+  border-radius: 999px;
+  border: 1px solid rgb(255 255 255 / 0.12);
+  background: rgb(0 0 0 / 0.34);
+  color: rgb(255 255 255 / 0.62);
+  font-size: 9px;
+  line-height: 1;
+}
+
+/* ── 通透性滑杆：macOS 风格 ── */
+.os-glass-range {
+  -webkit-appearance: none;
+  appearance: none;
+  height: 4px;
+  border-radius: 999px;
+  outline: none;
+  background:
+    linear-gradient(90deg, rgb(255 255 255 / 0.16), rgb(125 211 252 / 0.75));
+  box-shadow: inset 0 1px 1px rgb(0 0 0 / 0.35);
+  cursor: pointer;
+}
+.os-glass-range::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 16px;
+  height: 16px;
+  border-radius: 50%;
+  background: #fff;
+  border: 1px solid rgb(255 255 255 / 0.8);
+  box-shadow: 0 1px 4px rgb(0 0 0 / 0.5), 0 0 0 1px rgb(0 0 0 / 0.12);
+  cursor: grab;
+  transition: transform 120ms ease;
+}
+.os-glass-range::-webkit-slider-thumb:active { cursor: grabbing; transform: scale(1.08); }
+.os-glass-range:focus-visible {
+  box-shadow: 0 0 0 2px rgb(var(--primary-400) / 0.45), inset 0 1px 1px rgb(0 0 0 / 0.35);
+}
+.os-glass-range::-moz-range-thumb {
+  width: 16px;
+  height: 16px;
+  border-radius: 50%;
+  background: #fff;
+  border: 1px solid rgb(255 255 255 / 0.8);
+  box-shadow: 0 1px 4px rgb(0 0 0 / 0.5);
+}
+
+/* 分类筛选条不要原生滚动条 */
+.os-glass-noscroll::-webkit-scrollbar { display: none; }
+.os-glass-noscroll { scrollbar-width: none; }
+
+@media (prefers-reduced-motion: reduce) {
+  html[data-os-glass='on'] .os-glass-ambient { animation: none; }
+}
+
+/* ── 全局搜索 Spotlight 面板：比普通浮层更实一档 ─────────────────────
+   搜索要读长文本/小字号结果，若沿用 .os-glass-panel 在「通透 90%」时
+   只有 ~0.29 的面 alpha，花壁纸会直接穿过面板，结果几乎看不清。
+   这里把搜索面板的底色单独顶到 0.63~0.92，仍保留玻璃模糊与高光。 */
+html[data-os-glass='on'] [data-search-panel] {
+  background:
+    linear-gradient(180deg, rgb(255 255 255 / calc(var(--os-glass-spec) * 0.26)), transparent 30%),
+    rgb(var(--surface-900) / min(0.92, calc(var(--os-glass-panel-alpha) + 0.34))) !important;
+  backdrop-filter: blur(calc(var(--os-glass-blur) * 1.1)) saturate(var(--os-glass-sat)) !important;
+  -webkit-backdrop-filter: blur(calc(var(--os-glass-blur) * 1.1)) saturate(var(--os-glass-sat)) !important;
+  border-color: rgb(255 255 255 / calc(var(--os-glass-border) + 0.08)) !important;
+  box-shadow:
+    inset 0 1px 0 rgb(255 255 255 / var(--os-glass-rim)),
+    inset 0 0 0 1px rgb(255 255 255 / calc(var(--os-glass-border) * 0.55)),
+    inset 0 0 0 2px rgb(244 114 182 / calc(var(--os-glass-border) * 0.22)),
+    0 30px 80px -20px rgb(0 0 0 / 0.62) !important;
+}
+
+/* ═══════════════════════════════════════════════════════════════════
+   全局界面液态玻璃（设置 → 外观 → 液态玻璃）
+   ───────────────────────────────────────────────────────────────────
+   与 .lg-*（角色卡）和 .os-glass-*（终端桌面 / 窗口）并列的第三层：
+   侧栏、页面卡片、表格、输入框、右键菜单、弹窗、设置面板、页面指南。
+   状态由 src/utils/uiGlass.mjs 写在 <html> 上：
+     data-ui-glass="on"             总开关
+     data-ui-glass-colored="on"     有色玻璃
+     data-ui-glass-grain="on"       霜面颗粒
+     data-ui-glass-disp="on"        边缘色散
+     --ui-glass-*                   通透性派生变量
+
+   ⚠️ 性能口径：这里只给「侧栏 / 详情栏 / 弹窗 / 菜单」这类少量大面元素
+   挂 backdrop-filter。页面里成百上千张卡片一律用
+   「半透明底 + 斜向反光 + 内缘亮线 + 噪点」合成玻璃，不开滤镜。
+   ─────────────────────────────────────────────────────────────────── */
+
+/* 噪点纹理：只定义一次，所有玻璃面共享同一张图。 */
+html[data-ui-glass='on'],
+.uig-preview {
+  --ui-glass-grain-img: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='160' height='160'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='0.9' numOctaves='3' stitchTiles='stitch'/%3E%3CfeColorMatrix type='saturate' values='0'/%3E%3C/filter%3E%3Crect width='160' height='160' filter='url(%23n)' opacity='0.10'/%3E%3C/svg%3E");
+  --ui-glass-grain-layer: var(--ui-glass-grain-img);
+  /* 默认放一条完全透明的阴影，box-shadow 的逗号列表才能保持合法 */
+  --ui-glass-disp-shadow: 0 0 0 0 rgb(0 0 0 / 0);
+}
+html[data-ui-glass='on'][data-ui-glass-grain='off'],
+.uig-preview[data-grain='off'] {
+  --ui-glass-grain-layer: none;
+}
+html[data-ui-glass='on'][data-ui-glass-disp='on'],
+.uig-preview[data-disp='on'] {
+  --ui-glass-disp-shadow:
+    inset 1px 0 0 rgb(var(--primary-300) / calc(var(--ui-glass-border) * 0.95)),
+    inset -1px 0 0 rgb(var(--app-icon-from) / calc(var(--ui-glass-border) * 0.75));
+}
+/* 玻璃面共享的斜向反光 / 主题色叠层 */
+html[data-ui-glass='on'] {
+  --ui-glass-sheen: linear-gradient(152deg,
+    rgb(255 255 255 / calc(var(--ui-glass-spec) * 0.80)),
+    rgb(255 255 255 / 0) 46%);
+  --ui-glass-tint-layer: linear-gradient(155deg,
+    rgb(var(--primary-400) / var(--ui-glass-tint)),
+    rgb(var(--primary-500) / calc(var(--ui-glass-tint) * 0.50)));
+}
+
+/* ── 环境光：固定铺在整个窗口后面 ───────────────────────────────────
+   没有这一层，半透明卡片后面只有一块纯色，玻璃会「透了个寂寞」。
+   ⚠️ 色斑必须**全部来自主题变量**（primary / app-icon / surface）：
+   早期版本用了固定的青 / 品红 / 靛蓝，在暖金主题下会和 UI 打架。
+   现在只做「比主题更深一档的同色系极光」，换任何主题都自带协调。 */
+.ui-glass-ambient { display: none; }
+html[data-ui-glass='on'] body {
+  /* 环境光不是 100% 不透明时，底下透出的必须也是主题底色，
+     不能是固定的蓝黑 body 色 —— 否则暖色主题会泛蓝。 */
+  background-color: rgb(var(--surface-950));
+}
+html[data-ui-glass='on'] .ui-glass-ambient {
+  display: block;
+  position: fixed;
+  inset: -8%;
+  z-index: 0;
+  pointer-events: none;
+  background:
+    radial-gradient(46% 42% at 12% 8%, rgb(var(--primary-500) / 0.34), transparent 70%),
+    radial-gradient(36% 32% at 88% 8%, rgb(var(--primary-300) / 0.12), transparent 72%),
+    radial-gradient(50% 44% at 82% 88%, rgb(var(--primary-400) / 0.18), transparent 72%),
+    radial-gradient(42% 38% at 28% 82%, rgb(var(--primary-700) / 0.30), transparent 72%),
+    radial-gradient(40% 34% at 54% 42%, rgb(var(--app-icon-from) / 0.09), transparent 74%),
+    radial-gradient(30% 26% at 58% 46%, rgb(var(--primary-600) / 0.12), transparent 74%),
+    radial-gradient(120% 100% at 50% 0%, transparent 28%, rgb(0 0 0 / 0.42) 100%),
+    linear-gradient(158deg, rgb(var(--surface-900)) 0%, rgb(var(--surface-950)) 56%, rgb(var(--surface-950)) 100%);
+  opacity: var(--ui-glass-ambient-opacity, 0.92);
+  animation: uiGlassAmbientFloat 44s ease-in-out infinite alternate;
+  will-change: transform;
+}
+/* 有色玻璃关闭：玻璃本身与整屏极光一起切到中性灰，
+   给「只想看玻璃质感、不想再叠一层主题色」的用户一个干净档。 */
+html[data-ui-glass='on'][data-ui-glass-colored='off'] .ui-glass-ambient {
+  background:
+    radial-gradient(46% 42% at 12% 8%, rgb(var(--surface-500) / 0.16), transparent 70%),
+    radial-gradient(36% 32% at 88% 8%, rgb(var(--surface-300) / 0.08), transparent 72%),
+    radial-gradient(50% 44% at 82% 88%, rgb(var(--surface-600) / 0.14), transparent 72%),
+    radial-gradient(42% 38% at 28% 82%, rgb(var(--surface-700) / 0.20), transparent 72%),
+    radial-gradient(120% 100% at 50% 0%, transparent 30%, rgb(0 0 0 / 0.42) 100%),
+    linear-gradient(158deg, rgb(var(--surface-900)) 0%, rgb(var(--surface-950)) 56%, rgb(var(--surface-950)) 100%);
+}
+@keyframes uiGlassAmbientFloat {
+  0% { transform: translate3d(-0.8%, -0.5%, 0) scale(1.02); }
+  50% { transform: translate3d(0.9%, 0.7%, 0) scale(1.05); }
+  100% { transform: translate3d(-0.4%, 1.1%, 0) scale(1.03); }
+}
+@media (prefers-reduced-motion: reduce) {
+  html[data-ui-glass='on'] .ui-glass-ambient { animation: none; }
+}
+/* ── 环境光晕的「忙时省电档」─────────────────────────────────────────
+   这两层光晕是 28s / 44s 一轮的极慢漂移，肉眼几乎看不出它在动；但它一直在动，
+   Chromium 就得每帧把所有 backdrop-filter 元素背后的画面重算一遍（实测材料页
+   122 次样式重算/秒、空闲 GPU 3.7%、渲染进程 1.3%，侧栏展开这类大面积尺寸过渡
+   每帧多花 3.6ms）。所以只在这几种「反正看不出来」的窗口里把动画冻住：
+     ① data-animating：侧栏展开、窗口最大化等重动画进行中（utils/animPerf.js）；
+     ② data-terminal-resizing：窗口正在被拖拽缩放（每帧改几何，index.css 另有一套降级）；
+     ③ data-ambient-paused：窗口不在前台 / 被遮住（utils/ambientPause.mjs）。
+   冻住的这几百毫秒里光晕只挪不到 1px，解冻后从原处接着漂——用
+   animation-play-state 而不是 animation:none，位置不会跳回起点。 */
+html[data-animating='1'] .ui-glass-ambient,
+html[data-animating='1'] .os-glass-ambient,
+html[data-terminal-resizing='1'] .ui-glass-ambient,
+html[data-terminal-resizing='1'] .os-glass-ambient,
+html[data-ambient-paused='1'] .ui-glass-ambient,
+html[data-ambient-paused='1'] .os-glass-ambient {
+  animation-play-state: paused;
+}
+html[data-ui-glass='on'] [data-app-root] {
+  background-color: transparent !important;
+}
+
+/* ── 侧栏：整块玻璃板 ──────────────────────────────────────────────── */
+html[data-ui-glass='on'] [data-ui-glass-sidebar] {
+  background:
+    linear-gradient(180deg, rgb(255 255 255 / calc(var(--ui-glass-spec) * 0.45)), transparent 26%),
+    var(--ui-glass-tint-layer),
+    var(--ui-glass-grain-layer),
+    rgb(var(--surface-950) / var(--ui-glass-chrome-alpha)) !important;
+  background-size: auto, auto, 160px 160px, auto !important;
+  backdrop-filter: blur(var(--ui-glass-blur-chrome)) saturate(var(--ui-glass-sat)) !important;
+  -webkit-backdrop-filter: blur(var(--ui-glass-blur-chrome)) saturate(var(--ui-glass-sat)) !important;
+  border-right-color: rgb(255 255 255 / var(--ui-glass-border)) !important;
+  box-shadow:
+    inset -1px 0 0 rgb(255 255 255 / calc(var(--ui-glass-rim) * 0.50)),
+    18px 0 50px -36px rgb(0 0 0 / var(--ui-glass-shadow));
+}
+/* 侧栏收起 / 展开的宽度动画期间：沿用原来的降级口径，不挂模糊。
+   Sidebar 在这个阶段会把自己的类换成实色 bg-surface-900。 */
+html[data-ui-glass='on'] [data-ui-glass-sidebar]:not([class~='backdrop-blur-xl']) {
+  backdrop-filter: none !important;
+  -webkit-backdrop-filter: none !important;
+  background-color: rgb(var(--surface-950) / calc(var(--ui-glass-chrome-alpha) + 0.14)) !important;
+}
+
+/* ── 页面内的大小玻璃面 ────────────────────────────────────────────
+   按原始 Tailwind 底色分四档，保留原来的明暗层级：
+     950 = 最深的整页底 / 浮层
+     900 = 面板 / 表格 / 详情 / 菜单
+     850 = 中间层
+     800 = 卡片 / 列表项 / 工具条
+   只用 class 的「完整 token」匹配（[class~=]），不会误伤 hover:bg-*。 */
+html[data-ui-glass='on'] :is([data-page-host], [data-overlay], [data-ui-glass-dialog]) :is(
+  [class~='bg-surface-950'], [class~='bg-surface-950/40'], [class~='bg-surface-950/50'],
+  [class~='bg-surface-950/60'], [class~='bg-surface-950/70'], [class~='bg-surface-950/75'],
+  [class~='bg-surface-950/80'], [class~='bg-surface-950/85'], [class~='bg-surface-950/90'],
+  [class~='bg-surface-950/95']
+) {
+  --ui-glass-surface-rgb: var(--surface-950);
+  --ui-glass-surface-alpha: var(--ui-glass-panel-alpha);
+}
+html[data-ui-glass='on'] :is([data-page-host], [data-overlay], [data-ui-glass-dialog]) :is(
+  [class~='bg-surface-900'], [class~='bg-surface-900/30'], [class~='bg-surface-900/40'],
+  [class~='bg-surface-900/50'], [class~='bg-surface-900/60'], [class~='bg-surface-900/70'],
+  [class~='bg-surface-900/80'], [class~='bg-surface-900/85'], [class~='bg-surface-900/90'],
+  [class~='bg-surface-900/95']
+) {
+  --ui-glass-surface-rgb: var(--surface-900);
+  --ui-glass-surface-alpha: var(--ui-glass-panel-alpha);
+}
+html[data-ui-glass='on'] :is([data-page-host], [data-overlay], [data-ui-glass-dialog]) :is(
+  [class~='bg-surface-850'], [class~='bg-surface-850/30'], [class~='bg-surface-850/50']
+) {
+  --ui-glass-surface-rgb: var(--surface-850);
+  --ui-glass-surface-alpha: var(--ui-glass-card-alpha);
+}
+html[data-ui-glass='on'] :is([data-page-host], [data-overlay], [data-ui-glass-dialog]) :is(
+  [class~='bg-surface-800/20'], [class~='bg-surface-800/25'], [class~='bg-surface-800/30'],
+  [class~='bg-surface-800/40'], [class~='bg-surface-800/50'], [class~='bg-surface-800/60'],
+  [class~='bg-surface-800/70'], [class~='bg-surface-800/80'], [class~='bg-surface-800/90']
+) {
+  --ui-glass-surface-rgb: var(--surface-800);
+  --ui-glass-surface-alpha: var(--ui-glass-card-alpha);
+}
+
+html[data-ui-glass='on'] :is([data-page-host], [data-overlay], [data-ui-glass-dialog]) :is(
+  [class~='bg-surface-950'], [class~='bg-surface-950/40'], [class~='bg-surface-950/50'],
+  [class~='bg-surface-950/60'], [class~='bg-surface-950/70'], [class~='bg-surface-950/75'],
+  [class~='bg-surface-950/80'], [class~='bg-surface-950/85'], [class~='bg-surface-950/90'],
+  [class~='bg-surface-950/95'],
+  [class~='bg-surface-900'], [class~='bg-surface-900/30'], [class~='bg-surface-900/40'],
+  [class~='bg-surface-900/50'], [class~='bg-surface-900/60'], [class~='bg-surface-900/70'],
+  [class~='bg-surface-900/80'], [class~='bg-surface-900/85'], [class~='bg-surface-900/90'],
+  [class~='bg-surface-900/95'],
+  [class~='bg-surface-850'], [class~='bg-surface-850/30'], [class~='bg-surface-850/50'],
+  [class~='bg-surface-800/20'], [class~='bg-surface-800/25'], [class~='bg-surface-800/30'],
+  [class~='bg-surface-800/40'], [class~='bg-surface-800/50'], [class~='bg-surface-800/60'],
+  [class~='bg-surface-800/70'], [class~='bg-surface-800/80'], [class~='bg-surface-800/90']
+):not(input):not(select):not(textarea):not([data-search-panel] *):not([data-search-panel]):not([data-ui-glass-dialog]):not([data-ui-glass-panel]):not([data-ui-glass-popover]):not([role='menu']) {
+  background-color: rgb(
+    var(--ui-glass-surface-rgb, var(--surface-900))
+    / var(--ui-glass-surface-alpha, var(--ui-glass-panel-alpha))
+  ) !important;
+  background-image:
+    var(--ui-glass-sheen),
+    var(--ui-glass-tint-layer),
+    var(--ui-glass-grain-layer) !important;
+  background-size: auto, auto, 160px 160px !important;
+  box-shadow:
+    var(--ui-glass-disp-shadow),
+    inset 0 1px 0 rgb(255 255 255 / var(--ui-glass-rim)),
+    inset 0 -1px 0 rgb(0 0 0 / calc(var(--ui-glass-shadow) * 0.35)),
+    0 20px 44px -30px rgb(0 0 0 / var(--ui-glass-shadow));
+}
+
+/* 可交互的玻璃面：保留 hover 反馈（Tailwind 的 hover:bg-* 会被上面的
+   !important 盖掉，所以统一换成“玻璃再亮一档”）。 */
+html[data-ui-glass='on'] :is([data-page-host], [data-overlay], [data-ui-glass-dialog]) :is(
+  [class~='bg-surface-900/40'], [class~='bg-surface-900/50'], [class~='bg-surface-900/60'],
+  [class~='bg-surface-900/70'], [class~='bg-surface-900/80'], [class~='bg-surface-900/90'],
+  [class~='bg-surface-900/95'],
+  [class~='bg-surface-800/20'], [class~='bg-surface-800/25'], [class~='bg-surface-800/30'],
+  [class~='bg-surface-800/40'], [class~='bg-surface-800/50'], [class~='bg-surface-800/60'],
+  [class~='bg-surface-800/70'], [class~='bg-surface-800/80'], [class~='bg-surface-800/90']
+):is(button, a, [role='button'], [class~='cursor-pointer'], [data-item-id]):not([data-search-panel] *):hover {
+  background-color: rgb(var(--surface-800) / calc(var(--ui-glass-card-alpha) + 0.07)) !important;
+}
+
+/* ── 可读性补偿：玻璃面会让小号灰字失去对比 ─────────────────────────
+   不改颜色（改颜色会连 hover / group-hover 的层级一起顶掉），
+   只用一层很淡的暗描边把字形从透出来的背景里「托」起来。
+   面板底色本身也已比早期版本更实一档（见 uiGlassTokens）。 */
+html[data-ui-glass='on'] :is(
+  [data-page-host],
+  [data-ui-glass-sidebar],
+  [data-ui-glass-dialog],
+  [data-ui-glass-popover],
+  [data-search-panel],
+  [role='menu']
+) :is(
+  [class~='text-surface-300'], [class~='text-surface-400'],
+  [class~='text-surface-500'], [class~='text-surface-600'],
+  [class~='text-surface-700']
+) {
+  text-shadow: 0 1px 2px rgb(0 0 0 / 0.50);
+}
+
+/* 最暗的两档灰字在玻璃上提亮一档。
+   :not(:hover) 让元素自己的 hover:text-* 继续生效；
+   :not([class*='group-hover:']) 避开父级 group 的变色（否则会被这条盖掉）。 */
+html[data-ui-glass='on'] :is(
+  [data-page-host],
+  [data-ui-glass-sidebar],
+  [data-ui-glass-dialog],
+  [data-search-panel],
+  [role='menu']
+) :is(
+  [class~='text-surface-500']:not([class*='group-hover:']):not(:hover),
+  [class~='text-surface-600']:not([class*='group-hover:']):not(:hover)
+) {
+  color: rgb(var(--surface-400));
+}
+html[data-ui-glass='on'] :is(
+  [data-page-host],
+  [data-ui-glass-sidebar],
+  [data-ui-glass-dialog],
+  [data-search-panel],
+  [role='menu']
+) :is(
+  [class~='text-surface-700']:not([class*='group-hover:']):not(:hover)
+) {
+  color: rgb(var(--surface-500));
+}
+
+/* ── 彩色字 / 主题色图标：玻璃上的 ink 层 ───────────────────────────
+   彩色字不再直接写 style.color，而是把原色留在 --ink 上（见 colorMarkup.js）。
+   这样同一段数据在「普通实底」与「玻璃阅读面」可以走两套口径：
+     · 默认：原样使用 --ink；
+     · 玻璃阅读面：只抬 OKLCH 明度、色相不动，把 12px 小字托到 4.5:1。
+   背景亮度由 [data-ui-glass-read] 先钉住（去高光 / 去颗粒 / 面板更实），
+   否则高光角会把红色逼到接近白色，语义色就没了。 */
+[data-ink] {
+  color: var(--ink);
+}
+
+/* 阅读面：正文、表格、天赋描述、书籍正文所在的容器。
+   只重设继承变量，不逐条覆盖玻璃规则 —— 子树里的卡片 / 面板自动变实。 */
+html[data-ui-glass='on'] [data-ui-glass-read] {
+  --ui-glass-read-alpha: max(0.72, var(--ui-glass-content-alpha));
+  --ui-glass-panel-alpha: var(--ui-glass-read-alpha);
+  --ui-glass-card-alpha: var(--ui-glass-read-alpha);
+  --ui-glass-spec: 0.10;            /* 保留一点镜面，但不再洗白左上角 */
+  /* ⚠️ --ui-glass-sheen 在 <html> 上就已经把 spec 代进去了，
+     子元素只改 spec 不会重算它；这里必须把 sheen 本身也换掉。 */
+  --ui-glass-sheen: linear-gradient(152deg,
+    rgb(255 255 255 / 0.04),
+    rgb(255 255 255 / 0) 46%);
+  /* 主题色叠层会额外抬高背景亮度；阅读面改成中性暗色 scrim：
+     背景仍保持 27% 的透明（玻璃还在），但文字背后的有效亮度被压下来。
+     0.16 + 下面的 0.77 明度下限，是在 slate（最亮主题）上过 4.5:1 的组合。 */
+  --ui-glass-tint-layer: linear-gradient(
+    rgb(0 0 0 / 0.16),
+    rgb(0 0 0 / 0.16));
+  --ui-glass-grain-layer: none;     /* 正文后面不要高频噪点 */
+}
+
+/* 彩色字：只抬明度，彩度封顶，色相与透明度保持不变。
+   max(0.77, l) 针对最亮的 slate 主题也能过 4.5:1；深色主题只会多抬一点。 */
+html[data-ui-glass='on'] [data-ui-glass-read] [data-ink] {
+  color: oklch(from var(--ink) max(0.77, l) min(c, 0.19) h / alpha);
+  text-shadow: 0 1px 2px rgb(0 0 0 / 0.55);
+}
+
+/* 主题色图标 / 标签：lucide 与 mask 图标都吃 currentColor，
+   只要把承载文字色的元素抬起来，图标和标签会一起变亮。
+   带 hover / group-hover 文字色的元素保持原类，交互反馈不被顶掉。 */
+html[data-ui-glass='on'] :is(
+  [data-page-host],
+  [data-ui-glass-sidebar],
+  [data-ui-glass-panel],
+  [data-ui-glass-dialog],
+  [data-ui-glass-popover],
+  [data-search-panel],
+  [role='menu']
+) [class~='text-primary-400']:not([class*='hover:text-']):not([class*='group-hover:text-']) {
+  color: oklch(from rgb(var(--primary-400)) max(0.70, l) min(c, 0.21) h);
+}
+
+/* ── 输入控件：始终比卡片实一档 ─────────────────────────────────────
+   输入内容必须清楚，所以这里不追求「透」，只加一层很薄的玻璃反光。
+   focus 时让 Tailwind 的 focus:border-* / ring 继续生效。 */
+html[data-ui-glass='on'] :is([data-page-host], [data-overlay], [data-ui-glass-dialog]) :is(input, select, textarea):not([data-search-panel] *):not([data-plain-input]):not([type='range']):not([type='checkbox']):not([type='radio']):not([type='file']):not([type='color']) {
+  background-color: rgb(var(--surface-800) / var(--ui-glass-input-alpha)) !important;
+  background-image:
+    linear-gradient(180deg, rgb(255 255 255 / calc(var(--ui-glass-spec) * 0.50)), transparent 58%),
+    var(--ui-glass-grain-layer) !important;
+  background-size: auto, 160px 160px !important;
+  box-shadow:
+    inset 0 1px 0 rgb(255 255 255 / calc(var(--ui-glass-rim) * 0.65)),
+    inset 0 -1px 0 rgb(0 0 0 / 0.16);
+}
+html[data-ui-glass='on'] :is([data-page-host], [data-overlay], [data-ui-glass-dialog]) :is(input, select, textarea):not([data-search-panel] *):not([data-plain-input]):not(:focus):not([type='range']):not([type='checkbox']):not([type='radio']):not([type='file']):not([type='color']) {
+  border-color: rgb(255 255 255 / calc(var(--ui-glass-border) * 1.15)) !important;
+}
+
+/* ── 按钮 / 分段控件：半透明玻璃片，保留按下与 hover 的层次 ──────── */
+html[data-ui-glass='on'] :is([data-page-host], [data-overlay], [data-ui-glass-dialog]) :is(button, a, [role='button']):not([role='switch']):not([data-search-panel] *):is(
+  [class~='bg-surface-800'], [class~='bg-surface-700'], [class~='bg-surface-600']
+) {
+  background-color: rgb(var(--surface-800) / var(--ui-glass-card-alpha)) !important;
+  background-image:
+    linear-gradient(180deg, rgb(255 255 255 / calc(var(--ui-glass-spec) * 0.55)), transparent 62%),
+    var(--ui-glass-grain-layer) !important;
+  background-size: auto, 160px 160px !important;
+  box-shadow:
+    inset 0 1px 0 rgb(255 255 255 / calc(var(--ui-glass-rim) * 0.80)),
+    inset 0 -1px 0 rgb(0 0 0 / 0.18);
+}
+html[data-ui-glass='on'] :is([data-page-host], [data-overlay], [data-ui-glass-dialog]) :is(button, a, [role='button']):not([role='switch']):not([data-search-panel] *):is(
+  [class~='bg-surface-800'], [class~='bg-surface-700'], [class~='bg-surface-600']
+):hover {
+  background-color: rgb(var(--surface-700) / calc(var(--ui-glass-card-alpha) + 0.06)) !important;
+}
+
+/* ── 少量大面 / 浮层：真正的 backdrop-filter ────────────────────────
+   详情栏 / 编辑弹窗 / 右键菜单 / 全局搜索 / 页面指南。
+   全部是本机内屈指可数的几个元素，不会随列表条数增长。 */
+html[data-ui-glass='on'] :is(
+  [data-ui-glass-dialog],
+  [data-ui-glass-panel],
+  [data-ui-glass-popover],
+  [role='menu'],
+  [data-search-panel]
+) {
+  background-color: rgb(var(--surface-950) / var(--ui-glass-panel-alpha)) !important;
+  background-image:
+    linear-gradient(180deg, rgb(255 255 255 / calc(var(--ui-glass-spec) * 0.55)), transparent 40%),
+    var(--ui-glass-tint-layer),
+    var(--ui-glass-grain-layer) !important;
+  background-size: auto, auto, 160px 160px !important;
+  backdrop-filter: blur(var(--ui-glass-blur)) saturate(var(--ui-glass-sat)) !important;
+  -webkit-backdrop-filter: blur(var(--ui-glass-blur)) saturate(var(--ui-glass-sat)) !important;
+  border-color: rgb(255 255 255 / var(--ui-glass-border)) !important;
+  box-shadow:
+    var(--ui-glass-disp-shadow),
+    inset 0 1px 0 rgb(255 255 255 / var(--ui-glass-rim)),
+    inset 0 0 0 1px rgb(255 255 255 / calc(var(--ui-glass-border) * 0.55)),
+    0 30px 80px -24px rgb(0 0 0 / var(--ui-glass-shadow)) !important;
+}
+
+/* 全局搜索要读长文本：比普通浮层再实一档（与终端玻璃同口径）。 */
+html[data-ui-glass='on'] [data-search-panel] {
+  background-color: rgb(var(--surface-900) / min(0.94, calc(var(--ui-glass-panel-alpha) + 0.20))) !important;
+  backdrop-filter: blur(calc(var(--ui-glass-blur) * 1.15)) saturate(var(--ui-glass-sat)) !important;
+  -webkit-backdrop-filter: blur(calc(var(--ui-glass-blur) * 1.15)) saturate(var(--ui-glass-sat)) !important;
+}
+
+/* 门户里的右键菜单 / 下拉：没有 [data-page-host] 祖先，单独兜一层。
+   只认「fixed / absolute 的浮层」，避免把终端小程序自己的整页
+   bg-surface-900/95 根节点也变成玻璃；排除终端窗框（[data-os-glass-frame]），
+   别把 OS 玻璃顶掉。 */
+html[data-ui-glass='on'] :is(
+  [role='menu'],
+  [class~='bg-surface-900/95'][class~='fixed'],
+  [class~='bg-surface-900/95'][class~='absolute']
+):not([data-os-glass-frame]):not([data-search-panel]) {
+  background-color: rgb(var(--surface-900) / min(0.96, calc(var(--ui-glass-panel-alpha) + 0.16))) !important;
+  background-image:
+    linear-gradient(180deg, rgb(255 255 255 / calc(var(--ui-glass-spec) * 0.30)), transparent 38%),
+    var(--ui-glass-tint-layer),
+    var(--ui-glass-grain-layer) !important;
+  background-size: auto, auto, 160px 160px !important;
+  border-color: rgb(255 255 255 / var(--ui-glass-border)) !important;
+  box-shadow:
+    inset 0 1px 0 rgb(255 255 255 / var(--ui-glass-rim)),
+    0 24px 56px -18px rgb(0 0 0 / var(--ui-glass-shadow)) !important;
+}
+
+/* ── 浮动小按钮（返回顶部 / 上一步 / 下一步）：薄玻璃胶囊 ─────────── */
+html[data-ui-glass='on'] [data-ui-glass-chip] {
+  background-color: rgb(var(--surface-950) / var(--ui-glass-chrome-alpha)) !important;
+  background-image:
+    linear-gradient(180deg, rgb(255 255 255 / calc(var(--ui-glass-spec) * 0.45)), transparent 64%),
+    var(--ui-glass-grain-layer) !important;
+  background-size: auto, 160px 160px !important;
+  backdrop-filter: blur(calc(var(--ui-glass-blur) * 0.8)) saturate(var(--ui-glass-sat)) !important;
+  -webkit-backdrop-filter: blur(calc(var(--ui-glass-blur) * 0.8)) saturate(var(--ui-glass-sat)) !important;
+  border-color: rgb(255 255 255 / var(--ui-glass-border)) !important;
+  box-shadow:
+    inset 0 1px 0 rgb(255 255 255 / var(--ui-glass-rim)),
+    0 14px 30px -18px rgb(0 0 0 / var(--ui-glass-shadow)) !important;
+}
+html[data-ui-glass='on'] [data-ui-glass-chip]:hover {
+  background-color: rgb(var(--surface-800) / calc(var(--ui-glass-chrome-alpha) + 0.12)) !important;
+}
+
+/* ── 页面指南：工具栏 / 说明面板 / 气泡各补一层玻璃 ───────────────── */
+html[data-ui-glass='on'] :is(.page-help-toolbar, .page-help-panel, .page-help-callout) {
+  border-color: rgb(255 255 255 / var(--ui-glass-border)) !important;
+  background:
+    linear-gradient(180deg, rgb(255 255 255 / calc(var(--ui-glass-spec) * 0.34)), transparent 40%),
+    var(--ui-glass-tint-layer),
+    var(--ui-glass-grain-layer),
+    rgb(var(--surface-950) / min(0.96, calc(var(--ui-glass-panel-alpha) + 0.16))) !important;
+  background-size: auto, auto, 160px 160px, auto !important;
+  box-shadow:
+    var(--ui-glass-disp-shadow),
+    inset 0 1px 0 rgb(255 255 255 / var(--ui-glass-rim)),
+    0 24px 56px -20px rgb(0 0 0 / var(--ui-glass-shadow)) !important;
+}
+
+/* ── 设置页里的实时预览 ─────────────────────────────────────────────
+   变量与真实界面同源（uiGlassStyle），所以拖滑杆时预览和背后页面
+   一起变；预览自身不依赖 <html data-ui-glass>，关闭玻璃也能看效果。 */
+.uig-preview {
+  --ui-glass-grain-img: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='160' height='160'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='0.9' numOctaves='3' stitchTiles='stitch'/%3E%3CfeColorMatrix type='saturate' values='0'/%3E%3C/filter%3E%3Crect width='160' height='160' filter='url(%23n)' opacity='0.10'/%3E%3C/svg%3E");
+  --ui-glass-grain-layer: var(--ui-glass-grain-img);
+  --ui-glass-disp-shadow: 0 0 0 0 rgb(0 0 0 / 0);
+  --ui-glass-sheen: linear-gradient(152deg,
+    rgb(255 255 255 / calc(var(--ui-glass-spec) * 0.80)),
+    rgb(255 255 255 / 0) 46%);
+  --ui-glass-tint-layer: linear-gradient(155deg,
+    rgb(var(--primary-400) / var(--ui-glass-tint)),
+    rgb(var(--primary-500) / calc(var(--ui-glass-tint) * 0.50)));
+  position: relative;
+  height: 224px;
+  border-radius: 18px;
+  overflow: hidden;
+  border: 1px solid rgb(255 255 255 / 0.10);
+  background: #04060d;
+  isolation: isolate;
+}
+.uig-preview[data-colored='off'] .uig-preview-wall {
+  background:
+    radial-gradient(46% 42% at 14% 8%, rgb(var(--surface-500) / 0.36), transparent 70%),
+    radial-gradient(40% 36% at 88% 16%, rgb(var(--surface-300) / 0.14), transparent 70%),
+    radial-gradient(48% 40% at 66% 100%, rgb(var(--surface-600) / 0.30), transparent 72%),
+    linear-gradient(160deg, rgb(var(--surface-900)), rgb(var(--surface-950)));
+}
+.uig-preview[data-grain='off'] { --ui-glass-grain-layer: none; }
+.uig-preview[data-disp='off'] { --ui-glass-disp-shadow: 0 0 0 0 rgb(0 0 0 / 0); }
+.uig-preview[data-disp='on'] {
+  --ui-glass-disp-shadow:
+    inset 1px 0 0 rgb(var(--primary-300) / calc(var(--ui-glass-border) * 0.95)),
+    inset -1px 0 0 rgb(var(--app-icon-from) / calc(var(--ui-glass-border) * 0.75));
+}
+.uig-preview-wall {
+  position: absolute;
+  inset: 0;
+  background:
+    radial-gradient(46% 42% at 14% 8%, rgb(var(--primary-500) / 0.58), transparent 70%),
+    radial-gradient(40% 36% at 88% 16%, rgb(var(--primary-300) / 0.22), transparent 70%),
+    radial-gradient(48% 40% at 66% 100%, rgb(var(--primary-700) / 0.42), transparent 72%),
+    radial-gradient(36% 30% at 44% 60%, rgb(var(--app-icon-from) / 0.14), transparent 76%),
+    linear-gradient(160deg, rgb(var(--surface-900)), rgb(var(--surface-950)));
+}
+.uig-preview-app {
+  position: absolute;
+  inset: 14px 14px 42px;
+  display: flex;
+  border-radius: 12px;
+  overflow: hidden;
+  border: 1px solid rgb(255 255 255 / var(--ui-glass-border));
+  box-shadow:
+    inset 0 1px 0 rgb(255 255 255 / var(--ui-glass-rim)),
+    0 18px 36px -18px rgb(0 0 0 / 0.75);
+}
+.uig-preview-sidebar {
+  width: 54px;
+  flex-shrink: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 9px 8px;
+  background:
+    linear-gradient(180deg, rgb(255 255 255 / calc(var(--ui-glass-spec) * 0.30)), transparent 30%),
+    var(--ui-glass-grain-layer),
+    rgb(var(--surface-950) / var(--ui-glass-chrome-alpha));
+  background-size: auto, 160px 160px, auto;
+  border-right: 1px solid rgb(255 255 255 / var(--ui-glass-border));
+}
+.uig-preview-sidebar span {
+  display: block;
+  height: 9px;
+  border-radius: 4px;
+  background: rgb(255 255 255 / 0.10);
+}
+.uig-preview-sidebar span:first-child { height: 14px; width: 70%; background: rgb(var(--primary-400) / 0.45); }
+.uig-preview-sidebar span:nth-child(2) { width: 92%; }
+.uig-preview-sidebar span:nth-child(3) { width: 74%; }
+.uig-preview-sidebar span:nth-child(4) { width: 84%; }
+.uig-preview-main {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  padding: 10px;
+  /* 预览里的内容区刻意比真实界面更透：让壁纸色斑穿过卡片，
+     一眼就能看出「玻璃后面有东西」，而不是一块纯色面板。 */
+  background:
+    linear-gradient(180deg, rgb(255 255 255 / 0.05), transparent 42%),
+    rgb(var(--surface-950) / calc(var(--ui-glass-content-alpha) * 0.34));
+}
+.uig-preview-input {
+  height: 20px;
+  border-radius: 7px;
+  border: 1px solid rgb(255 255 255 / var(--ui-glass-border));
+  background:
+    linear-gradient(180deg, rgb(255 255 255 / calc(var(--ui-glass-spec) * 0.45)), transparent 62%),
+    var(--ui-glass-grain-layer),
+    rgb(var(--surface-800) / var(--ui-glass-input-alpha));
+  background-size: auto, 160px 160px, auto;
+  box-shadow: inset 0 1px 0 rgb(255 255 255 / calc(var(--ui-glass-rim) * 0.60));
+}
+.uig-preview-cards {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 7px;
+  flex: 1;
+}
+.uig-preview-card {
+  border-radius: 8px;
+  border: 1px solid rgb(255 255 255 / var(--ui-glass-border));
+  background:
+    var(--ui-glass-sheen),
+    var(--ui-glass-tint-layer),
+    var(--ui-glass-grain-layer),
+    rgb(var(--surface-900) / var(--ui-glass-panel-alpha));
+  background-size: auto, auto, 160px 160px, auto;
+  box-shadow:
+    var(--ui-glass-disp-shadow),
+    inset 0 1px 0 rgb(255 255 255 / var(--ui-glass-rim));
+}
+.uig-preview-dialog {
+  position: absolute;
+  right: 26px;
+  bottom: 54px;
+  width: 112px;
+  height: 54px;
+  border-radius: 10px;
+  border: 1px solid rgb(255 255 255 / calc(var(--ui-glass-border) + 0.05));
+  background:
+    linear-gradient(180deg, rgb(255 255 255 / calc(var(--ui-glass-spec) * 0.40)), transparent 42%),
+    var(--ui-glass-tint-layer),
+    var(--ui-glass-grain-layer),
+    rgb(var(--surface-900) / min(0.96, calc(var(--ui-glass-panel-alpha) + 0.14)));
+  background-size: auto, auto, 160px 160px, auto;
+  box-shadow:
+    inset 0 1px 0 rgb(255 255 255 / var(--ui-glass-rim)),
+    0 16px 32px -14px rgb(0 0 0 / 0.75);
+  backdrop-filter: blur(calc(var(--ui-glass-blur) * 0.7)) saturate(var(--ui-glass-sat));
+  -webkit-backdrop-filter: blur(calc(var(--ui-glass-blur) * 0.7)) saturate(var(--ui-glass-sat));
+}
+.uig-preview-dialog::before,
+.uig-preview-dialog::after {
+  content: '';
+  position: absolute;
+  left: 12px;
+  right: 40px;
+  height: 5px;
+  border-radius: 3px;
+  background: rgb(255 255 255 / 0.18);
+}
+.uig-preview-dialog::before { top: 14px; }
+.uig-preview-dialog::after { top: 25px; right: 64px; background: rgb(255 255 255 / 0.10); }
+.uig-preview-caption {
+  position: absolute;
+  left: 14px;
+  bottom: 12px;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 3px 8px;
+  border-radius: 9999px;
+  border: 1px solid rgb(255 255 255 / var(--ui-glass-border));
+  background: rgb(var(--surface-950) / var(--ui-glass-chrome-alpha));
+  font-size: 10px;
+  color: rgb(var(--surface-300));
+}
+
+/* ── 设置 → 外观：液态玻璃折叠分组 ─────────────────────────────────
+   收起时内容仍留在 DOM 里（预览可继续被测量 / 测试），但高度收成 0、
+   visibility:hidden 阻止键盘 focus；展开时用 grid-template-rows 过渡，
+   不写死 max-height，内容换高度也不会被裁。 */
+.glass-acc {
+  display: grid;
+  grid-template-rows: 0fr;
+  transition: grid-template-rows 240ms cubic-bezier(0.2, 0.8, 0.2, 1);
+}
+.glass-acc[data-open='1'] { grid-template-rows: 1fr; }
+.glass-acc > .glass-acc-inner {
+  min-height: 0;
+  overflow: hidden;
+  visibility: hidden;
+  transition: visibility 0s linear 240ms;
+}
+.glass-acc[data-open='1'] > .glass-acc-inner {
+  visibility: visible;
+  transition-delay: 0s;
+}
+/* 展开区比折叠行再暗一档，参数区和标题行有明确的分层 */
+.glass-acc-inner > div {
+  border-top: 1px solid rgb(255 255 255 / 0.055);
+  background: rgb(0 0 0 / 0.10);
+}
+@media (prefers-reduced-motion: reduce) {
+  .glass-acc { transition: none; }
+  .glass-acc > .glass-acc-inner { transition: none; }
+}
+
+/* ── 全局搜索：正文命中高亮 + 金色取景框 ───────────────────────────
+   文本用 CSS Custom Highlight API 染色（不改 DOM），取景框是 portal 的
+   pointer-events:none 浮层，由 SearchHighlightHost 跟随滚动更新位置。 */
+::highlight(silvermoon-search) {
+  background-color: rgba(251, 191, 36, 0.58);
+  color: #1c1917;
+  text-decoration: underline;
+  text-decoration-color: rgba(180, 83, 9, 0.8);
+  text-decoration-thickness: 2px;
+}
+
+.search-hit-frame {
+  position: fixed;
+  top: 0;
+  left: 0;
+  z-index: 400;
+  pointer-events: none;
+  border: 2px solid rgba(251, 191, 36, 0.95);
+  border-radius: 6px;
+  box-shadow:
+    0 0 0 4px rgba(251, 191, 36, 0.14),
+    0 0 28px rgba(251, 191, 36, 0.28);
+  /* 位置用 transform 写，滚动重绘走合成层；不要用 top/left，也不要在外层做
+     transform 动画 —— 两者会互相覆盖，还会留下旧位置的残影。 */
+  will-change: transform;
+}
+
+
+/* 搜索 UI 只在鼠标点击时不要浏览器默认 focus 框；键盘 :focus-visible 仍保留
+   （结果按钮自己的 focus-visible ring / 浏览器 outline 不会被这条覆盖）。 */
+[data-search-panel] :is(button, select, input, [tabindex]):focus:not(:focus-visible) {
+  outline: none !important;
+  box-shadow: none !important;
+}
+
+/* 鼠标刚点过：连浏览器可能误判为 focus-visible 的框也压掉；键盘一按就恢复。 */
+[data-search-panel][data-search-pointer='1'] :is(button, select, input, [tabindex]):focus {
+  outline: none !important;
+  box-shadow: none !important;
+}
+
+/* 搜索框不画 focus 边框：边框恒定，光标/选区就是输入焦点反馈。 */
+[data-search-panel] .search-field {
+  border-color: rgb(255 255 255 / 0.1);
+}
+
+/* ── 侧栏「设置」时钟快捷轮盘 ─────────────────────────────────────
+   结构沿用 portal + 锚点 + 玻璃动作按钮；表盘/指针/光晕换成原神「时钟」
+   素材。关闭动画结束后由 Sidebar 卸掉整个 portal，避免模糊/旋转残留。 */
+.settings-wheel-root {
+  position: fixed;
+  width: 0;
+  height: 0;
+  z-index: 12000;
+  pointer-events: none;
+  /* 收起过渡结束后即使 portal 因后台节流还没被卸载，也不再绘制任何残留 */
+  visibility: hidden;
+  transition: visibility 0s linear 460ms;
+}
+.settings-wheel-root.is-open {
+  pointer-events: auto;
+  visibility: visible;
+  transition-delay: 0s;
+}
+
+/* 表盘背后的暖金 / 夜空环境光 */
+.settings-clock-aura {
+  position: absolute;
+  left: -145px;
+  top: -145px;
+  width: 290px;
+  height: 290px;
+  border-radius: 50%;
+  background:
+    radial-gradient(circle at 46% 42%, rgb(236 224 196 / 0.2), transparent 36%),
+    radial-gradient(circle at 68% 64%, rgb(82 104 150 / 0.2), transparent 58%);
+  filter: blur(16px);
+  opacity: 0;
+  transform: scale(0.62);
+  transition:
+    opacity 240ms ease,
+    transform 420ms cubic-bezier(0.2, 0.9, 0.25, 1.12);
+  pointer-events: none;
+}
+.settings-wheel-root.is-open .settings-clock-aura {
+  opacity: 1;
+  transform: scale(1);
+}
+
+/* 原神星盘外圈：透明底，中间留给设置按钮 */
+.settings-clock-wheel {
+  position: absolute;
+  left: -140px;
+  top: -140px;
+  width: 280px;
+  height: 280px;
+  background-position: center;
+  background-repeat: no-repeat;
+  background-size: contain;
+  filter:
+    drop-shadow(0 0 10px rgb(236 224 196 / 0.16))
+    drop-shadow(0 12px 24px rgb(0 0 0 / 0.4));
+  opacity: 0;
+  transform: scale(0.6) rotate(-22deg);
+  transition:
+    opacity 220ms ease,
+    transform 460ms cubic-bezier(0.2, 0.9, 0.25, 1.08);
+  pointer-events: none;
+  z-index: 1;
+  will-change: opacity, transform;
+}
+.settings-wheel-root.is-open .settings-clock-wheel {
+  opacity: 0.96;
+  transform: scale(1) rotate(0deg);
+}
+
+/* UI_Clock_Circle 做表盘背后的白色柔光 */
+.settings-clock-glow {
+  position: absolute;
+  left: -134px;
+  top: -134px;
+  width: 268px;
+  height: 268px;
+  background-position: center;
+  background-repeat: no-repeat;
+  background-size: contain;
+  mix-blend-mode: screen;
+  filter: blur(6px);
+  opacity: 0;
+  transform: scale(0.72);
+  transition:
+    opacity 260ms ease,
+    transform 420ms cubic-bezier(0.2, 0.9, 0.25, 1.12);
+  pointer-events: none;
+  z-index: 2;
+}
+.settings-wheel-root.is-open .settings-clock-glow {
+  opacity: 0.12;
+  transform: scale(1);
+}
+
+/* UI_Clock_TimeMask 的柔和圆环：缓慢旋转，给表盘加一层"走时"的光 */
+.settings-clock-ring {
+  position: absolute;
+  left: -130px;
+  top: -130px;
+  width: 260px;
+  height: 260px;
+  mix-blend-mode: screen;
+  filter: blur(0.4px);
+  opacity: 0;
+  transform: scale(0.72) rotate(-30deg);
+  transition:
+    opacity 280ms ease,
+    transform 460ms cubic-bezier(0.2, 0.9, 0.25, 1.12);
+  pointer-events: none;
+  z-index: 2;
+}
+/* 旋转放在子元素上：父级的 transform 才能正常做展开/收起过渡 */
+.settings-clock-ring-spin {
+  position: absolute;
+  inset: 0;
+  background: conic-gradient(
+    from 0deg,
+    transparent 0deg,
+    transparent 286deg,
+    rgb(236 224 196 / 0.08) 300deg,
+    rgb(240 230 210 / 0.52) 348deg,
+    transparent 360deg
+  );
+  animation: settings-clock-spin 46s linear infinite;
+  pointer-events: none;
+}
+.settings-wheel-root.is-open .settings-clock-ring {
+  opacity: 0.62;
+  transform: scale(1) rotate(0deg);
+}
+
+/* 动作按钮槽位：从设置按钮中心向外展开 */
+.settings-wheel-slot {
+  position: absolute;
+  left: 0;
+  top: 0;
+  transition: transform 340ms cubic-bezier(0.2, 0.9, 0.25, 1.12);
+  pointer-events: none;
+  will-change: transform;
+  z-index: 8;
+}
+.settings-wheel-root.is-open .settings-wheel-slot { pointer-events: auto; }
+
+/* 动作按钮：Horoscope06 齿轮外框 + 深色玻璃芯 */
+.settings-wheel-action {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 7px;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  cursor: pointer;
+  transform: translate(-50%, -50%) scale(0.58);
+  opacity: 0;
+  transition:
+    transform 300ms cubic-bezier(0.2, 0.9, 0.25, 1.12),
+    opacity 200ms ease;
+}
+.settings-wheel-root.is-open .settings-wheel-action {
+  transform: translate(-50%, -50%) scale(1);
+  opacity: 1;
+}
+.settings-wheel-disc {
+  position: relative;
+  width: 58px;
+  height: 58px;
+  border-radius: 50%;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  color: #f0e6d2;
+  background-position: center;
+  background-repeat: no-repeat;
+  background-size: contain;
+  filter: drop-shadow(0 10px 18px rgb(0 0 0 / 0.55));
+  transition:
+    transform 220ms cubic-bezier(0.2, 0.9, 0.25, 1.12),
+    filter 200ms ease;
+}
+/* Horoscope06 中间的深色玻璃芯，帮助/快捷键图标放在里面 */
+.settings-wheel-disc-core {
+  position: relative;
+  z-index: 1;
+  width: 34px;
+  height: 34px;
+  border-radius: 50%;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background:
+    radial-gradient(circle at 34% 24%, rgb(255 255 255 / 0.2), transparent 46%),
+    rgb(18 16 13 / 0.94);
+  border: 1px solid rgb(236 224 196 / 0.3);
+  box-shadow:
+    inset 0 1px 0 rgb(255 255 255 / 0.14),
+    inset 0 -6px 12px rgb(0 0 0 / 0.4),
+    0 2px 8px rgb(0 0 0 / 0.5);
+  transition: border-color 180ms ease, box-shadow 180ms ease, background-color 180ms ease;
+}
+.settings-wheel-disc::before {
+  content: '';
+  position: absolute;
+  inset: -8px;
+  border-radius: 50%;
+  background: radial-gradient(circle, rgb(236 224 196 / 0.18), transparent 68%);
+  opacity: 0;
+  transition: opacity 200ms ease;
+  pointer-events: none;
+}
+.settings-wheel-icon {
+  position: relative;
+  z-index: 1;
+  filter: drop-shadow(0 1px 4px rgb(0 0 0 / 0.55));
+}
+.settings-wheel-label {
+  font-size: 11px;
+  font-weight: 500;
+  line-height: 1;
+  color: rgb(240 230 210 / 0.72);
+  padding: 4px 9px;
+  border-radius: 9999px;
+  border: 1px solid rgb(236 224 196 / 0.12);
+  background: rgb(10 12 20 / 0.76);
+  backdrop-filter: blur(8px);
+  -webkit-backdrop-filter: blur(8px);
+  white-space: nowrap;
+  transition: color 160ms ease, border-color 160ms ease, background-color 160ms ease;
+}
+.settings-wheel-action:hover .settings-wheel-disc,
+.settings-wheel-action:focus-visible .settings-wheel-disc {
+  transform: translateY(-2px) rotate(14deg) scale(1.05);
+  filter:
+    drop-shadow(0 14px 24px rgb(0 0 0 / 0.65))
+    drop-shadow(0 0 14px rgb(236 224 196 / 0.2));
+}
+.settings-wheel-action:hover .settings-wheel-disc-core,
+.settings-wheel-action:focus-visible .settings-wheel-disc-core {
+  border-color: rgb(240 230 210 / 0.62);
+  background-color: rgb(29 25 18 / 0.96);
+  box-shadow:
+    inset 0 1px 0 rgb(255 255 255 / 0.18),
+    inset 0 -6px 12px rgb(0 0 0 / 0.35),
+    0 0 18px rgb(236 224 196 / 0.18);
+}
+.settings-wheel-action:hover .settings-wheel-disc::before,
+.settings-wheel-action:focus-visible .settings-wheel-disc::before {
+  opacity: 1;
+}
+.settings-wheel-action:hover .settings-wheel-label,
+.settings-wheel-action:focus-visible .settings-wheel-label {
+  color: #fff;
+  border-color: rgb(236 224 196 / 0.42);
+  background: rgb(31 27 18 / 0.92);
+}
+.settings-wheel-action:focus-visible { outline: none; }
+
+@keyframes settings-clock-spin {
+  to { transform: rotate(360deg); }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .settings-clock-aura,
+  .settings-clock-wheel,
+  .settings-clock-glow,
+  .settings-clock-ring,
+  .settings-clock-ring-spin,
+  .settings-wheel-slot,
+  .settings-wheel-action,
+  .settings-wheel-disc {
+    transition-duration: 1ms !important;
+    animation-duration: 1ms !important;
+  }
+}
+
+/* ── 页面操作指南（PPT 式蒙版 + 引导线） ──────────────────────────── */
+.page-help-root {
+  position: fixed;
+  inset: 0;
+  z-index: 12000;
+  overflow: hidden;
+  /* 顶部 38px 是 Electron 的 drag-region；帮助工具条和关闭按钮正好压在上面。
+     不显式标 no-drag 时，原生拖拽区会吞掉真实鼠标点击（空白处能关、叉叉点不动）。 */
+  -webkit-app-region: no-drag;
+  animation: page-help-fade 240ms ease both;
+}
+.page-help-grid {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  background-image:
+    linear-gradient(rgb(255 255 255 / 0.035) 1px, transparent 1px),
+    linear-gradient(90deg, rgb(255 255 255 / 0.035) 1px, transparent 1px);
+  background-size: 46px 46px;
+  mask-image: radial-gradient(ellipse at 50% 45%, black 20%, transparent 78%);
+  -webkit-mask-image: radial-gradient(ellipse at 50% 45%, black 20%, transparent 78%);
+}
+.page-help-mask-svg {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  pointer-events: none;
+}
+.page-help-lines {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  pointer-events: none;
+  overflow: visible;
+}
+.page-help-line {
+  fill: none;
+  stroke: rgb(251 191 36 / 0.9);
+  stroke-width: 1.6;
+  stroke-linecap: round;
+  stroke-dasharray: 1;
+  stroke-dashoffset: 1;
+  animation: page-help-draw 560ms cubic-bezier(0.2, 0.8, 0.2, 1) both;
+  filter: drop-shadow(0 0 4px rgb(251 191 36 / 0.45));
+}
+.page-help-line-dot {
+  fill: rgb(251 191 36);
+  opacity: 0;
+  animation: page-help-dot 180ms ease both;
+}
+.page-help-ring {
+  position: absolute;
+  border: 2px solid rgb(251 191 36 / 0.9);
+  border-radius: 14px;
+  pointer-events: none;
+  box-shadow:
+    0 0 0 4px rgb(251 191 36 / 0.12),
+    0 0 26px rgb(251 191 36 / 0.28);
+  animation: page-help-ring 420ms cubic-bezier(0.2, 0.9, 0.25, 1.15) both;
+}
+.page-help-number {
+  position: absolute;
+  top: -13px;
+  left: -13px;
+  width: 26px;
+  height: 26px;
+  border-radius: 50%;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 12px;
+  font-weight: 700;
+  color: #2a1c05;
+  background: linear-gradient(180deg, #fde68a, #f59e0b);
+  border: 1px solid rgb(255 255 255 / 0.55);
+  box-shadow: 0 4px 12px rgb(0 0 0 / 0.45);
+  opacity: 0;
+  animation: page-help-number 280ms cubic-bezier(0.2, 1.4, 0.4, 1) both;
+}
+.page-help-panel {
+  position: fixed;
+  right: 24px;
+  top: 50%;
+  transform: translateY(-50%);
+  width: 370px;
+  max-height: 86vh;
+  display: flex;
+  flex-direction: column;
+  border-radius: 20px;
+  border: 1px solid rgb(255 255 255 / 0.13);
+  background:
+    linear-gradient(180deg, rgb(255 255 255 / 0.06), transparent 24%),
+    rgb(18 19 28 / 0.96);
+  box-shadow:
+    0 30px 80px -18px rgb(0 0 0 / 0.8),
+    inset 0 1px 0 rgb(255 255 255 / 0.1);
+  backdrop-filter: blur(18px);
+  -webkit-backdrop-filter: blur(18px);
+  animation: page-help-panel 360ms cubic-bezier(0.2, 0.9, 0.25, 1.08) both;
+  overflow: hidden;
+}
+.page-help-panel.is-compact {
+  left: 16px;
+  right: 16px;
+  top: auto;
+  bottom: 16px;
+  width: auto;
+  max-height: 48vh;
+  transform: none;
+}
+.page-help-head {
+  position: relative;
+  padding: 16px 18px 12px;
+  border-bottom: 1px solid rgb(255 255 255 / 0.08);
+  flex-shrink: 0;
+}
+.page-help-kicker {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 10px;
+  letter-spacing: 0.16em;
+  color: rgb(251 191 36 / 0.9);
+  text-transform: uppercase;
+}
+.page-help-title {
+  margin-top: 5px;
+  font-size: 18px;
+  font-weight: 650;
+  color: #fff;
+  letter-spacing: 0.01em;
+}
+.page-help-count {
+  display: block;
+  margin-top: 3px;
+  font-size: 11px;
+  color: rgb(255 255 255 / 0.38);
+}
+.page-help-close {
+  position: absolute;
+  top: 12px;
+  -webkit-app-region: no-drag;
+  right: 12px;
+  width: 28px;
+  height: 28px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: 9px;
+  border: 1px solid rgb(255 255 255 / 0.1);
+  background: rgb(255 255 255 / 0.04);
+  color: rgb(255 255 255 / 0.6);
+  transition: color 150ms ease, background-color 150ms ease;
+}
+.page-help-close:hover,
+.page-help-close:focus-visible {
+  outline: none;
+  color: #fff;
+  background: rgb(255 255 255 / 0.1);
+}
+.page-help-rows {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 10px 12px 6px;
+  scrollbar-width: thin;
+}
+.page-help-row {
+  display: flex;
+  gap: 10px;
+  padding: 10px 10px 11px;
+  border-radius: 12px;
+  border: 1px solid transparent;
+  opacity: 0;
+  animation: page-help-row 300ms ease both;
+}
+.page-help-row + .page-help-row { margin-top: 4px; }
+.page-help-row:hover {
+  border-color: rgb(251 191 36 / 0.18);
+  background: rgb(251 191 36 / 0.045);
+}
+.page-help-row-num {
+  width: 22px;
+  height: 22px;
+  flex-shrink: 0;
+  border-radius: 50%;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 11px;
+  font-weight: 700;
+  color: rgb(253 230 138);
+  background: rgb(251 191 36 / 0.12);
+  border: 1px solid rgb(251 191 36 / 0.3);
+}
+.page-help-row-title {
+  font-size: 13px;
+  font-weight: 600;
+  color: rgb(255 255 255 / 0.92);
+}
+.page-help-row-text {
+  margin-top: 3px;
+  font-size: 11.5px;
+  line-height: 1.65;
+  color: rgb(255 255 255 / 0.52);
+}
+.page-help-empty {
+  padding: 18px 10px;
+  font-size: 12px;
+  line-height: 1.7;
+  color: rgb(255 255 255 / 0.45);
+}
+.page-help-foot {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  flex-shrink: 0;
+  padding: 10px 18px 13px;
+  border-top: 1px solid rgb(255 255 255 / 0.07);
+  font-size: 10px;
+  color: rgb(255 255 255 / 0.32);
+}
+
+@keyframes page-help-fade {
+  from { opacity: 0; }
+  to { opacity: 1; }
+}
+@keyframes page-help-ring {
+  from { opacity: 0; transform: scale(0.96); }
+  to { opacity: 1; transform: scale(1); }
+}
+@keyframes page-help-number {
+  from { opacity: 0; transform: scale(0.4); }
+  to { opacity: 1; transform: scale(1); }
+}
+@keyframes page-help-draw {
+  to { stroke-dashoffset: 0; }
+}
+@keyframes page-help-dot {
+  from { opacity: 0; }
+  to { opacity: 1; }
+}
+@keyframes page-help-panel {
+  from { opacity: 0; transform: translateY(calc(-50% + 16px)) scale(0.985); }
+  to { opacity: 1; transform: translateY(-50%) scale(1); }
+}
+@keyframes page-help-row {
+  from { opacity: 0; transform: translateX(8px); }
+  to { opacity: 1; transform: translateX(0); }
+}
+
+.page-help-panel.is-compact {
+  animation-name: page-help-panel-compact;
+}
+@keyframes page-help-panel-compact {
+  from { opacity: 0; transform: translateY(18px); }
+  to { opacity: 1; transform: translateY(0); }
+}
+
+/* ── 页面指南 v2：说明卡贴在交互点旁边 ─────────────────────────── */
+.page-help-toolbar {
+  position: fixed;
+  top: 14px;
+  -webkit-app-region: no-drag;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 4;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  max-width: calc(100vw - 32px);
+  padding: 7px 8px 7px 12px;
+  border-radius: 9999px;
+  border: 1px solid rgb(255 255 255 / 0.13);
+  background:
+    linear-gradient(180deg, rgb(255 255 255 / 0.06), transparent 40%),
+    rgb(16 17 26 / 0.94);
+  box-shadow:
+    0 18px 44px -16px rgb(0 0 0 / 0.8),
+    inset 0 1px 0 rgb(255 255 255 / 0.1);
+  backdrop-filter: blur(16px);
+  -webkit-backdrop-filter: blur(16px);
+  animation: page-help-toolbar-in 320ms cubic-bezier(0.2, 0.9, 0.25, 1.08) both;
+}
+.page-help-toolbar-title {
+  font-size: 13px;
+  font-weight: 600;
+  color: #fff;
+  white-space: nowrap;
+}
+.page-help-toolbar .page-help-count {
+  display: inline;
+  margin: 0;
+  font-size: 10px;
+  color: rgb(255 255 255 / 0.36);
+  white-space: nowrap;
+}
+.page-help-toolbar .page-help-close {
+  position: static;
+  width: 26px;
+  height: 26px;
+  margin-left: 2px;
+  flex-shrink: 0;
+}
+
+.page-help-callout {
+  position: fixed;
+  z-index: 3;
+  box-sizing: border-box;
+  padding: 9px 12px 10px 13px;
+  border-radius: 13px;
+  border: 1px solid rgb(251 191 36 / 0.26);
+  background:
+    linear-gradient(180deg, rgb(255 255 255 / 0.055), transparent 42%),
+    rgb(15 16 25 / 0.97);
+  box-shadow:
+    0 18px 44px -16px rgb(0 0 0 / 0.8),
+    0 0 0 1px rgb(255 255 255 / 0.03),
+    inset 0 1px 0 rgb(255 255 255 / 0.08);
+  backdrop-filter: blur(15px);
+  -webkit-backdrop-filter: blur(15px);
+  color: #fff;
+  opacity: 0;
+}
+.page-help-callout.is-ready {
+  animation: page-help-callout-in 320ms cubic-bezier(0.2, 0.9, 0.25, 1.1) both;
+}
+.page-help-callout-num {
+  position: absolute;
+  top: -10px;
+  left: -10px;
+  width: 23px;
+  height: 23px;
+  border-radius: 50%;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 11px;
+  font-weight: 700;
+  color: #2a1c05;
+  background: linear-gradient(180deg, #fde68a, #f59e0b);
+  border: 1px solid rgb(255 255 255 / 0.55);
+  box-shadow: 0 4px 12px rgb(0 0 0 / 0.45);
+}
+.page-help-callout-title {
+  font-size: 12px;
+  font-weight: 600;
+  color: rgb(255 255 255 / 0.94);
+  line-height: 1.35;
+}
+.page-help-callout-text {
+  margin-top: 3px;
+  font-size: 11px;
+  line-height: 1.62;
+  color: rgb(255 255 255 / 0.55);
+}
+.page-help-hint {
+  position: fixed;
+  bottom: 12px;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 4;
+  padding: 5px 12px;
+  border-radius: 9999px;
+  border: 1px solid rgb(255 255 255 / 0.1);
+  background: rgb(10 12 20 / 0.8);
+  backdrop-filter: blur(10px);
+  -webkit-backdrop-filter: blur(10px);
+  font-size: 10px;
+  color: rgb(255 255 255 / 0.38);
+  white-space: nowrap;
+}
+@keyframes page-help-toolbar-in {
+  from { opacity: 0; transform: translate(-50%, -10px); }
+  to { opacity: 1; transform: translate(-50%, 0); }
+}
+@keyframes page-help-callout-in {
+  from { opacity: 0; transform: translateY(7px) scale(0.97); }
+  to { opacity: 1; transform: translateY(0) scale(1); }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .page-help-root,
+  .page-help-ring,
+  .page-help-number,
+  .page-help-line,
+  .page-help-line-dot,
+  .page-help-panel,
+  .page-help-row,
+  .page-help-toolbar,
+  .page-help-callout {
+    animation-duration: 1ms !important;
+  }
+}
+
+/* ═══════════════════════════════════════════════════════════════════
+   世界树小程序窗口内的全窗视图
+   ───────────────────────────────────────────────────────────────────
+   圣遗物分配建议 / 实战分析以及它们的编辑器现在挂在
+   [data-worldtree-overlay-host] 内（WorldTree 内容区），不再是 body 级 fixed。
+   这些页面信息密度很高，不能跟随 OS 液态玻璃半透明、把底层角色页的立绘/
+   角色卡透进来；这里统一给宿主内的 dialog 实底。
+   ═══════════════════════════════════════════════════════════════════ */
+html[data-os-glass='on'] [data-worldtree-overlay-host] [data-ui-glass-dialog],
+[data-worldtree-overlay-host] [data-ui-glass-dialog] {
+  background-color: rgb(var(--surface-950)) !important;
+  backdrop-filter: none !important;
+  -webkit-backdrop-filter: none !important;
+}
+html[data-os-glass='on'] [data-worldtree-overlay-host] [data-artifact-optimizer-panel],
+[data-worldtree-overlay-host] [data-artifact-optimizer-panel] {
+  background-color: rgb(var(--surface-900)) !important;
+  backdrop-filter: none !important;
+  -webkit-backdrop-filter: none !important;
+}
+html[data-ui-glass='on'] [data-worldtree-overlay-host] [data-ui-glass-dialog] :is([class*='bg-surface-']) {
+  background-image: none !important;
+  backdrop-filter: none !important;
+  -webkit-backdrop-filter: none !important;
+}
+
+/* ═══════════════════════════════════════════════════════════════════
+   世界树全窗视图：关掉密集界面的液态玻璃合成成本
+   ───────────────────────────────────────────────────────────────────
+   配装/实战分析内部有大量 .bg-surface-* 卡片；UI 玻璃会给每个卡片叠
+   sheen + tint + 160px 噪点纹理，OS 玻璃又会给部分浮层开 backdrop-filter。
+   这些页面本身是分析工具、背景已实底，玻璃收益很低，但在窗口缩放和滚动
+   时会造成整片重绘/重新采样。这里在宿主内降为平面深色表面，保留边框与
+   交互色；稀有度渐变（bg-gradient-to-b + from/via/to）不受影响。
+   ═══════════════════════════════════════════════════════════════════ */
+html[data-ui-glass='on'] [data-worldtree-overlay-host] *,
+[data-worldtree-overlay-host] * {
+  backdrop-filter: none !important;
+  -webkit-backdrop-filter: none !important;
+}
+#root [data-worldtree-overlay-host] :is([class*='bg-surface-'], [data-ui-glass-dialog]),
+html[data-ui-glass='on'] [data-worldtree-overlay-host] :is([class*='bg-surface-'], [data-ui-glass-dialog]),
+html[data-os-glass='on'] [data-worldtree-overlay-host] :is([class*='bg-surface-'], [data-ui-glass-dialog]),
+[data-worldtree-overlay-host] :is([class*='bg-surface-'], [data-ui-glass-dialog]) {
+  background-image: none !important;
+}
+
+/* 拖动/缩放任意小程序窗口时：整个窗口临时摘掉玻璃模糊、sheen 噪点与阴影。
+   缩放时每帧都在改变窗口几何，backdrop-filter 会按新尺寸重新采样；
+   这些效果在鼠标拖动过程中不可辨，却正是缩放卡顿的主要来源。
+   TerminalWindow 在 resizing=true 时给 <html> 挂 data-terminal-resizing。 */
+html[data-terminal-resizing='1'] [data-window-root] *,
+html[data-terminal-resizing='1'] [data-window-root] *::before,
+html[data-terminal-resizing='1'] [data-window-root] *::after {
+  backdrop-filter: none !important;
+  -webkit-backdrop-filter: none !important;
+  transition: none !important;
+}
+html[data-terminal-resizing='1'] #root [data-window-root] :is([class*='bg-surface-'], [data-ui-glass-dialog]),
+html[data-terminal-resizing='1'] [data-window-root] :is([class*='bg-surface-'], [data-ui-glass-dialog]) {
+  background-image: none !important;
+  box-shadow: none !important;
+}
+
+/* 最大化/还原、侧栏展开等尺寸动画（animPerf 的 data-animating）：
+   窗口几何连续变化时同样摘掉玻璃采样与 sheen/阴影；
+   但不要改 transition，否则最大化动画本身会被取消。 */
+html[data-animating='1'] [data-window-root] *,
+html[data-animating='1'] [data-window-root] *::before,
+html[data-animating='1'] [data-window-root] *::after {
+  backdrop-filter: none !important;
+  -webkit-backdrop-filter: none !important;
+}
+html[data-animating='1'] #root [data-window-root] :is([class*='bg-surface-'], [data-ui-glass-dialog]),
+html[data-animating='1'] [data-window-root] :is([class*='bg-surface-'], [data-ui-glass-dialog]) {
+  background-image: none !important;
+  box-shadow: none !important;
+}
+
+/* 世界树全窗视图里的数字/输入框：
+   input 自身不再叠玻璃 sheen/噪点，bg-transparent 输入完全透明，
+   让外层圆角容器的底色连续覆盖左右两端，避免两端和中间颜色不一致。
+   同时隐藏 Chromium 原生数字微调按钮，减少两端的额外绘制。 */
+#root [data-worldtree-overlay-host] :is(input, select, textarea) {
+  background-image: none !important;
+  box-shadow: none !important;
+}
+#root [data-worldtree-overlay-host] input[class*='bg-transparent'] {
+  background-color: transparent !important;
+}
+#root [data-worldtree-overlay-host] input[type='number'] {
+  -moz-appearance: textfield;
+}
+#root [data-worldtree-overlay-host] input[type='number']::-webkit-inner-spin-button,
+#root [data-worldtree-overlay-host] input[type='number']::-webkit-outer-spin-button {
+  -webkit-appearance: none;
+  margin: 0;
+}
+
+/* ═════════════════════════════════════════════════════════════
+   北陆图书馆：全小程序字号 / 字重缩放
+   —— 设置面板只改变根节点上的 --nl-size / --nl-w-*，
+   所有文本都通过 nl-fs-* 与 font-* 覆盖按同一比例缩放，避免
+   只放大正文时标题、侧栏、卡片、状态栏仍是原尺寸。
+   ═════════════════════════════════════════════════════════════ */
+[data-northland-root] {
+  --nl-size: 14px;
+  --nl-w-base: 400;
+  --nl-w-medium: 500;
+  --nl-w-semibold: 600;
+  --nl-w-bold: 700;
+  font-size: var(--nl-size);
+  font-weight: var(--nl-w-base);
+}
+[data-northland-root] .nl-fs-9 { font-size: calc(var(--nl-size) * 0.642857); }
+[data-northland-root] .nl-fs-10 { font-size: calc(var(--nl-size) * 0.714286); }
+[data-northland-root] .nl-fs-11 { font-size: calc(var(--nl-size) * 0.785714); }
+[data-northland-root] .nl-fs-12 { font-size: calc(var(--nl-size) * 0.857143); }
+[data-northland-root] .nl-fs-13 { font-size: calc(var(--nl-size) * 0.928571); }
+[data-northland-root] .nl-fs-14 { font-size: var(--nl-size); }
+[data-northland-root] .nl-fs-20 { font-size: calc(var(--nl-size) * 1.428571); }
+[data-northland-root] .nl-fs-24 { font-size: calc(var(--nl-size) * 1.714286); }
+/* 保留原 UI 的粗细层级：以用户选定的基础字重为起点递进 */
+[data-northland-root] .font-normal { font-weight: var(--nl-w-base); }
+[data-northland-root] .font-medium { font-weight: var(--nl-w-medium); }
+[data-northland-root] .font-semibold { font-weight: var(--nl-w-semibold); }
+[data-northland-root] .font-bold { font-weight: var(--nl-w-bold); }
+[data-northland-root] .font-extrabold { font-weight: 900; }
+
+/* ═════════════════════════════════════════════════════════════
+   阅览：EPUB / Markdown 正文
+   —— 只保留排版，强制清掉电子书自带的背景与文字色，
+   避免暗色主题下出现「白底黑字」的补丁块；链接仍用主题金色。
+   ═════════════════════════════════════════════════════════════ */
+.reader-html {
+  overflow-wrap: anywhere;
+  color: inherit;
+}
+.reader-html > :first-child { margin-top: 0; }
+.reader-html p { margin: 0 0 1em; }
+.reader-html h1, .reader-html h2, .reader-html h3,
+.reader-html h4, .reader-html h5, .reader-html h6 {
+  font-weight: 700;
+  line-height: 1.35;
+  margin: 1.5em 0 0.6em;
+}
+.reader-html h1 { font-size: 1.55em; }
+.reader-html h2 { font-size: 1.3em; }
+.reader-html h3 { font-size: 1.12em; }
+.reader-html h4, .reader-html h5, .reader-html h6 { font-size: 1em; }
+.reader-html img {
+  display: block;
+  max-width: 100%;
+  height: auto;
+  margin: 1.2em auto;
+  border-radius: 6px;
+}
+.reader-html a {
+  color: var(--reader-accent, #c8ac7d) !important;
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+.reader-html blockquote {
+  margin: 1em 0;
+  padding-left: 1em;
+  border-left: 3px solid currentColor;
+  opacity: 0.82;
+}
+.reader-html ul, .reader-html ol {
+  margin: 0 0 1em;
+  padding-left: 1.6em;
+}
+.reader-html ul { list-style: disc; }
+.reader-html ol { list-style: decimal; }
+.reader-html li { margin: 0.2em 0; }
+.reader-html table {
+  width: 100%;
+  margin: 1em 0;
+  border-collapse: collapse;
+  font-size: 0.95em;
+}
+.reader-html th, .reader-html td {
+  padding: 0.35em 0.5em;
+  border: 1px solid color-mix(in srgb, currentColor 18%, transparent);
+  text-align: left;
+}
+.reader-html pre {
+  margin: 1em 0;
+  padding: 0.8em 1em;
+  overflow-x: auto;
+  border-radius: 8px;
+  background: rgba(127, 127, 127, 0.12) !important;
+  font-size: 0.9em;
+}
+.reader-html code { font-size: 0.92em; }
+.reader-html hr {
+  margin: 1.6em 0;
+  border: 0;
+  border-top: 1px solid color-mix(in srgb, currentColor 18%, transparent);
+}
+.reader-html * { background-color: transparent !important; }
+.reader-html [style*="color"] { color: inherit !important; }
+.reader-html a[style*="color"] { color: var(--reader-accent, #c8ac7d) !important; }
+.reader-html .reader-plain { white-space: normal; }
+
+/* 阅览：横向分栏翻页。每列即一页，页内不再纵向滚动。 */
+.reader-page-flow {
+  overflow-wrap: anywhere;
+  column-fill: auto;
+}
+.reader-page-flow img,
+.reader-page-flow figure,
+.reader-page-flow table,
+.reader-page-flow pre,
+.reader-page-flow blockquote {
+  break-inside: avoid;
+}
+.reader-page-flow img {
+  max-height: calc(100vh - 230px);
+  object-fit: contain;
+}
+.reader-page-flow h1,
+.reader-page-flow h2,
+.reader-page-flow h3 {
+  break-after: avoid;
+}
+.reader-page-flow p,
+.reader-page-flow li {
+  orphans: 2;
+  widows: 2;
+}
+
+/* ── 安全模式（--safe-mode 启动）────────────────────────────────────────────
+   只关掉最可能触发 GPU / 合成层问题的毛玻璃、阴影与动效，布局和功能保持不变。
+   用于崩溃后确认问题是否来自渲染特效；确认后再引导用户关掉对应设置。 */
+html[data-safe-mode="1"] *,
+html[data-safe-mode="1"] *::before,
+html[data-safe-mode="1"] *::after {
+  animation-duration: 0.001s !important;
+  animation-delay: 0s !important;
+  animation-iteration-count: 1 !important;
+  transition-duration: 0.001s !important;
+  transition-delay: 0s !important;
+  backdrop-filter: none !important;
+  -webkit-backdrop-filter: none !important;
+}
+html[data-safe-mode="1"] body {
+  background-image: none !important;
 }

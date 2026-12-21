@@ -3,15 +3,20 @@ import { useLocation } from 'react-router-dom'
 import { useDb } from '../context/DbContext'
 import { useFoodCrawler, FoodLeakCheckModal } from './FoodCrawler'
 import { useBookCrawler, BookLeakCheckModal } from './BookCrawler'
+import { useMaterialCrawler } from './MaterialCrawler'
 import { computeFoodGaps } from '../utils/foodGaps.mjs'
 import { computeBookGaps } from '../utils/bookGaps.mjs'
 import { buildWeaponUpdate, effectiveWeaponId } from '../utils/weaponCrawlSave.mjs'
 import { useTerminal } from '../context/TerminalContext'
 import useOverlay from '../hooks/useOverlay'
+import GallerySizeDefaultsModal from './GallerySizeDefaults'
+import CrawlSourceBadge from './CrawlSourceBadge'
+import AuxSourcePicker from './AuxSourcePicker'
+import { loadAuxSources, saveAuxSources, toggleAuxSource } from '../utils/auxSourcePrefs'
 import { parseTowerDetail, parseTheaterDetail, parseLeylineDetail } from '../utils/challengeCrawl'
 import {
   Database, Download, Upload, Trash2, X, Bug, History, Wrench,
-  Loader2, Play, Pause, CheckCircle2, AlertCircle, Clock, Globe, Check, RefreshCw, Search
+  Loader2, Play, Pause, CheckCircle2, AlertCircle, Clock, Globe, Check, RefreshCw, Search, LayoutGrid
 } from 'lucide-react'
 
 // ─── 角色爬虫可选的爬取内容分类：勾选后爬取详情页并自动覆盖对应信息 ───
@@ -23,6 +28,7 @@ const CHARACTER_CRAWL_CATEGORIES = [
   { key: 'effects', label: '相关效果', desc: '规则术语（技能附注引用的效果名称与内容）' },
   { key: 'materials', label: '培养材料', desc: '突破材料与天赋材料清单' },
   { key: 'stories', label: '角色故事', desc: '角色故事文本' },
+  { key: 'voices', label: '角色语音', desc: '角色语音中文文字（分类 + 语音类型 + 正文，不含音频）' },
   { key: 'outfits', label: '时装', desc: '时装名称与描述' },
   { key: 'food', label: '特殊料理', desc: '料理名称/描述/效果' },
   { key: 'namecard', label: '名片', desc: '名片名称/描述' },
@@ -30,8 +36,11 @@ const CHARACTER_CRAWL_CATEGORIES = [
 ]
 
 // 从图标名生成 DB 中的图片文件名
+// 图标名一般不带扩展名（UI_AvatarIcon_Ganyu → .png）；时装图是 CDN 上的 .webp，
+// 已经带扩展名时原样保留，否则会写出 UI_Costume_X.webp.png 这种不存在的文件名。
 function extractImageFile(iconName) {
   if (!iconName) return ''
+  if (/\.(png|webp|jpe?g|gif|bmp|svg)$/i.test(iconName)) return iconName
   return `${iconName}.png`
 }
 
@@ -316,7 +325,7 @@ function BackupCreateModal({ isOpen, onClose }) {
 }
 
 // ─── 爬虫进度面板（纯展示 + 控制）───
-function CrawlerPanel({ isOpen, onClose, tasks, running, paused, currentTask, onStart, onPause, onResume, onStop, fastMode, onToggleFastMode, crawlMode, onToggleCrawlMode, categories, onToggleCategory, onToggleAllCategories }) {
+function CrawlerPanel({ isOpen, onClose, tasks, running, paused, currentTask, onStart, onPause, onResume, onStop, fastMode, onToggleFastMode, crawlMode, onToggleCrawlMode, categories, onToggleCategory, onToggleAllCategories, source, auxSources, onToggleAuxSource }) {
   // M2：弹层焦点管理
   const ov = useOverlay({ open: isOpen, onClose, label: '信息爬虫' })
   const doneCount = tasks.filter(t => t.status === 'done').length
@@ -499,20 +508,26 @@ function CrawlerPanel({ isOpen, onClose, tasks, running, paused, currentTask, on
               </span>
             </div>
           )}
-          <div className="flex items-center justify-between">
-            <div className="text-xs text-surface-500">
-              {running
-                ? (paused ? '已暂停' : '爬取中...')
-                : errorCount > 0
-                  ? `完成 ${doneCount}，失败 ${errorCount}`
-                  : doneCount > 0
-                    ? `全部完成 (${doneCount})`
-                    : '来源: gi.nanoka.cc'}
+          {onToggleAuxSource && (
+            <AuxSourcePicker value={auxSources || []} onChange={onToggleAuxSource} disabled={running} />
+          )}
+          <div className="flex items-center justify-between gap-3">
+            <div className="min-w-0 flex flex-col gap-1">
+              <div className="text-xs text-surface-500">
+                {running
+                  ? (paused ? '已暂停' : '爬取中...')
+                  : errorCount > 0
+                    ? `完成 ${doneCount}，失败 ${errorCount}`
+                    : doneCount > 0
+                      ? `全部完成 (${doneCount})`
+                      : '待开始'}
+              </div>
+              <CrawlSourceBadge sources={source} />
             </div>
             <button
               onClick={onStart}
               disabled={running || !hasLiveTasks}
-              className="px-4 py-1.5 rounded-lg text-xs bg-primary-600 hover:bg-primary-500 disabled:opacity-50 text-white transition-colors flex items-center gap-1.5"
+              className="px-4 py-1.5 rounded-lg text-xs bg-primary-600 hover:bg-primary-500 disabled:opacity-50 text-white transition-colors flex items-center gap-1.5 shrink-0"
             >
               <Play className="w-3 h-3" />
               开始爬取
@@ -524,10 +539,14 @@ function CrawlerPanel({ isOpen, onClose, tasks, running, paused, currentTask, on
   )
 }
 
-// ─── 武器查漏选择弹窗：列出缺失武器（名称 + ID），供用户勾选后爬取 ───
-function WeaponLeakCheckModal({ isOpen, onClose, items, loading, onStart, warning }) {
+// ─── 查漏选择弹窗：列出缺失条目（名称 + ID），供用户勾选后爬取 ───
+function LeakCheckModal({
+  isOpen, onClose, items, loading, onStart, warning,
+  title = '武器查漏', itemLabel = '武器', source = ['nanoka', 'gitlab', 'lunaris'],
+  auxSources = [], onToggleAuxSource,
+}) {
   // M2：弹层焦点管理
-  const ov = useOverlay({ open: isOpen, onClose, label: '武器信息检查' })
+  const ov = useOverlay({ open: isOpen, onClose, label: title })
   const [selectedIds, setSelectedIds] = useState([])
 
   // 打开或列表刷新时默认全选
@@ -559,9 +578,9 @@ function WeaponLeakCheckModal({ isOpen, onClose, items, loading, onStart, warnin
         <div className="flex items-center justify-between px-5 py-3 border-b border-surface-700">
           <div className="flex items-center gap-2">
             <Bug className="w-4 h-4 text-amber-400" />
-            <h3 className="text-sm font-semibold">武器查漏</h3>
+            <h3 className="text-sm font-semibold">{title}</h3>
             {!loading && items.length > 0 && (
-              <span className="text-xs text-surface-500">发现 {items.length} 个缺失武器</span>
+              <span className="text-xs text-surface-500">发现 {items.length} 个缺失{itemLabel}</span>
             )}
           </div>
           <button onClick={onClose} className="p-1 rounded text-surface-400 hover:text-surface-200 hover:bg-surface-700">
@@ -580,10 +599,10 @@ function WeaponLeakCheckModal({ isOpen, onClose, items, loading, onStart, warnin
         {loading ? (
           <div className="flex items-center justify-center gap-2 py-10 text-surface-500 text-sm">
             <Loader2 className="w-4 h-4 animate-spin" />
-            正在检测缺失武器...
+            正在检测缺失{itemLabel}...
           </div>
         ) : items.length === 0 ? (
-          <div className="text-center py-10 text-surface-500 text-sm">没有可爬取的缺失武器</div>
+          <div className="text-center py-10 text-surface-500 text-sm">没有可爬取的缺失{itemLabel}</div>
         ) : (
           <>
             {/* 全选工具条 */}
@@ -631,12 +650,18 @@ function WeaponLeakCheckModal({ isOpen, onClose, items, loading, onStart, warnin
             </div>
 
             {/* Footer */}
-            <div className="px-5 py-3 border-t border-surface-700 flex items-center justify-between">
-              <span className="text-xs text-surface-500">
-                {selectedIds.length > 0
-                  ? `将爬取选中的 ${selectedIds.length} 个武器`
-                  : '请选择要爬取的武器'}
-              </span>
+            <div className="px-5 py-3 border-t border-surface-700 flex items-center justify-between gap-3">
+              <div className="min-w-0 flex flex-col gap-1">
+                <span className="text-xs text-surface-500">
+                  {selectedIds.length > 0
+                    ? `将爬取选中的 ${selectedIds.length} 个${itemLabel}`
+                    : `请选择要爬取的${itemLabel}`}
+                </span>
+                <CrawlSourceBadge sources={source} />
+                {onToggleAuxSource && (
+                  <AuxSourcePicker compact value={auxSources} onChange={onToggleAuxSource} disabled={loading} />
+                )}
+              </div>
               <button
                 onClick={() => onStart(selectedIds)}
                 disabled={selectedIds.length === 0}
@@ -654,7 +679,7 @@ function WeaponLeakCheckModal({ isOpen, onClose, items, loading, onStart, warnin
 }
 
 // ─── 挑战爬虫面板：读取 nanoka 目录 → 选择期数 → 填充当前编辑表单 ───
-function ChallengeCrawlerPanel({ isOpen, onClose, type, editing, onFill }) {
+function ChallengeCrawlerPanel({ isOpen, onClose, type, editing, onFill, auxSources = [], onToggleAuxSource }) {
   // M2：弹层焦点管理
   const ov = useOverlay({ open: isOpen, onClose, label: '挑战数据爬取' })
   const { challengeCatalog, challengeDetail } = useDb()
@@ -668,6 +693,8 @@ function ChallengeCrawlerPanel({ isOpen, onClose, type, editing, onFill }) {
     imaginarium_theater: '幻想真境剧诗',
     perilous_trail: '幽境危战',
   }
+  // 挑战的辅助源只支持玉璃（观测枢没有可用的期次/层数结构化接口）
+  const aliothEnabled = (auxSources || []).includes('alioth')
 
   useEffect(() => {
     if (!isOpen) return
@@ -677,7 +704,7 @@ function ChallengeCrawlerPanel({ isOpen, onClose, type, editing, onFill }) {
     let cancelled = false
     ;(async () => {
       try {
-        const res = await challengeCatalog(type)
+        const res = await challengeCatalog(type, { auxSources: aliothEnabled ? ['alioth'] : [] })
         if (cancelled) return
         if (!res.success) { setError(res.error || '获取目录失败'); setCatalog([]); return }
         setCatalog(res.data || [])
@@ -686,7 +713,7 @@ function ChallengeCrawlerPanel({ isOpen, onClose, type, editing, onFill }) {
       }
     })()
     return () => { cancelled = true }
-  }, [isOpen, type, challengeCatalog])
+  }, [isOpen, type, challengeCatalog, aliothEnabled])
 
   async function handleSelect(item) {
     if (busyId) return
@@ -697,16 +724,22 @@ function ChallengeCrawlerPanel({ isOpen, onClose, type, editing, onFill }) {
     setBusyId(item.id)
     setResult(null)
     try {
-      const res = await challengeDetail(type, item.id)
+      const res = await challengeDetail(type, item.id, {
+        auxSources: aliothEnabled ? ['alioth'] : [],
+        periodName: item.name_zh,
+        begin: item.begin,
+        end: item.end,
+      })
       if (!res.success) {
         setResult({ ok: false, msg: res.error || '获取详情失败' })
         return
       }
       let filled = null
       if (type === 'spiral_abyss') {
-        const r = parseTowerDetail(res.data)
+        const r = parseTowerDetail(res.data, { source: res.auxSource })
         const floorHint = r.hasMonsters ? '' : '（该期 nanoka 第12层暂无怪物数据，怪物未填充）'
-        filled = { type, form: r.form, children: r.children, summary: `已填充「${r.form.name_zh}」：渊月祝福、第12层敌人${floorHint}` }
+        const hpHint = res.auxSource === 'alioth' ? '' : '（nanoka 无深渊真实血量，敌人只填等级）'
+        filled = { type, form: r.form, children: r.children, summary: `已填充「${r.form.name_zh}」：渊月祝福、第12层敌人${floorHint}${hpHint}` }
       } else if (type === 'imaginarium_theater') {
         const r = parseTheaterDetail(res.data)
         filled = { type, form: r.form, children: r.children, summary: '已填充：推荐元素、开幕/特邀角色、回合3/6/8/10 BOSS（圣牌保留现有值）' }
@@ -758,6 +791,10 @@ function ChallengeCrawlerPanel({ isOpen, onClose, type, editing, onFill }) {
           )}
         </div>
 
+        {aliothEnabled && type !== 'spiral_abyss' && (
+          <p className="px-5 pt-1 text-[11px] text-surface-500">玉璃补期目前只支持深境螺旋；剧诗 / 危战仍以 nanoka 目录为准。</p>
+        )}
+
         {/* 结果消息 */}
         {result && (
           <div className={`mx-5 mt-2 px-3 py-2 rounded-lg text-xs flex items-center gap-2 ${
@@ -777,7 +814,7 @@ function ChallengeCrawlerPanel({ isOpen, onClose, type, editing, onFill }) {
           {!error && catalog === null && (
             <div className="flex items-center justify-center gap-2 py-10 text-surface-500 text-sm">
               <Loader2 className="w-5 h-5 animate-spin" />
-              正在读取 nanoka 目录...
+              正在读取挑战目录...
             </div>
           )}
           {!error && catalog !== null && catalog.length === 0 && (
@@ -811,10 +848,20 @@ function ChallengeCrawlerPanel({ isOpen, onClose, type, editing, onFill }) {
         </div>
 
         {/* Footer */}
-        <div className="px-5 py-3 border-t border-surface-700 flex items-center justify-between">
-          <span className="text-xs text-surface-500">来源: gi.nanoka.cc</span>
+        <div className="px-5 py-3 border-t border-surface-700 flex items-end justify-between gap-3">
+          <div className="min-w-0 space-y-2">
+            <CrawlSourceBadge sources={['nanoka', ...(aliothEnabled ? ['alioth'] : [])]} />
+            {onToggleAuxSource && (
+              <AuxSourcePicker
+                value={aliothEnabled ? ['alioth'] : []}
+                onChange={onToggleAuxSource}
+                ids={['alioth']}
+                hint="用于补 nanoka 缺失的深境螺旋期数"
+              />
+            )}
+          </div>
           <button
-            onClick={() => { setResult(null); setError(null); setCatalog(null); challengeCatalog(type).then(res => {
+            onClick={() => { setResult(null); setError(null); setCatalog(null); challengeCatalog(type, { auxSources: aliothEnabled ? ['alioth'] : [] }).then(res => {
               if (res.success) setCatalog(res.data || [])
               else { setError(res.error || '获取目录失败'); setCatalog([]) }
             }).catch(e => { setError(e.message); setCatalog([]) }) }}
@@ -833,13 +880,26 @@ export default function DevToolbar() {
   const { devMode } = useDb()
   const location = useLocation()
   const { clearSelection } = useTerminal()
-  const { crawlCharacter, crawlWeapon, checkMissingWeapons, crawlArtifact, checkMissingArtifacts, crawlWishes, crawlWishImages, downloadBannerImage, cleanupScrapeWindow, query, downloadMaterialImage, checkMissingFoods, checkMissingBooks } = useDb()
-  // DevToolbar 在 <Routes> 外部，useParams() 不可用，手动从路径提取 id
+  const { crawlCharacter, checkMissingCharacters, crawlWeapon, checkMissingWeapons, crawlArtifact, checkMissingArtifacts, crawlWishes, crawlWishImages, downloadBannerImage, cleanupScrapeWindow, query, downloadMaterialImage, checkMissingFoods, checkMissingBooks } = useDb()
+  // DevToolbar 在 <Routes> 外部，useParams() 不可用。
+  // 武器/圣遗物/食物/书籍的详情已并入列表页右侧详情栏，点条目不再改 URL，
+  // 所以这些板块的"当前条目"由页内详情栏广播（见 hooks/useSplitDetail.js），
+  // 路径里的 id 只作为深链进来时的兜底。
+  const [splitDetail, setSplitDetail] = useState({ module: null, id: null })
+  useEffect(() => {
+    const handler = (e) => setSplitDetail(e.detail || { module: null, id: null })
+    window.addEventListener('split-detail-active', handler)
+    return () => window.removeEventListener('split-detail-active', handler)
+  }, [])
+  const splitId = (mod) => (splitDetail.module === mod && splitDetail.id != null ? String(splitDetail.id) : null)
+
   const detailId = location.pathname.match(/^\/characters\/(\d+)/)?.[1] || null
-  const weaponDetailId = location.pathname.match(/^\/weapons\/(\d+)/)?.[1] || null
-  const artifactDetailId = location.pathname.match(/^\/artifacts\/(\d+)/)?.[1] || null
-  const foodDetailId = location.pathname.match(/^\/foods\/(\d+)/)?.[1] || null
-  const bookDetailId = location.pathname.match(/^\/books\/(\d+)/)?.[1] || null
+  const weaponDetailId = location.pathname.match(/^\/weapons\/(\d+)/)?.[1] || splitId('weapons')
+  const artifactDetailId = location.pathname.match(/^\/artifacts\/(\d+)/)?.[1] || splitId('artifacts')
+  const foodDetailId = location.pathname.match(/^\/foods\/(\d+)/)?.[1] || splitId('foods')
+  const bookDetailId = location.pathname.match(/^\/books\/(\d+)/)?.[1] || splitId('books')
+  // 背包列表点击只切详情栏、不改 URL，所以优先用 split-detail 广播的当前条目
+  const materialDetailId = splitId('materials') || location.pathname.match(/^\/materials\/(\d+)/)?.[1] || null
   const [backupListOpen, setBackupListOpen] = useState(false)
   const [backupCreateOpen, setBackupCreateOpen] = useState(false)
   const [crawlerOpen, setCrawlerOpen] = useState(false)
@@ -878,6 +938,12 @@ export default function DevToolbar() {
   const [leakCheckItems, setLeakCheckItems] = useState([])
   const [leakCheckWarning, setLeakCheckWarning] = useState(null)
 
+  // ── 角色查漏弹窗状态 ──
+  const [charLeakCheckOpen, setCharLeakCheckOpen] = useState(false)
+  const [charLeakCheckLoading, setCharLeakCheckLoading] = useState(false)
+  const [charLeakCheckItems, setCharLeakCheckItems] = useState([])
+  const [charLeakCheckWarning, setCharLeakCheckWarning] = useState(null)
+
   // ── 圣遗物爬虫状态 ──
   const [artifactCrawlerOpen, setArtifactCrawlerOpen] = useState(false)
   const [artifactName, setArtifactName] = useState('')
@@ -915,6 +981,10 @@ export default function DevToolbar() {
   const [foodLeakGroups, setFoodLeakGroups] = useState([])
   const [foodLeakWarning, setFoodLeakWarning] = useState(null)
 
+  // ── 材料爬虫（背包单条）──
+  // 只更新当前打开的材料；落库后由 MaterialCrawler 广播 material-data-changed。
+  const materialCrawler = useMaterialCrawler()
+
   // ── 书籍爬虫 ──
   // 与食物爬虫同构：逻辑在 components/BookCrawler.jsx，进度面板复用 CrawlerPanel。
   const bookCrawler = useBookCrawler({
@@ -943,22 +1013,28 @@ export default function DevToolbar() {
   const isCharacterPage = location.pathname.startsWith('/characters')
   const isDetailPage = location.pathname.startsWith('/characters/') && !!detailId
   const isWeaponPage = location.pathname.startsWith('/weapons')
-  const isWeaponDetailPage = location.pathname.startsWith('/weapons/') && !!weaponDetailId
+  const isWeaponDetailPage = location.pathname.startsWith('/weapons') && !!weaponDetailId
   const isMaterialPage = location.pathname.startsWith('/materials')
   const isFoodPage = location.pathname.startsWith('/foods')
-  const isFoodDetailPage = location.pathname.startsWith('/foods/') && !!foodDetailId
+  const isFoodDetailPage = location.pathname.startsWith('/foods') && !!foodDetailId
   const isBookPage = location.pathname.startsWith('/books')
-  const isBookDetailPage = location.pathname.startsWith('/books/') && !!bookDetailId
+  const isBookDetailPage = location.pathname.startsWith('/books') && !!bookDetailId
   const isArtifactPage = location.pathname.startsWith('/artifacts')
-  const isArtifactDetailPage = location.pathname.startsWith('/artifacts/') && !!artifactDetailId
+  const isArtifactDetailPage = location.pathname.startsWith('/artifacts') && !!artifactDetailId
   const isWishPage = location.pathname.startsWith('/wishes')
   const isTerminalPage = location.pathname === '/terminal'
   const isChallengePage = location.pathname.startsWith('/challenges')
 
   // ── 挑战爬虫状态（由 ChallengesPage 上报当前类型与编辑弹窗状态）──
   const [challengeCrawlerOpen, setChallengeCrawlerOpen] = useState(false)
+  const [gallerySizeOpen, setGallerySizeOpen] = useState(false)
   const [challengeType, setChallengeType] = useState('perilous_trail')
   const [challengeEditing, setChallengeEditing] = useState(false)
+
+  // 辅助源（玉璃 / 观测枢）：各爬虫模块共用一份，跨导航保留
+  const [auxSources, setAuxSources] = useState(loadAuxSources)
+  useEffect(() => { saveAuxSources(auxSources) }, [auxSources])
+  const toggleAux = (id) => setAuxSources(prev => toggleAuxSource(prev, id))
 
   useEffect(() => {
     function handleState(e) {
@@ -1232,6 +1308,7 @@ export default function DevToolbar() {
         await query('DELETE FROM character_ascension_materials WHERE character_id = ?', [t.id])
         await query('DELETE FROM character_talent_materials WHERE character_id = ?', [t.id])
         await query('DELETE FROM character_stories WHERE character_id = ?', [t.id])
+        await query('DELETE FROM character_voices WHERE character_id = ?', [t.id])
         await query('DELETE FROM character_outfits WHERE character_id = ?', [t.id])
         await query(`UPDATE characters SET 
           title_zh = NULL, rarity = 5, element_id = NULL, weapon_type_id = NULL, region_id = NULL,
@@ -1255,6 +1332,12 @@ export default function DevToolbar() {
     if (runningRef.current) return
     const list = tasks.length > 0 ? [...tasks] : buildTaskList()
     if (list.length === 0) return
+    await runCharacterCrawl(list)
+  }
+
+  // 供普通爬虫和「查漏模式」共用：按传入的任务列表批量爬取并落库
+  async function runCharacterCrawl(list) {
+    if (runningRef.current || list.length === 0) return
     setTasks(list)
     runningRef.current = true
     setRunning(true)
@@ -1282,11 +1365,24 @@ export default function DevToolbar() {
         ))
 
         try {
-          const res = await crawlCharacter(task.name)
+          const res = await crawlCharacter(task.name, { auxSources })
           if (res.success) {
             await saveCharacterData(task.id, res.data, crawlCategories)
+            let audioMessage = ''
+            const wantsVoices = !crawlCategories || crawlCategories.includes('voices')
+            if (wantsVoices) {
+              setTasks(prev => prev.map((t, idx) =>
+                idx === i ? { ...t, status: 'running', message: '补抓语音音频...' } : t
+              ))
+              try {
+                const audio = await window.electronAPI.crawlCharacterVoiceAudio(task.name, res.data.voices || [])
+                if (!audio?.success) audioMessage = `；音频补抓失败：${audio?.error || '未知错误'}`
+              } catch (e) {
+                audioMessage = `；音频补抓失败：${e.message}`
+              }
+            }
             setTasks(prev => prev.map((t, idx) =>
-              idx === i ? { ...t, status: 'done', message: '完成' } : t
+              idx === i ? { ...t, status: 'done', message: `完成${audioMessage}` } : t
             ))
           } else {
             setTasks(prev => prev.map((t, idx) =>
@@ -1330,6 +1426,26 @@ export default function DevToolbar() {
     const selected = new Set(categories && categories.length > 0
       ? categories
       : CHARACTER_CRAWL_CATEGORIES.map(c => c.key))
+
+    // 查漏模式可能爬到数据库里还没有的新角色：先补一行最小记录，后面的
+    // 分类保存才有 UPDATE 的目标。已有角色不会走到 INSERT。
+    const existing = await query('SELECT id FROM characters WHERE id = ?', [charId])
+    if (!(existing.data || []).length) {
+      const nameZh = data.name_zh || data.name || ''
+      if (!nameZh) throw new Error('爬取结果缺少角色名称，无法新建角色')
+      await query(
+        `INSERT INTO characters (
+          id, name_zh, name_en, title_zh, rarity, element_id, weapon_type_id, region_id,
+          birthday, affiliation, release_date, constellation_zh, description_zh
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        [
+          charId, nameZh, data.name_en || '', data.title_zh || '', data.rarity || 5,
+          data.element_id ?? null, data.weapon_type_id ?? null, data.region_id ?? null,
+          data.birthday || '', data.affiliation || '', data.release_date || '',
+          data.constellation_zh || '', data.description_zh || '',
+        ]
+      )
+    }
 
     // ── 基础信息：覆盖 ──
     if (selected.has('basic')) {
@@ -1430,16 +1546,31 @@ export default function DevToolbar() {
       }
     }
 
+    // ── 角色语音：覆盖（只存文字）──
+    // 语音页抓取失败时 data.voice_error 有值、voices 为空：这时保留库里旧语音，
+    // 不能因为一次网络/WAF 失败就把已有数据清空。
+    if (selected.has('voices') && !data.voice_error) {
+      await query('DELETE FROM character_voices WHERE character_id = ?', [charId])
+      for (const v of (data.voices || [])) {
+        if (!v || !v.content) continue
+        await query(
+          `INSERT INTO character_voices (character_id, category, title, content, sort_order, source_url) VALUES (?, ?, ?, ?, ?, ?)`,
+          [charId, v.category || '角色语音', v.title || '未命名', v.content, v.sort_order || 0, data.voice_source_url || '']
+        )
+      }
+    }
+
     // ── 时装：覆盖 ──
     if (selected.has('outfits')) {
       await query('DELETE FROM character_outfits WHERE character_id = ?', [charId])
       const sortedOutfits = [...(data.outfits || [])].sort((a, b) => (b.is_default || 0) - (a.is_default || 0))
       for (const o of sortedOutfits) {
         await query(
-          `INSERT INTO character_outfits (character_id, name_zh, description_zh, image, is_default) VALUES (?, ?, ?, ?, ?)`,
-          [charId, o.name_zh, o.description_zh || '', extractImageFile(o.image), o.is_default || 0]
+          `INSERT INTO character_outfits (character_id, name_zh, description_zh, image, avatar_image, is_default) VALUES (?, ?, ?, ?, ?, ?)`,
+          [charId, o.name_zh, o.description_zh || '', extractImageFile(o.image), extractImageFile(o.avatar_image), o.is_default || 0]
         )
         if (o.image) downloadMaterialImage(o.image).catch(() => {})
+        if (o.avatar_image) downloadMaterialImage(o.avatar_image).catch(() => {})
       }
     }
 
@@ -1538,6 +1669,20 @@ export default function DevToolbar() {
       return selectedFoods.map(f => ({ id: f.id, name: f.name_zh }))
     }
     return []
+  }
+
+  async function openMaterialCrawler() {
+    const id = materialDetailId
+    if (!id) {
+      alert('请先打开一个材料条目')
+      return
+    }
+    let name = ''
+    try {
+      const res = await query('SELECT name_zh FROM materials WHERE id = ?', [id])
+      name = (res.data && res.data[0] && res.data[0].name_zh) || ''
+    } catch (_) {}
+    materialCrawler.start({ id, name: name || `#${id}` }, { title: `材料爬虫 · ${name || id}`, auxSources })
   }
 
   function openFoodCrawler() {
@@ -1687,11 +1832,13 @@ export default function DevToolbar() {
   }
 
   function buildWeaponTaskList() {
-    if (isWeaponDetailPage && weaponName && weaponId) {
-      return [{ id: weaponId, name: weaponName, status: 'pending', message: '' }]
-    }
+    // 列表页的右侧详情栏也会让 isWeaponDetailPage 为 true；
+    // 只要用户勾选了武器，就必须按勾选列表爬，不能被当前详情栏覆盖成单条。
     if (selectedWeapons.length > 0) {
       return selectedWeapons.map(w => ({ id: w.id, name: w.name_zh, status: 'pending', message: '' }))
+    }
+    if (isWeaponDetailPage && weaponName && weaponId) {
+      return [{ id: weaponId, name: weaponName, status: 'pending', message: '' }]
     }
     return []
   }
@@ -1813,7 +1960,7 @@ export default function DevToolbar() {
       setWeaponTasks(prev => prev.map((t, idx) => idx === i ? { ...t, status: 'running', message: '爬取中...' } : t))
 
       try {
-        const res = await crawlWeapon(task.name, { weaponId: task.id, fastMode: weaponFastMode, crawlMode: weaponCrawlMode })
+        const res = await crawlWeapon(task.name, { weaponId: task.id, fastMode: weaponFastMode, crawlMode: weaponCrawlMode, auxSources })
         if (res.success) {
           await saveWeaponData(task.id, res.data)
           setWeaponTasks(prev => prev.map((t, idx) => idx === i ? { ...t, status: 'done', message: '完成' } : t))
@@ -1844,9 +1991,9 @@ export default function DevToolbar() {
   }
 
   async function clearWeaponData() {
-    const targets = isWeaponDetailPage && weaponId
-      ? [{ id: weaponId, name: weaponName }]
-      : selectedWeapons
+    const targets = selectedWeapons.length > 0
+      ? selectedWeapons
+      : (isWeaponDetailPage && weaponId ? [{ id: weaponId, name: weaponName }] : [])
     if (targets.length === 0) return
     if (!window.confirm(`确定清除 ${targets.length} 个武器的天赋/命座/材料/故事/衣装数据？\n（基础信息和属性将保留）`)) return
     for (const w of targets) {
@@ -1858,11 +2005,13 @@ export default function DevToolbar() {
   // ── 圣遗物爬虫逻辑 ──
 
   function buildArtifactTaskList() {
-    if (isArtifactDetailPage && artifactName && artifactId) {
-      return [{ id: artifactId, name: artifactName, status: 'pending', message: '' }]
-    }
+    // 同武器：列表页右侧详情栏也会让 isArtifactDetailPage 为 true，
+    // 勾选多个圣遗物时应优先按勾选列表爬。
     if (selectedArtifacts.length > 0) {
       return selectedArtifacts.map(a => ({ id: a.id, name: a.name_zh, status: 'pending', message: '' }))
+    }
+    if (isArtifactDetailPage && artifactName && artifactId) {
+      return [{ id: artifactId, name: artifactName, status: 'pending', message: '' }]
     }
     return []
   }
@@ -1891,6 +2040,29 @@ export default function DevToolbar() {
     }
 
     const exists = nameExists || idExists
+
+    // 0. 先下载部件图标，再用**实际落盘的文件名**写库。
+    // 扩展名由主进程按内容嗅探（nanoka 素材是 webp），写死 `.webp` 一旦嗅探结果不同就对不上盘。
+    const imgKeys = ['flower_image', 'plume_image', 'sands_image', 'goblet_image', 'circlet_image']
+    const prevFlowerImage = data.flower_image
+    let failedIcons = 0
+    await Promise.all(imgKeys.map(async (key) => {
+      const imgFile = data[key]
+      if (!imgFile) return
+      const iconName = String(imgFile).replace(/\.[a-z0-9]+$/i, '')
+      if (!iconName) return
+      try {
+        const dl = await downloadMaterialImage(iconName)
+        if (dl && dl.success && dl.filename) data[key] = dl.filename
+        else failedIcons++
+      } catch (_) {
+        failedIcons++
+      }
+    }))
+    // 套装图沿用生之花（保持原来的回退关系；文件名可能刚从 .webp 变成真实扩展名）
+    if (prevFlowerImage && data.flower_image && (!data.image || data.image === prevFlowerImage)) {
+      data.image = data.flower_image
+    }
 
     // Build field updates
     const fields = []
@@ -1924,21 +2096,7 @@ export default function DevToolbar() {
       )
     }
 
-    // Download artifact images (parallel background)
-    const imgKeys = ['flower_image', 'plume_image', 'sands_image', 'goblet_image', 'circlet_image']
-    const imgPromises = []
-    for (const key of imgKeys) {
-      const imgFile = data[key]
-      if (imgFile) {
-        const iconName = imgFile.replace(/\.webp$/, '')
-        if (iconName) {
-          imgPromises.push(downloadMaterialImage(iconName).catch(() => {}))
-        }
-      }
-    }
-    if (imgPromises.length > 0) {
-      await Promise.all(imgPromises)
-    }
+    return { failedIcons }
   }
 
   async function startArtifactCrawl() {
@@ -1962,14 +2120,16 @@ export default function DevToolbar() {
       setArtifactTasks(prev => prev.map((t, idx) => idx === i ? { ...t, status: 'running', message: '爬取中...' } : t))
 
       try {
-        const res = await crawlArtifact(task.name, { artifactId: task.id, fastMode: artifactFastMode, crawlMode: artifactCrawlMode })
+        const res = await crawlArtifact(task.name, { artifactId: task.id, fastMode: artifactFastMode, crawlMode: artifactCrawlMode, auxSources })
         if (res.success && res.data) {
           // Update task name from crawled data
           if (res.data.name_zh) {
             setArtifactTasks(prev => prev.map((t, idx) => idx === i ? { ...t, name: res.data.name_zh } : t))
           }
-          await saveArtifactData(task.id, res.data)
-          setArtifactTasks(prev => prev.map((t, idx) => idx === i ? { ...t, status: 'done', message: '完成' } : t))
+          const { failedIcons } = await saveArtifactData(task.id, res.data)
+          setArtifactTasks(prev => prev.map((t, idx) => idx === i
+            ? { ...t, status: 'done', message: failedIcons ? `完成（${failedIcons} 张图标下载失败）` : '完成' }
+            : t))
         } else {
           setArtifactTasks(prev => prev.map((t, idx) => idx === i ? { ...t, status: 'error', message: res.error || '失败' } : t))
         }
@@ -1997,9 +2157,9 @@ export default function DevToolbar() {
   }
 
   async function clearArtifactData() {
-    const targets = isArtifactDetailPage && artifactId
-      ? [{ id: artifactId, name: artifactName }]
-      : selectedArtifacts
+    const targets = selectedArtifacts.length > 0
+      ? selectedArtifacts
+      : (isArtifactDetailPage && artifactId ? [{ id: artifactId, name: artifactName }] : [])
     if (targets.length === 0) return
     if (!window.confirm(`确定清除 ${targets.length} 个圣遗物的套装效果/部件/故事数据？\n（名称和ID将保留）`)) return
     for (const a of targets) {
@@ -2060,12 +2220,14 @@ export default function DevToolbar() {
         setArtifactTasks(prev => prev.map((t, idx) => idx === i ? { ...t, status: 'running', message: '爬取中...' } : t))
 
         try {
-          const res = await crawlArtifact(task.name, { artifactId: task.id, fastMode: artifactFastMode, crawlMode: 'full' })
+          const res = await crawlArtifact(task.name, { artifactId: task.id, fastMode: artifactFastMode, crawlMode: 'full', auxSources })
           if (res.success && res.data) {
             const crawledName = res.data.name_zh || `圣遗物${task.id}`
             setArtifactTasks(prev => prev.map((t, idx) => idx === i ? { ...t, name: crawledName } : t))
-            await saveArtifactData(task.id, res.data)
-            setArtifactTasks(prev => prev.map((t, idx) => idx === i ? { ...t, status: 'done', message: '完成' } : t))
+            const { failedIcons } = await saveArtifactData(task.id, res.data)
+            setArtifactTasks(prev => prev.map((t, idx) => idx === i
+              ? { ...t, status: 'done', message: failedIcons ? `完成（${failedIcons} 张图标下载失败）` : '完成' }
+              : t))
           } else {
             setArtifactTasks(prev => prev.map((t, idx) => idx === i ? { ...t, status: 'error', message: res.error || '失败' } : t))
           }
@@ -2085,6 +2247,65 @@ export default function DevToolbar() {
       setArtifactRunning(false)
       artifactRunningRef.current = false
     }
+  }
+
+  // ── 角色查漏：比对 nanoka 全量角色目录，列出本地未收录的角色 ──
+  async function openCharacterLeakCheck() {
+    if (runningRef.current) return
+    setCharLeakCheckLoading(true)
+    setCharLeakCheckItems([])
+    setCharLeakCheckWarning(null)
+    setCharLeakCheckOpen(true)
+    try {
+      const res = await checkMissingCharacters()
+      if (!res.success) {
+        alert('获取角色列表失败: ' + (res.error || '未知错误'))
+        setCharLeakCheckOpen(false)
+        return
+      }
+      if (res.versionFallback) {
+        setCharLeakCheckWarning(`未能获取最新数据版本（manifest 请求失败），当前使用 ${res.version || '未知'} 数据检测，结果可能不准确`)
+      }
+      const onlineIds = res.ids || []
+      const dbRes = await query('SELECT id FROM characters')
+      const dbIds = new Set((dbRes.data || []).map(c => c.id))
+      const missing = onlineIds.filter(id => !dbIds.has(id))
+
+      if (missing.length === 0) {
+        alert('数据库中的角色已齐全！')
+        setCharLeakCheckOpen(false)
+        return
+      }
+
+      const names = res.names || {}
+      setCharLeakCheckItems(missing.map(id => ({
+        id,
+        name: (names[id] && names[id].zh) || `ID:${id}`,
+        nameEn: (names[id] && names[id].en) || '',
+      })))
+    } catch (e) {
+      alert('查漏失败: ' + (e.message || '未知错误'))
+      setCharLeakCheckOpen(false)
+    } finally {
+      setCharLeakCheckLoading(false)
+    }
+  }
+
+  // ── 角色查漏：按勾选的新角色建立任务并复用批量爬取 ──
+  async function startCharacterLeakCrawl(selectedIds) {
+    setCharLeakCheckOpen(false)
+    const list = selectedIds.map(id => {
+      const item = charLeakCheckItems.find(x => x.id === id)
+      return {
+        id,
+        name: (item && item.name) || `ID:${id}`,
+        status: 'pending',
+        message: '',
+      }
+    })
+    if (list.length === 0) return
+    setCrawlerOpen(true)
+    await runCharacterCrawl(list)
   }
 
   // ── 查漏模式：检测数据库中缺少的武器，弹出选择框供用户勾选 ──
@@ -2169,7 +2390,7 @@ export default function DevToolbar() {
 
       try {
         // 先爬取获取名称
-        const res = await crawlWeapon(task.name, { weaponId: task.id, fastMode: weaponFastMode, crawlMode: 'full' })
+        const res = await crawlWeapon(task.name, { weaponId: task.id, fastMode: weaponFastMode, crawlMode: 'full', auxSources })
         if (res.success && res.data) {
           // 更新任务名称
           const crawledName = res.data.name_zh || `武器${task.id}`
@@ -2654,6 +2875,7 @@ export default function DevToolbar() {
           <>
             <button
               onClick={openCrawler}
+              title="爬取角色数据 · 数据源：nanoka；角色语音文本来自 bilibili wiki"
               className={`flex items-center gap-1.5 px-2.5 py-1 rounded text-xs transition-colors ${
                 crawlerRunning ? 'text-primary-300 bg-primary-500/15 hover:bg-primary-500/25' :
                 crawlerPaused ? 'text-amber-300 bg-amber-500/10 hover:bg-amber-500/20' :
@@ -2677,6 +2899,15 @@ export default function DevToolbar() {
             {isCharacterPage && (
               <>
                 <button
+                  onClick={openCharacterLeakCheck}
+                  disabled={running}
+                  title="比对 nanoka 全量角色目录，找出未收录角色并逐个爬取"
+                  className="flex items-center gap-1.5 px-2.5 py-1 rounded text-xs text-amber-400 hover:text-amber-300 hover:bg-amber-500/10 transition-colors disabled:opacity-50"
+                >
+                  <Bug className="w-3 h-3" />
+                  查漏模式
+                </button>
+                <button
                   onClick={clearCharacterData}
                   className="flex items-center gap-1.5 px-2.5 py-1 rounded text-xs text-red-400 hover:text-red-300 hover:bg-red-500/10 transition-colors"
                 >
@@ -2696,6 +2927,7 @@ export default function DevToolbar() {
           <>
             <button
               onClick={openWeaponCrawler}
+              title="爬取武器数据 · 数据源：nanoka + GitLab 故事 + Lunaris 抽卡图"
               className={`flex items-center gap-1.5 px-2.5 py-1 rounded text-xs transition-colors ${
                 weaponRunning && !weaponPaused ? 'text-primary-300 bg-primary-500/15 hover:bg-primary-500/25' :
                 weaponRunning && weaponPaused ? 'text-amber-300 bg-amber-500/10 hover:bg-amber-500/20' :
@@ -2711,7 +2943,7 @@ export default function DevToolbar() {
               {weaponRunning && weaponTasks.length > 0 && (
                 <span className="text-[10px]">({weaponTasks.filter(t => t.status === 'done').length}/{weaponTasks.length})</span>
               )}
-              {!weaponRunning && selectedWeapons.length > 0 && !isWeaponDetailPage && (
+              {!weaponRunning && selectedWeapons.length > 0 && (
                 <span className="text-[10px]">({selectedWeapons.length})</span>
               )}
             </button>
@@ -2724,13 +2956,14 @@ export default function DevToolbar() {
                 >
                   <Trash2 className="w-3 h-3" />
                   清除数据
-                  {!isWeaponDetailPage && selectedWeapons.length > 0 && (
+                  {selectedWeapons.length > 0 && (
                     <span className="text-[10px]">({selectedWeapons.length})</span>
                   )}
                 </button>
                 <button
                   onClick={openWeaponLeakCheck}
                   disabled={weaponRunning}
+                  title="比对 nanoka 线上目录，找出未收录 / 缺故事的武器"
                   className="flex items-center gap-1.5 px-2.5 py-1 rounded text-xs text-amber-400 hover:text-amber-300 hover:bg-amber-500/10 transition-colors disabled:opacity-50"
                 >
                   <Bug className="w-3 h-3" />
@@ -2752,6 +2985,35 @@ export default function DevToolbar() {
             类型修复
             {selectedMats.length > 0 && (
               <span className="text-[10px]">({selectedMats.length})</span>
+            )}
+          </button>
+        )}
+
+        {/* 材料爬虫的源选择必须放在按钮旁：材料爬虫点开即开始，面板里的选择来不及改 */}
+        {isMaterialPage && (
+          <AuxSourcePicker compact value={auxSources} onChange={toggleAux} disabled={materialCrawler.running} />
+        )}
+
+        {/* 材料爬虫按钮 — 背包页面显示，更新当前打开条目的文字与图片 */}
+        {(isMaterialPage || materialCrawler.running) && (
+          <button
+            onClick={openMaterialCrawler}
+            disabled={materialCrawler.running || !materialDetailId}
+            className={`flex items-center gap-1.5 px-2.5 py-1 rounded text-xs transition-colors disabled:cursor-not-allowed disabled:opacity-40 ${
+              materialCrawler.running && !materialCrawler.paused ? 'text-primary-300 bg-primary-500/15 hover:bg-primary-500/25' :
+              materialCrawler.running && materialCrawler.paused ? 'text-amber-300 bg-amber-500/10 hover:bg-amber-500/20' :
+              'text-primary-400 hover:text-primary-300 hover:bg-primary-500/10'
+            }`}
+            title={materialDetailId ? '爬取当前材料并覆盖文字与图片' : '请先打开一个材料条目'}
+          >
+            {materialCrawler.running
+              ? <Loader2 className="w-3 h-3 animate-spin" />
+              : <Bug className="w-3 h-3" />}
+            材料爬虫
+            {materialCrawler.running && materialCrawler.tasks.length > 0 && (
+              <span className="text-[10px]">
+                ({materialCrawler.tasks.filter(t => t.status === 'done').length}/{materialCrawler.tasks.length})
+              </span>
             )}
           </button>
         )}
@@ -2778,7 +3040,7 @@ export default function DevToolbar() {
                   ({foodCrawler.tasks.filter(t => t.status === 'done').length}/{foodCrawler.tasks.length})
                 </span>
               )}
-              {!foodCrawler.running && !isFoodDetailPage && selectedFoods.length > 0 && (
+              {!foodCrawler.running && selectedFoods.length > 0 && (
                 <span className="text-[10px]">({selectedFoods.length})</span>
               )}
             </button>
@@ -2786,7 +3048,7 @@ export default function DevToolbar() {
               onClick={openFoodLeakCheck}
               disabled={foodCrawler.running}
               className="flex items-center gap-1.5 px-2.5 py-1 rounded text-xs text-amber-400 hover:text-amber-300 hover:bg-amber-500/10 transition-colors disabled:opacity-50"
-              title="比对 nanoka 线上目录，找出未收录 / 缺烹饪材料 / 形态不全的条目"
+              title="比对 nanoka 与 bilibili wiki / 米游社观测枢，找出未收录 / 缺烹饪材料 / 形态不全的条目"
             >
               <Search className="w-3 h-3" />
               查漏补缺
@@ -2816,7 +3078,7 @@ export default function DevToolbar() {
                   ({bookCrawler.tasks.filter(t => t.status === 'done').length}/{bookCrawler.tasks.length})
                 </span>
               )}
-              {!bookCrawler.running && !isBookDetailPage && selectedBooks.length > 0 && (
+              {!bookCrawler.running && selectedBooks.length > 0 && (
                 <span className="text-[10px]">({selectedBooks.length})</span>
               )}
             </button>
@@ -2824,7 +3086,7 @@ export default function DevToolbar() {
               onClick={openBookLeakCheck}
               disabled={bookCrawler.running}
               className="flex items-center gap-1.5 px-2.5 py-1 rounded text-xs text-amber-400 hover:text-amber-300 hover:bg-amber-500/10 transition-colors disabled:opacity-50"
-              title="比对 bilibili wiki 与米游社观测枢，找出未收录 / 缺筛选元数据 / 缺正文的条目"
+              title="比对 bilibili wiki / 米游社观测枢 / HoYoLAB wiki，找出未收录 / 缺筛选元数据 / 缺正文的条目"
             >
               <Search className="w-3 h-3" />
               查漏补缺
@@ -2837,6 +3099,7 @@ export default function DevToolbar() {
           <>
             <button
               onClick={openArtifactCrawler}
+              title="爬取圣遗物数据 · 数据源：nanoka + GitLab 故事"
               className={`flex items-center gap-1.5 px-2.5 py-1 rounded text-xs transition-colors ${
                 artifactRunning && !artifactPaused ? 'text-primary-300 bg-primary-500/15 hover:bg-primary-500/25' :
                 artifactRunning && artifactPaused ? 'text-amber-300 bg-amber-500/10 hover:bg-amber-500/20' :
@@ -2852,7 +3115,7 @@ export default function DevToolbar() {
               {artifactRunning && artifactTasks.length > 0 && (
                 <span className="text-[10px]">({artifactTasks.filter(t => t.status === 'done').length}/{artifactTasks.length})</span>
               )}
-              {!artifactRunning && selectedArtifacts.length > 0 && !isArtifactDetailPage && (
+              {!artifactRunning && selectedArtifacts.length > 0 && (
                 <span className="text-[10px]">({selectedArtifacts.length})</span>
               )}
             </button>
@@ -2865,13 +3128,14 @@ export default function DevToolbar() {
                 >
                   <Trash2 className="w-3 h-3" />
                   清除数据
-                  {!isArtifactDetailPage && selectedArtifacts.length > 0 && (
+                  {selectedArtifacts.length > 0 && (
                     <span className="text-[10px]">({selectedArtifacts.length})</span>
                   )}
                 </button>
                 <button
                   onClick={startArtifactLeakCheckCrawl}
                   disabled={artifactRunning}
+                  title="比对 nanoka 线上目录，找出未收录 / 缺故事的圣遗物"
                   className="flex items-center gap-1.5 px-2.5 py-1 rounded text-xs text-amber-400 hover:text-amber-300 hover:bg-amber-500/10 transition-colors disabled:opacity-50"
                 >
                   <Bug className="w-3 h-3" />
@@ -2887,6 +3151,7 @@ export default function DevToolbar() {
           <>
             <button
               onClick={() => { setWishCrawlerOpen(true); if (!wishRunning) startWishCrawl() }}
+              title="爬取往期祈愿 · 数据源：bilibili wiki"
               className={`flex items-center gap-1.5 px-2.5 py-1 rounded text-xs transition-colors ${
                 wishRunning && !wishPaused ? 'text-primary-300 bg-primary-500/15 hover:bg-primary-500/25' :
                 wishRunning && wishPaused ? 'text-amber-300 bg-amber-500/10 hover:bg-amber-500/20' :
@@ -2903,6 +3168,7 @@ export default function DevToolbar() {
               <button
                 onClick={() => { setWishCrawlerOpen(true); if (!wishRunning) startWishFixCrawl() }}
                 disabled={wishRunning}
+                title="修复卡池图 · 数据源：bilibili wiki"
                 className="flex items-center gap-1.5 px-2.5 py-1 rounded text-xs text-amber-400 hover:text-amber-300 hover:bg-amber-500/10 transition-colors disabled:opacity-50"
               >
                 <Bug className="w-3 h-3" />
@@ -2933,12 +3199,23 @@ export default function DevToolbar() {
         {isChallengePage && (
           <button
             onClick={() => setChallengeCrawlerOpen(true)}
+            title="爬取挑战目录与详情 · 数据源：nanoka"
             className="flex items-center gap-1.5 px-2.5 py-1 rounded text-xs text-primary-400 hover:text-primary-300 hover:bg-primary-500/10 transition-colors"
           >
             <Bug className="w-3 h-3" />
             挑战爬虫
           </button>
         )}
+
+        {/* 画廊卡片大小默认值 — 面板本身可以随时打开（默认值存在基准库，与当前页面无关） */}
+        <button
+          onClick={() => setGallerySizeOpen(true)}
+          title="画廊卡片大小默认值（写入基准库）"
+          className="flex items-center gap-1.5 px-2.5 py-1 rounded text-xs text-surface-400 hover:text-surface-200 hover:bg-surface-700 transition-colors"
+        >
+          <LayoutGrid className="w-3 h-3" />
+          画廊尺寸
+        </button>
 
       </div>
 
@@ -2965,6 +3242,9 @@ export default function DevToolbar() {
             ? []
             : CHARACTER_CRAWL_CATEGORIES.map(c => c.key)
         )}
+        source={['nanoka', 'biligame', ...auxSources]}
+        auxSources={auxSources}
+        onToggleAuxSource={toggleAux}
       />
       <CrawlerPanel
         isOpen={weaponCrawlerOpen}
@@ -2981,6 +3261,9 @@ export default function DevToolbar() {
         onToggleFastMode={() => setWeaponFastMode(prev => !prev)}
         crawlMode={weaponCrawlMode}
         onToggleCrawlMode={setWeaponCrawlMode}
+        source={['nanoka', 'gitlab', 'lunaris', ...auxSources]}
+        auxSources={auxSources}
+        onToggleAuxSource={toggleAux}
       />
       <CrawlerPanel
         isOpen={artifactCrawlerOpen}
@@ -2997,14 +3280,50 @@ export default function DevToolbar() {
         onToggleFastMode={() => setArtifactFastMode(prev => !prev)}
         crawlMode={artifactCrawlMode}
         onToggleCrawlMode={setArtifactCrawlMode}
+        source={['nanoka', 'gitlab', ...auxSources]}
+        auxSources={auxSources}
+        onToggleAuxSource={toggleAux}
       />
-      <WeaponLeakCheckModal
+      <LeakCheckModal
         isOpen={leakCheckOpen}
         onClose={() => setLeakCheckOpen(false)}
         items={leakCheckItems}
         loading={leakCheckLoading}
         onStart={startWeaponLeakCrawl}
         warning={leakCheckWarning}
+        title="武器查漏"
+        itemLabel="武器"
+        source={['nanoka', 'gitlab', 'lunaris', ...auxSources]}
+        auxSources={auxSources}
+        onToggleAuxSource={toggleAux}
+      />
+      <LeakCheckModal
+        isOpen={charLeakCheckOpen}
+        onClose={() => setCharLeakCheckOpen(false)}
+        items={charLeakCheckItems}
+        loading={charLeakCheckLoading}
+        onStart={startCharacterLeakCrawl}
+        warning={charLeakCheckWarning}
+        title="角色查漏"
+        itemLabel="角色"
+        source={['nanoka', 'biligame', ...auxSources]}
+        auxSources={auxSources}
+        onToggleAuxSource={toggleAux}
+      />
+      <CrawlerPanel
+        isOpen={materialCrawler.open}
+        onClose={() => materialCrawler.setOpen(false)}
+        tasks={materialCrawler.tasks}
+        running={materialCrawler.running}
+        paused={materialCrawler.paused}
+        currentTask={materialCrawler.current}
+        onStart={openMaterialCrawler}
+        onPause={materialCrawler.pause}
+        onResume={materialCrawler.resume}
+        onStop={materialCrawler.stop}
+        source={['nanoka', ...auxSources]}
+        auxSources={auxSources}
+        onToggleAuxSource={toggleAux}
       />
       <CrawlerPanel
         isOpen={foodCrawler.open}
@@ -3017,6 +3336,7 @@ export default function DevToolbar() {
         onPause={foodCrawler.pause}
         onResume={foodCrawler.resume}
         onStop={foodCrawler.stop}
+        source={['nanoka', 'biligame', 'mihoyoWiki']}
       />
       <FoodLeakCheckModal
         isOpen={foodLeakOpen}
@@ -3041,6 +3361,7 @@ export default function DevToolbar() {
         onPause={bookCrawler.pause}
         onResume={bookCrawler.resume}
         onStop={bookCrawler.stop}
+        source={['biligame', 'mihoyoWiki', 'hoyolabWiki']}
       />
       <BookLeakCheckModal
         isOpen={bookLeakOpen}
@@ -3067,12 +3388,19 @@ export default function DevToolbar() {
         onStop={stopWishCrawl}
         crawlMode={'full'}
         onToggleCrawlMode={() => {}}
+        source={['biligame']}
+      />
+      <GallerySizeDefaultsModal
+        isOpen={gallerySizeOpen}
+        onClose={() => setGallerySizeOpen(false)}
       />
       <ChallengeCrawlerPanel
         isOpen={challengeCrawlerOpen}
         onClose={() => setChallengeCrawlerOpen(false)}
         type={challengeType}
         editing={challengeEditing}
+        auxSources={auxSources}
+        onToggleAuxSource={toggleAux}
         onFill={(filled) => {
           // 填充数据交给 ChallengesPage 应用到当前编辑表单
           window.dispatchEvent(new CustomEvent('challenge-crawl-fill', { detail: filled }))

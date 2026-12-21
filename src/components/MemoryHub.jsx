@@ -4,12 +4,14 @@ import { useDb } from '../context/DbContext'
 import { useShortcut } from '../context/ShortcutContext'
 import MapCalibration from './MapCalibration'
 import MarkerCreatorModal from './MarkerCreatorModal'
+import MarkerInstancesModal from './MarkerInstancesModal'
 import TextboxCreatorModal from './TextboxCreatorModal'
 import LayerMapModal from './LayerMapModal'
 import PlacementEditor from './PlacementEditor'
 import Lightbox from './Lightbox'
 import { createIdleQueue } from '../utils/idleLoader'
 import { buildMarkerOverlapGroups } from '../utils/markerOverlap.mjs'
+import { buildPlacementInventory, pickLocateZoom } from '../utils/markerInstances.mjs'
 import {
   constrainMapViewCenter,
   getCenteredMapViewCenter,
@@ -25,10 +27,10 @@ import {
   tileCacheSatisfies,
 } from '../utils/tileResolution.mjs'
 import {
-  Compass, Map as MapIcon, Plus, Settings, Layers,
+  Compass, Map as MapIcon, MapPin, Plus, Settings, Layers,
   ZoomIn, ZoomOut, Crosshair, Type, Pin, Image,
   ArrowLeft, ArrowRight, ChevronDown, Grid3x3, X,
-  Eye, EyeOff,
+  Eye, EyeOff, TriangleAlert,
 } from 'lucide-react'
 import { useNav } from '../context/NavContext'
 import { notifyDomainSourcesChanged } from '../utils/domainSources'
@@ -48,6 +50,20 @@ function getMaxNativeZoom(config) {
 }
 function clampZoomToNative(z, config) {
   return Math.max(0.01, Math.min(Number(z) || 1, getMaxNativeZoom(config)))
+}
+
+// ── 标点 / 文本框几何量化 ──
+// 标点的 left / top / width / height 都是布局属性，缩放每变一点就要重排上千个节点。
+// 但屏幕上的实际大小只取决于 zoom，所以把「换算用的 zoom」量化成等比档位，
+// 档内用 CSS 变量（--memoryhub-marker-scale / --memoryhub-text-scale）反向补偿，
+// 视觉上仍是精确尺寸，而缩放结算只有在跨档那一次才需要重排。
+const GEOMETRY_ZOOM_STEP = 1.15
+const GEOMETRY_ZOOM_LOG_STEP = Math.log(GEOMETRY_ZOOM_STEP)
+function quantizeGeometryZoom(zoom) {
+  const z = Number(zoom)
+  if (!Number.isFinite(z) || z <= 0) return 1
+  const exponent = Math.round(Math.log(z) / GEOMETRY_ZOOM_LOG_STEP)
+  return GEOMETRY_ZOOM_STEP ** exponent
 }
 
 // ── 标点类型中文映射 ──
@@ -232,7 +248,7 @@ const FullMapImage = memo(({ fullImageSrc, anchorA, scale, mapW, mapH, opacity =
 // catalog: { artifacts: Map<id, {name, image}>, materials: Map<id, {name, image}> }
 // onJump(kind, id): kind = 'artifact' | 'material'
 // ═══════════════════════════════════════
-const TooltipSections = memo(({ tooltip, catalog, onJump, onImageClick, compact = false }) => {
+const TooltipSections = memo(({ tooltip, catalog, onJump, onImageClick, onOpenEnemy, compact = false }) => {
   if (!tooltip) return null
   const artifacts = Array.isArray(tooltip.artifacts) ? tooltip.artifacts : []
   const materials = Array.isArray(tooltip.materials) ? tooltip.materials : []
@@ -252,10 +268,12 @@ const TooltipSections = memo(({ tooltip, catalog, onJump, onImageClick, compact 
             <img key={idx} src={`local-media://${(img || '').trim()}`}
               onClick={!compact && onImageClick ? (e) => { e.stopPropagation(); onImageClick(img) } : undefined}
               className={compact
+                // 悬停浮层只有 288px 宽，且整块是 pointer-events-none（不可点）：
+                // object-contain 保证不裁切；单图限制高度，避免竖图把浮层撑爆
                 ? `rounded-lg border border-white/10 bg-surface-900/60 object-contain ${
-                    images.length === 1 ? 'max-w-full max-h-44' : 'max-w-[45%] max-h-28'
+                    images.length === 1 ? 'max-w-full max-h-32' : 'max-w-[45%] max-h-24'
                   }`
-                : 'w-full max-h-72 rounded-xl object-cover cursor-zoom-in hover:ring-2 hover:ring-amber-500/50 transition-shadow'}
+                : 'w-full max-h-[min(30rem,50vh)] rounded-xl object-contain cursor-zoom-in hover:ring-2 hover:ring-amber-500/50 transition-shadow'}
               draggable={false} />
           ))}
         </div>
@@ -356,6 +374,16 @@ const TooltipSections = memo(({ tooltip, catalog, onJump, onImageClick, compact 
           </div>
         </div>
       )}
+
+      {!compact && tooltip.enemyName && onOpenEnemy && (
+        <button
+          type="button"
+          onClick={(e) => { e.stopPropagation(); onOpenEnemy(tooltip.enemyName) }}
+          className="mt-3 inline-flex items-center gap-1.5 px-2 py-1 rounded-lg bg-amber-500/10 border border-amber-500/30 text-[11px] text-amber-200 hover:bg-amber-500/20 transition-colors pointer-events-auto"
+        >
+          ⚔ 查看敌情档案
+        </button>
+      )}
     </>
   )
 })
@@ -367,7 +395,7 @@ const TooltipSections = memo(({ tooltip, catalog, onJump, onImageClick, compact 
 const MarkerGrid = memo(({
   markers,                // [{ pm, template, isBaseMarker }]
   templateMap,            // Map<markerId, template>
-  zoom,
+  geometryZoom,           // 量化后的缩放：几何只在跨档时重算（见 quantizeGeometryZoom）
   effectiveMarkerSize,
   effectiveLayerHoverZoom,
   layerMode,
@@ -400,7 +428,7 @@ const MarkerGrid = memo(({
     const isCircle = template.marker_type === 'other' || template.marker_type === 'circle'
     const baseSize = effectiveMarkerSize
     const maxWorldSize = Math.max(200, baseSize * 6)
-    const effectiveSize = Math.min(baseSize / Math.max(zoom, 0.05), maxWorldSize)
+    const effectiveSize = Math.min(baseSize / Math.max(geometryZoom, 0.05), maxWorldSize)
     // 分层地图悬停时标点偏移：沿半径向外移动 5%
     let markerOffX = 0, markerOffY = 0
     const isMarkerLayerHovered = hoveredLayerId && pm.layer_id === hoveredLayerId && (layerMode !== 'G' && layerMode !== 'B' && layerMode !== 'F') && effectiveLayerHoverZoom
@@ -525,6 +553,10 @@ const MarkerGrid = memo(({
                     images: Array.isArray(sf.tooltip?.images) && sf.tooltip.images.length > 0
                       ? sf.tooltip.images
                       : ((sf.image || sf.tooltip?.image) ? [sf.image || sf.tooltip.image] : []),
+                    // 仅敌人标点提供「查看敌情档案」入口
+                    enemyName: template?.marker_type === 'enemy'
+                      ? (sf.tooltip?.title || pm.custom_name || template.name_zh || '')
+                      : '',
                   },
                 })
               }
@@ -548,10 +580,10 @@ const MarkerGrid = memo(({
             const offset = (effectiveSize - baseSz) / 2
             const bwRaw = bc.baseBorderWidth ?? 2
             // 屏幕边框恒定 = bwRaw 像素：世界坐标 bw = bwRaw/zoom 抵消外层缩放
-            const bw = bwRaw > 0 ? bwRaw / Math.max(zoom, 0.05) : 0
+            const bw = bwRaw > 0 ? bwRaw / Math.max(geometryZoom, 0.05) : 0
             // 方框圆角同样用世界坐标抵消外层 scale(zoom)，保证屏幕圆角恒定 6px
             // （否则放大时 6px 被放大成 6×zoom，方框会逐渐变成圆形）
-            const cornerRadius = bc.baseType === 'square' ? `${6 / Math.max(zoom, 0.05)}px` : '0'
+            const cornerRadius = bc.baseType === 'square' ? `${6 / Math.max(geometryZoom, 0.05)}px` : '0'
             const shapeStyle = {
               borderRadius: bc.baseType === 'circle' ? '50%' : cornerRadius,
               transform: bc.baseType === 'diamond' ? 'rotate(45deg)' : 'none',
@@ -575,8 +607,8 @@ const MarkerGrid = memo(({
               {template.image_filename ? <img src={`local-media://${(template.image_filename || '').trim()}`} className="w-full h-full object-cover" style={{ borderRadius: '50%' }} decoding="async" draggable={false} /> : <div className="w-5 h-5 rounded-full bg-primary-500/30" />}
             </div>
           ) : (
-            <div className="w-full h-full overflow-hidden" style={{ position: 'relative', zIndex: 1, borderRadius: `${8 / Math.max(zoom, 0.05)}px` }}>
-              {template.image_filename ? <img src={`local-media://${(template.image_filename || '').trim()}`} className="w-full h-full object-cover" decoding="async" draggable={false} /> : <div className="w-full h-full bg-primary-500/30 border border-primary-500/50" style={{ borderRadius: `${8 / Math.max(zoom, 0.05)}px` }} />}
+            <div className="w-full h-full overflow-hidden" style={{ position: 'relative', zIndex: 1, borderRadius: `${8 / Math.max(geometryZoom, 0.05)}px` }}>
+              {template.image_filename ? <img src={`local-media://${(template.image_filename || '').trim()}`} className="w-full h-full object-cover" decoding="async" draggable={false} /> : <div className="w-full h-full bg-primary-500/30 border border-primary-500/50" style={{ borderRadius: `${8 / Math.max(geometryZoom, 0.05)}px` }} />}
             </div>
           )
         })()}
@@ -608,7 +640,8 @@ const MarkerGrid = memo(({
 // ═══════════════════════════════════════
 const TextboxGrid = memo(({
   markers,                // [{ tb, isBaseMarker }]
-  zoom,
+  geometryZoom,           // 量化后的缩放（见 quantizeGeometryZoom）
+
   effectiveTextboxFontSizes,
   effectiveLayerHoverZoom,
   layerMode,
@@ -643,7 +676,7 @@ const TextboxGrid = memo(({
         className={`absolute whitespace-nowrap font-bold text-white leading-none ${fadeIn && !fading ? 'animate-fade-in' : ''}${devMode ? ' pointer-events-auto' : ' pointer-events-none'}${movingTextboxId === tb.id ? ' cursor-move ring-2 ring-yellow-400/60' : ''}${fading ? ' pointer-events-none' : ''}`}
         style={{ left: tb.world_x + tbOffX, top: tb.world_y + tbOffY, opacity: fading ? 0 : (isBaseMarker ? 0.3 : 1), zIndex: isBaseMarker ? 12 : (tb.layer_id ? 22 : 15), transform: 'translate(-50%, -50%) scale(var(--memoryhub-text-scale, 1))', fontSize: (() => {
           const baseFs = effectiveTextboxFontSizes?.[tb.level] ?? 12
-          return baseFs / Math.max(zoom, 0.05)
+          return baseFs / Math.max(geometryZoom, 0.05)
         })(), textShadow: '0 -0.06em 0.03em rgba(60,60,60,0.75), 0 0.06em 0.03em rgba(60,60,60,0.75), -0.06em 0 0.03em rgba(60,60,60,0.75), 0.06em 0 0.03em rgba(60,60,60,0.75)', transition: `${effectiveLayerHoverZoom ? 'left 0.2s ease, top 0.2s ease, ' : ''}opacity 0.3s ease` }}
         onMouseEnter={() => {
           if (tb.layer_id && layerMode !== 'G' && layerMode !== 'B' && layerMode !== 'F' && effectiveLayerHoverZoom) {
@@ -936,7 +969,8 @@ export default function MemoryHub({ initialData }) {
   }
 
   // 定位到世界坐标点：以该点为中心（从材料/圣遗物获取来源跳转到秘境标点）
-  function focusWorldPoint(wx, wy) {
+  // zoomOverride 可选：实例管理器需要切到该标点可见的缩放层级。
+  function focusWorldPoint(wx, wy, zoomOverride) {
     const config = mapConfigRef.current
     if (!config) return
     const rect = mapContainerRef.current?.getBoundingClientRect()
@@ -947,7 +981,10 @@ export default function MemoryHub({ initialData }) {
     // (实际宽 - 800)/2 造成标点水平偏右；同步后其增量计算为 0，定位保持居中。
     containerSize.current = { w: cw, h: ch }
     const dv = config.defaultView
-    const z = clampZoomToNative(dv?.zoom ?? 1, config)
+    const z = clampZoomToNative(
+      Number.isFinite(zoomOverride) ? zoomOverride : (dv?.zoom ?? 1),
+      config,
+    )
     setView(z, worldToViewCenter(wx, wy, z), config)
   }
   const [tilesTick, setTilesTick] = useState(0)  // 仅用于触发 visibleTiles 重算（拖拽/缩放结束时递增）
@@ -1035,6 +1072,10 @@ export default function MemoryHub({ initialData }) {
   // ── 标点状态 ──
   const [markerTemplates, setMarkerTemplates] = useState([]) // 标点模板列表
   const [placedMarkers, setPlacedMarkers] = useState([])     // 已放置标点
+  const [allPlacements, setAllPlacements] = useState([])     // 所有地图的已放置标点（实例管理器）
+  const [allPlacementsLoading, setAllPlacementsLoading] = useState(false)
+  const [instancesModal, setInstancesModal] = useState(null) // 实例弹窗 { mode, markerId }
+  const [locatedInstance, setLocatedInstance] = useState(null) // 当前定位的实例
   const [showMarkerCreator, setShowMarkerCreator] = useState(false)
   const [contextMenu, setContextMenu] = useState(null)       // 右键菜单
   const [contextMenuSearch, setContextMenuSearch] = useState('') // 右键菜单搜索词
@@ -1076,6 +1117,11 @@ export default function MemoryHub({ initialData }) {
   const handleTooltipJump = useCallback((kind, id) => {
     setDetailModal(null)
     navPush(kind === 'artifact' ? `/artifacts/${id}` : `/materials/${id}`)
+  }, [navPush])
+  // 敌人标点 → 敌情档案：按名称深链，敌情页做名称归一化后定位
+  const handleOpenEnemy = useCallback((name) => {
+    setDetailModal(null)
+    navPush('/enemies', `?name=${encodeURIComponent(String(name || '').replace(/[「」『』]/g, ''))}`)
   }, [navPush])
   const [hoveredMarker, setHoveredMarker] = useState(null)   // 悬停的标点
   const [overlapMenu, setOverlapMenu] = useState(null)        // 重合标点弹出菜单 { markers, worldX, worldY, screenX, screenY }
@@ -1162,6 +1208,29 @@ export default function MemoryHub({ initialData }) {
     if (layerMode === 'F' || layerMode.startsWith('F')) return layer.level.startsWith('F')
     return true
   }, [layerMode, isLevelActive])
+
+  // ── 分层图按需挂载 ──
+  // 一张大图最多两百多个分层，全部常驻 DOM 等于给每次重绘都挂一堆空图层。
+  // 只挂当前模式真正看得见的那几张；切走的图层再留 360ms，让 0.3s 淡出播完。
+  const visibleLayerIds = useMemo(() => {
+    const ids = new Set()
+    for (const layer of configLayers) {
+      if (isLevelActive(layer.level) || isBaseBackground(layer)) ids.add(layer.id)
+    }
+    return ids
+  }, [configLayers, isLevelActive, isBaseBackground])
+  const [fadingLayerIds, setFadingLayerIds] = useState(() => new Set())
+  const prevVisibleLayerIdsRef = useRef(visibleLayerIds)
+  useEffect(() => {
+    const previous = prevVisibleLayerIdsRef.current
+    prevVisibleLayerIdsRef.current = visibleLayerIds
+    const gone = new Set()
+    for (const id of previous) if (!visibleLayerIds.has(id)) gone.add(id)
+    if (!gone.size) return undefined
+    setFadingLayerIds(gone)
+    const timer = setTimeout(() => setFadingLayerIds(prev => (prev.size ? new Set() : prev)), 360)
+    return () => clearTimeout(timer)
+  }, [visibleLayerIds])
 
   // ── 跟踪层级切换（不做自动定位，保持当前视角） ──
   const prevLayerMode = useRef('G')
@@ -1367,6 +1436,33 @@ export default function MemoryHub({ initialData }) {
     }
   }, [])
 
+  // ── 加载所有地图的标点实例（标点管理器 / 幽灵实例清理用） ──
+  const loadAllPlacements = useCallback(async () => {
+    if (!window.electronAPI?.mapQuery) return
+    setAllPlacementsLoading(true)
+    try {
+      const res = await window.electronAPI.mapQuery(
+        "SELECT p.id, p.map_id, p.marker_id, p.world_x, p.world_y, p.custom_name, p.special_function, " +
+        "p.subscript, p.layer_id, p.sort_order, p.created_by_dev, p.created_at " +
+        "FROM map_marker_placements p ORDER BY p.map_id, p.sort_order, p.created_at"
+      )
+      if (res?.error) {
+        console.error('[MemoryHub] loadAllPlacements error:', res.error)
+        return
+      }
+      setAllPlacements(res?.data || [])
+    } catch (e) {
+      console.error('[MemoryHub] loadAllPlacements error:', e)
+    } finally {
+      setAllPlacementsLoading(false)
+    }
+  }, [])
+
+  // 打开设置面板时拉取全量实例（含整图无模板的孤儿实例）
+  useEffect(() => {
+    if (devMode && showSettings && currentMapId) loadAllPlacements()
+  }, [devMode, showSettings, currentMapId, loadAllPlacements])
+
   // 地图切换时加载标点和整图
   useEffect(() => {
     if (currentMapId) {
@@ -1471,6 +1567,92 @@ export default function MemoryHub({ initialData }) {
     setView(z, nextVC, m.config)
     setShowMapMenu(false)
   }, [cancelActiveInteraction, maps, setView])
+
+  // ── 实例管理：定位到某个 placement（关闭面板、必要时切图、切层并缩放） ──
+  const handleLocatePlacement = useCallback((placement) => {
+    if (!placement) return
+    const targetMap = maps.find(m => m.id === placement.map_id)
+    if (!targetMap) return
+    const template = markerTemplates.find(t => t.id === placement.marker_id) || null
+    const layer = (targetMap.config?.layers || []).find(l => l.id === placement.layer_id) || null
+    const sameMap = currentMapIdRef.current === placement.map_id
+    // 目标地图可能有自己的层级阈值；跨图定位时不能沿用当前地图的阈值
+    const targetThresholds = sameMap
+      ? effectiveLevelThresholds
+      : {
+          1: 0.5, 2: 1.5, 3: 3.0,
+          ...(globalDefaults.levelThresholds || {}),
+          ...(targetMap.config?.levelThresholds || {}),
+        }
+    const targetZoom = pickLocateZoom(
+      template?.visibility,
+      targetThresholds,
+      targetMap.config?.defaultView?.zoom ?? 1,
+      getMaxNativeZoom(targetMap.config),
+    )
+    setShowSettings(false)
+    setInstancesModal(null)
+    setDefaultViewActive(false)
+    defaultViewActiveRef.current = false
+    setLocatedInstance({
+      placement,
+      template,
+      mapId: placement.map_id,
+      zoom: targetZoom,
+      layerLevel: layer?.level || null,
+      layerName: layer?.name || '',
+    })
+    if (!sameMap) handleSelectMap(placement.map_id)
+    const runFocus = () => {
+      if (layer?.level) setLayerMode(layer.level)
+      focusWorldPoint(placement.world_x, placement.world_y, targetZoom)
+      requestAnimationFrame(() => focusWorldPoint(placement.world_x, placement.world_y, targetZoom))
+    }
+    requestAnimationFrame(() => requestAnimationFrame(runFocus))
+  }, [effectiveLevelThresholds, globalDefaults.levelThresholds, handleSelectMap, maps, markerTemplates])
+
+  // 已定位实例重新居中（切层后可能被平移到别处）
+  const handleRefocusLocated = useCallback(() => {
+    if (!locatedInstance) return
+    const { placement, mapId, zoom: targetZoom, layerLevel } = locatedInstance
+    if (currentMapIdRef.current !== mapId) return
+    if (layerLevel) setLayerMode(layerLevel)
+    focusWorldPoint(placement.world_x, placement.world_y, targetZoom)
+  }, [locatedInstance])
+
+  // ── 实例管理：删除单条 / 批量（幽灵实例也走这里） ──
+  const handleDeletePlacementInstance = useCallback(async (placement) => {
+    if (!placement?.id) return { error: '实例 ID 无效' }
+    if (!window.electronAPI?.mapDeletePlacement) return { error: '删除接口不可用' }
+    const res = await window.electronAPI.mapDeletePlacement(placement.id)
+    if (res?.error) return res
+    setAllPlacements(prev => prev.filter(p => p.id !== placement.id))
+    setLocatedInstance(prev => (prev?.placement?.id === placement.id ? null : prev))
+    if (currentMapIdRef.current === placement.map_id) {
+      await loadMarkers(placement.map_id)
+    }
+    notifyDomainSourcesChanged()
+    return res || { success: true }
+  }, [loadMarkers])
+
+  const handleDeletePlacementInstances = useCallback(async (ids) => {
+    if (!Array.isArray(ids) || ids.length === 0) return { success: true, deleted: 0 }
+    if (!window.electronAPI?.mapDeletePlacements) return { error: '批量删除接口不可用' }
+    const res = await window.electronAPI.mapDeletePlacements(ids)
+    if (res?.error) return res
+    const idSet = new Set(ids)
+    const affectedMapIds = new Set(
+      allPlacements.filter(p => idSet.has(p.id)).map(p => p.map_id),
+    )
+    setAllPlacements(prev => prev.filter(p => !idSet.has(p.id)))
+    setLocatedInstance(prev => (prev && idSet.has(prev.placement.id) ? null : prev))
+    const activeMap = currentMapIdRef.current
+    if (activeMap && affectedMapIds.has(activeMap)) {
+      await loadMarkers(activeMap)
+    }
+    notifyDomainSourcesChanged()
+    return res || { success: true }
+  }, [allPlacements, loadMarkers])
 
   // ── 运行中接收新的定位目标（材料/圣遗物获取来源跳转）：切换地图并居中到标点 ──
   // 注意：必须定义在 handleSelectMap 之后（deps 数组中引用该 const，避免 TDZ）
@@ -1765,24 +1947,41 @@ export default function MemoryHub({ initialData }) {
   }, [currentMapId, maps, scaleRatio])
 
   // ── 实时视图写入：matrix 与标注逆缩放变量必须在同一帧提交 ──
+  // 变量只在数值真正变化时写：每帧无条件 setProperty 会让上千个标点 / 文本框
+  // 的继承样式失效重算，这是拖拽、缩放时的主要开销之一。
+  // 缓存带上宿主元素：换地图 / 重挂载后元素变了，旧缓存必须作废。
+  const liveVarsRef = useRef({ el: null, marker: '', text: '' })
   const applyLiveTransform = useCallback((liveZoom, liveViewCenter) => {
     const element = mapTransformRef.current
     if (!element) return
-    const settledZoom = settledZoomRef.current
+    // 标点几何按量化后的 zoom 渲染，补偿量相对这个基准算，屏幕尺寸仍然精确
+    const geometryZoom = quantizeGeometryZoom(settledZoomRef.current)
     const markerSize = effectiveMarkerSize
     const maxMarkerWorldSize = Math.max(200, markerSize * 6)
     const markerWorldSizeAt = z => Math.min(
       markerSize / Math.max(z, 0.05),
       maxMarkerWorldSize,
     )
-    const settledMarkerSize = markerWorldSizeAt(settledZoom)
+    const geometryMarkerSize = markerWorldSizeAt(geometryZoom)
     const liveMarkerSize = markerWorldSizeAt(liveZoom)
-    const markerScale = settledMarkerSize > 0 ? liveMarkerSize / settledMarkerSize : 1
-    const textScale = Math.max(settledZoom, 0.05) / Math.max(liveZoom, 0.05)
+    const markerScale = geometryMarkerSize > 0 ? liveMarkerSize / geometryMarkerSize : 1
+    const textScale = Math.max(geometryZoom, 0.05) / Math.max(liveZoom, 0.05)
 
     element.style.transform = `matrix(${liveZoom}, 0, 0, ${liveZoom}, ${liveViewCenter.x}, ${liveViewCenter.y})`
-    element.style.setProperty('--memoryhub-marker-scale', String(markerScale))
-    element.style.setProperty('--memoryhub-text-scale', String(textScale))
+    const markerScaleText = markerScale.toFixed(4)
+    const textScaleText = textScale.toFixed(4)
+    if (liveVarsRef.current.el !== element) {
+      liveVarsRef.current = { el: element, marker: '', text: '' }
+    }
+    const cached = liveVarsRef.current
+    if (cached.marker !== markerScaleText) {
+      element.style.setProperty('--memoryhub-marker-scale', markerScaleText)
+      cached.marker = markerScaleText
+    }
+    if (cached.text !== textScaleText) {
+      element.style.setProperty('--memoryhub-text-scale', textScaleText)
+      cached.text = textScaleText
+    }
   }, [effectiveMarkerSize])
   applyLiveTransformRef.current = applyLiveTransform
 
@@ -2892,10 +3091,42 @@ export default function MemoryHub({ initialData }) {
     return map
   }, [markerTemplates])
 
+  // ── 全量实例索引：按模板分组 + 孤儿 / 缺地图异常 ──
+  const placementInventory = useMemo(
+    () => buildPlacementInventory({ placements: allPlacements, templates: markerTemplates, maps }),
+    [allPlacements, markerTemplates, maps],
+  )
+  const instancesModalData = useMemo(() => {
+    if (!instancesModal) return null
+    if (instancesModal.mode === 'anomalies') {
+      return { mode: 'anomalies', template: null, items: placementInventory.anomalies }
+    }
+    const template = templateMap.get(instancesModal.markerId) || null
+    // byTemplate 也包含所属地图已删除的实例，带上原因才能在列表里标出来
+    const reasonsById = new Map(
+      placementInventory.anomalies.map(item => [item.placement.id, item.reasons]),
+    )
+    const items = (placementInventory.byTemplate.get(instancesModal.markerId) || [])
+      .map(placement => ({ placement, reasons: reasonsById.get(placement.id) || [] }))
+    return { mode: 'template', template, items }
+  }, [instancesModal, placementInventory, templateMap])
+
+  // 标点 / 文本框的几何换算基准（见 quantizeGeometryZoom）：
+  // 与 applyLiveTransform 里的补偿基准保持一致，缩放落档时才变。
+  const geometryZoom = useMemo(() => quantizeGeometryZoom(zoom), [zoom])
+
+  // ── 级别可见性只跟「缩放落在哪一档」有关：把连续 zoom 折成 0..3 的档位整数。
+  // 缩放结算时只要档位没变，可见数组就不会重建，标点层也就不需要整层重渲染。
+  const zoomLevelBucket = useMemo(() => {
+    const { 1: t1, 2: t2, 3: t3 } = effectiveLevelThresholds
+    if (!(zoom > t1)) return 0
+    if (zoom <= t2) return 1
+    return zoom <= t3 ? 2 : 3
+  }, [zoom, effectiveLevelThresholds])
+
   // ── 标点可见性预过滤：不可见标点不进 DOM（消除 opacity-0 幽灵节点与无效事件处理器） ──
   const visibleMarkerData = useMemo(() => {
     if (!placedMarkers.length) return []
-    const { 1: t1, 2: t2, 3: t3 } = effectiveLevelThresholds
     // 精英怪"地图首领/周本"模板预计算（仅在开关关闭时）
     const legendHidden = showLocalLegend ? null : new Set()
     if (legendHidden) {
@@ -2913,13 +3144,7 @@ export default function MemoryHub({ initialData }) {
       if (!template) continue
       // 级别可见性（0/1/2/3 级按缩放阈值切换）
       const visLevels = (template.visibility || '3').split(',').map(Number)
-      const levelVisible = visLevels.some(lv =>
-        lv === 0 ? zoom <= t1 :
-        lv === 1 ? zoom > t1 && zoom <= t2 :
-        lv === 2 ? zoom > t2 && zoom <= t3 :
-        lv === 3 ? zoom > t3 : false
-      )
-      if (!levelVisible) continue
+      if (!visLevels.includes(zoomLevelBucket)) continue
       // 分层模式过滤：非 G 模式时，只有属于当前层级分层的标点才显示
       let layerMatch = true
       let isBaseMarker = false
@@ -2944,16 +3169,16 @@ export default function MemoryHub({ initialData }) {
       out.push({ pm, template, isBaseMarker })
     }
     return out
-  }, [placedMarkers, markerTemplates, templateMap, zoom, effectiveLevelThresholds, layerMode, configLayers, viewMode, showTeleportMarkers, showLocalLegend, showStatueMarkers])
+  }, [placedMarkers, markerTemplates, templateMap, zoomLevelBucket, effectiveLevelThresholds, layerMode, configLayers, viewMode, showTeleportMarkers, showLocalLegend, showStatueMarkers])
 
   // ── 重叠标点检测：只统计当前可见（通过级别/分层/视图模式/开关过滤）的标点，
   // 隐藏级别的标点不再进入重叠组，避免菜单列出未显示的标点 ──
   const overlapGroups = useMemo(() => buildMarkerOverlapGroups({
     placedMarkers: visibleMarkerData.map(d => d.pm),
     markerTemplates,
-    zoom,
+    zoom: geometryZoom,
     markerSize: effectiveMarkerSize,
-  }), [visibleMarkerData, zoom, effectiveMarkerSize, markerTemplates])
+  }), [visibleMarkerData, geometryZoom, effectiveMarkerSize, markerTemplates])
 
   // 获取指定标点所在的重叠组（无重叠返回 null）
   const getOverlapGroup = useCallback((pm) => {
@@ -3071,16 +3296,10 @@ export default function MemoryHub({ initialData }) {
   // ── 文本框可见性预过滤（与标点同一套策略） ──
   const visibleTextboxData = useMemo(() => {
     if (!textboxes.length || !showTextLabels || viewMode === 'original') return []
-    const { 1: t1, 2: t2, 3: t3 } = effectiveLevelThresholds
     const out = []
     for (const tb of textboxes) {
       // 按缩放级别显隐
-      const levelMatch =
-        tb.level === 0 ? zoom <= t1 :
-        tb.level === 1 ? zoom > t1 && zoom <= t2 :
-        tb.level === 2 ? zoom > t2 && zoom <= t3 :
-        tb.level === 3 ? zoom > t3 : false
-      if (!levelMatch) continue
+      if (tb.level !== zoomLevelBucket) continue
       // 分层模式过滤
       let layerMatch = true
       let isBaseMarker = false
@@ -3095,7 +3314,7 @@ export default function MemoryHub({ initialData }) {
       out.push({ tb, isBaseMarker })
     }
     return out
-  }, [textboxes, zoom, effectiveLevelThresholds, layerMode, configLayers, viewMode, showTextLabels])
+  }, [textboxes, zoomLevelBucket, layerMode, configLayers, viewMode, showTextLabels])
 
   const renderTextboxData = useMemo(() => {
     if (fadingTextboxes.size === 0 && fadeInTextboxes.size === 0) return visibleTextboxData
@@ -3561,17 +3780,20 @@ export default function MemoryHub({ initialData }) {
                         }
                       }}
                     >
-                      <img
-                        src={`local-media://${(layer.imageFilename || '').trim()}`}
-                        alt={layer.name || '分层地图'}
-                        className={`w-full h-full object-contain transition-all duration-200 ${
-                          isHoverZoom ? 'scale-105 brightness-110' : ''
-                        }`}
-                        style={{
-                          filter: asBase ? 'brightness(0.5) saturate(0.5)' : (isHoverZoom ? 'brightness(1.1) drop-shadow(0 8px 16px rgba(0,0,0,0.5))' : 'none'),
-                        }}
-                        draggable={false}
-                      />
+                      {/* 不可见（且已过淡出期）的分层图不挂载 <img>，省掉大图绘制与解码 */}
+                      {(visibleLayerIds.has(layer.id) || fadingLayerIds.has(layer.id)) && (
+                        <img
+                          src={`local-media://${(layer.imageFilename || '').trim()}`}
+                          alt={layer.name || '分层地图'}
+                          className={`w-full h-full object-contain transition-all duration-200 ${
+                            isHoverZoom ? 'scale-105 brightness-110' : ''
+                          }`}
+                          style={{
+                            filter: asBase ? 'brightness(0.5) saturate(0.5)' : (isHoverZoom ? 'brightness(1.1) drop-shadow(0 8px 16px rgba(0,0,0,0.5))' : 'none'),
+                          }}
+                          draggable={false}
+                        />
+                      )}
                     </div>
                   )
                 })
@@ -3581,7 +3803,7 @@ export default function MemoryHub({ initialData }) {
             <MarkerGrid
               markers={viewportMarkers}
               templateMap={templateMap}
-              zoom={zoom}
+              geometryZoom={geometryZoom}
               effectiveMarkerSize={effectiveMarkerSize}
               effectiveLayerHoverZoom={effectiveLayerHoverZoom}
               layerMode={layerMode}
@@ -3610,7 +3832,7 @@ export default function MemoryHub({ initialData }) {
             {/* 文本框渲染（memo 网格：按缩放级别与开关预过滤） */}
             <TextboxGrid
               markers={viewportTextboxes}
-              zoom={zoom}
+              geometryZoom={geometryZoom}
               effectiveTextboxFontSizes={effectiveTextboxFontSizes}
               effectiveLayerHoverZoom={effectiveLayerHoverZoom}
               layerMode={layerMode}
@@ -3664,8 +3886,99 @@ export default function MemoryHub({ initialData }) {
                 </div>
               )
             })()}
+
+            {/* ── 实例定位环（在 transform 内，世界坐标；模板缺失时也可见） ── */}
+            {locatedInstance && locatedInstance.mapId === currentMapId && (() => {
+              const p = locatedInstance.placement
+              const screenSize = locatedInstance.template ? 46 : 58
+              const size = screenSize / Math.max(zoom, 0.05)
+              const half = size / 2
+              const color = locatedInstance.template ? '#fbbf24' : '#f87171'
+              const border = Math.max(1.5 / Math.max(zoom, 0.05), 0.6)
+              return (
+                <div
+                  className="absolute z-[45] pointer-events-none"
+                  style={{ left: p.world_x - half, top: p.world_y - half, width: size, height: size }}
+                >
+                  <div
+                    className="absolute inset-0 rounded-full animate-ping"
+                    style={{ border: `${border}px dashed ${color}`, opacity: 0.65 }}
+                  />
+                  <div
+                    className="absolute inset-0 rounded-full"
+                    style={{
+                      border: `${border}px solid ${color}`,
+                      boxShadow: `0 0 ${Math.max(10 / Math.max(zoom, 0.05), 4)}px ${color}55`,
+                    }}
+                  />
+                  <div
+                    className="absolute left-1/2 top-1/2 -translate-x-1/2 -translate-y-1/2 rounded-full"
+                    style={{
+                      width: Math.max(size * 0.1, 2),
+                      height: Math.max(size * 0.1, 2),
+                      background: color,
+                    }}
+                  />
+                </div>
+              )
+            })()}
           </div>
         )}
+
+      {/* ── 实例定位 HUD（不随地图缩放） ── */}
+      {locatedInstance && locatedInstance.mapId === currentMapId && (
+        <div
+          className="absolute top-3 left-1/2 -translate-x-1/2 z-30 flex items-center gap-2 px-3 py-2 rounded-xl bg-surface-900/95 border border-amber-500/30 shadow-2xl max-w-[90%]"
+          onMouseDown={(e) => e.stopPropagation()}
+          onContextMenu={(e) => e.stopPropagation()}
+        >
+          <Crosshair className={`w-4 h-4 shrink-0 ${locatedInstance.template ? 'text-amber-400' : 'text-red-400'}`} />
+          <div className="min-w-0">
+            <div className="flex items-center gap-1.5">
+              <p className="text-xs font-medium text-white truncate">
+                {locatedInstance.placement.custom_name || locatedInstance.template?.name_zh || '未知标点'}
+              </p>
+              {!locatedInstance.template && (
+                <span className="text-[9px] px-1 py-0.5 rounded bg-red-500/20 text-red-300 shrink-0">幽灵实例</span>
+              )}
+            </div>
+            <p className="text-[10px] text-surface-400 truncate">
+              {maps.find(m => m.id === locatedInstance.mapId)?.name_zh || locatedInstance.mapId}
+              {' · '}
+              {locatedInstance.layerName || '基础层'}
+              {' · '}
+              {Number(locatedInstance.placement.world_x).toFixed(1)}, {Number(locatedInstance.placement.world_y).toFixed(1)}
+            </p>
+          </div>
+          <div className="flex items-center gap-1 shrink-0 ml-1">
+            <button
+              onClick={handleRefocusLocated}
+              className="px-2 py-1 rounded-lg bg-white/5 text-[10px] text-surface-300 hover:text-white hover:bg-white/10 transition-colors"
+              title="重新居中"
+            >
+              重新居中
+            </button>
+            <button
+              onClick={async () => {
+                if (!confirm('确定删除这个实例？')) return
+                await handleDeletePlacementInstance(locatedInstance.placement)
+              }}
+              className="px-2 py-1 rounded-lg bg-red-500/10 text-[10px] text-red-400 hover:bg-red-500/20 transition-colors"
+              title="删除此实例"
+            >
+              删除
+            </button>
+            <button
+              onClick={() => setLocatedInstance(null)}
+              className="p-1 rounded-lg text-surface-400 hover:text-white hover:bg-white/10 transition-colors"
+              title="关闭定位"
+              aria-label="关闭定位"
+            >
+              <X className="w-3.5 h-3.5" />
+            </button>
+          </div>
+        </div>
+      )}
 
       {/* ── switch_map 侧栏（在地图容器内） ── */}
       {sidePanel && (
@@ -3696,7 +4009,7 @@ export default function MemoryHub({ initialData }) {
               </button>
             </div>
             <div className="flex-1 overflow-y-auto p-4" style={{ background: 'var(--primary-950, #230d02)' }}>
-              {sidePanel.sfImage && <img src={sidePanel.sfImage} className="w-full rounded-lg mb-3 object-cover" />}
+              {sidePanel.sfImage && <img src={sidePanel.sfImage} className="w-full max-h-56 rounded-lg mb-3 object-contain bg-black/20" />}
               {sidePanel.description && <p className="text-xs text-white/70 leading-relaxed">{sidePanel.description}</p>}
             </div>
             <div className="p-4 border-t border-white/5">
@@ -3805,13 +4118,17 @@ export default function MemoryHub({ initialData }) {
             {/* 内容区 */}
             <div className="flex-1 overflow-y-auto p-5 space-y-4">
               {detailModal.tooltip ? (
-                <TooltipSections tooltip={detailModal.tooltip} catalog={entryCatalog} onJump={handleTooltipJump} onImageClick={setLightboxFile} />
+                <TooltipSections tooltip={detailModal.tooltip} catalog={entryCatalog} onJump={handleTooltipJump} onImageClick={setLightboxFile} onOpenEnemy={handleOpenEnemy} />
               ) : (
                 <>
                   {detailModal.detailImage && (
                     <img src={`local-media://${(detailModal.detailImage || '').trim()}`}
                       onClick={() => setLightboxFile(detailModal.detailImage)}
-                      className="w-full max-h-72 rounded-xl object-cover cursor-zoom-in hover:ring-2 hover:ring-amber-500/50 transition-shadow" />
+                      // object-contain：完整显示整张图，不裁切。
+                      // 原先的 w-full + object-cover 在 488×288 的容器里会把方形立绘
+                      // （1024×1024）上下各裁掉约 41%，用户只能看到中间一条。
+                      // 高度上限用带单位的任意值：随窗口收缩，整张图在可视区内看得完。
+                      className="w-full max-h-[min(30rem,50vh)] rounded-xl object-contain cursor-zoom-in hover:ring-2 hover:ring-amber-500/50 transition-shadow" />
                   )}
                   {detailModal.body ? (
                     <p className="text-sm text-surface-300 whitespace-pre-wrap leading-relaxed">{detailModal.body}</p>
@@ -4115,6 +4432,9 @@ export default function MemoryHub({ initialData }) {
                                 images: Array.isArray(sf.tooltip?.images) && sf.tooltip.images.length > 0
                                   ? sf.tooltip.images
                                   : ((sf.image || sf.tooltip?.image) ? [sf.image || sf.tooltip.image] : []),
+                                enemyName: tpl?.marker_type === 'enemy'
+                                  ? (sf.tooltip?.title || m.custom_name || tpl.name_zh || '')
+                                  : '',
                               },
                             })
                           }
@@ -4260,6 +4580,22 @@ export default function MemoryHub({ initialData }) {
           presetCategory={editMarkerCategory || undefined}
           onConfirm={handleCreateMarker}
           onCancel={() => { setShowMarkerCreator(false); setEditMarkerCategory(''); setMarkerEditData(null) }}
+        />
+      )}
+
+      {/* ── 标点实例管理器（查看 / 定位 / 删除某个标点的全部实例） ── */}
+      {instancesModalData && (
+        <MarkerInstancesModal
+          mode={instancesModalData.mode}
+          template={instancesModalData.template}
+          items={instancesModalData.items}
+          templates={markerTemplates}
+          maps={maps}
+          loading={allPlacementsLoading}
+          onClose={() => setInstancesModal(null)}
+          onLocate={handleLocatePlacement}
+          onDelete={handleDeletePlacementInstance}
+          onDeleteMany={handleDeletePlacementInstances}
         />
       )}
 
@@ -4689,13 +5025,43 @@ export default function MemoryHub({ initialData }) {
               {/* ── 开发者模式：标点分类管理 ── */}
               {devMode && currentMapId && (
                 <div className="col-span-2 border-t border-white/5 pt-4 mt-4">
-                  <div className="flex items-center justify-between mb-3">
-                    <h4 className="text-xs font-semibold text-surface-300">标点管理器</h4>
+                  <div className="flex items-start justify-between gap-3 mb-2">
+                    <div className="min-w-0">
+                      <h4 className="text-xs font-semibold text-surface-300">标点管理器</h4>
+                      <p className="text-[10px] text-surface-500 mt-0.5">
+                        {allPlacementsLoading && allPlacements.length === 0
+                          ? '正在读取实例…'
+                          : `共 ${markerTemplates.length} 个标点 · ${allPlacements.length} 处实例`}
+                      </p>
+                    </div>
                     <button onClick={() => { setEditMarkerCategory(''); setShowMarkerCreator(true) }}
-                      className="text-[10px] px-2 py-1 rounded-lg bg-amber-500/20 text-amber-400 hover:bg-amber-500/30 transition-colors">
+                      className="text-[10px] px-2 py-1 rounded-lg bg-amber-500/20 text-amber-400 hover:bg-amber-500/30 transition-colors shrink-0">
                       + 新建标点
                     </button>
                   </div>
+                  {placementInventory.anomalyCount > 0 && (
+                    <div className="mb-3 rounded-lg border border-red-500/30 bg-red-500/10 px-3 py-2">
+                      <div className="flex items-center justify-between gap-2">
+                        <div className="flex items-start gap-2 min-w-0">
+                          <TriangleAlert className="w-3.5 h-3.5 text-red-400 shrink-0 mt-0.5" />
+                          <div className="min-w-0">
+                            <p className="text-[10px] text-red-300 font-medium">
+                              发现 {placementInventory.anomalyCount} 个异常实例
+                            </p>
+                            <p className="text-[9px] text-red-400/70 mt-0.5">
+                              模板或地图已删除，地图上不显示、也无法点击。可在这里查看并清理；所属地图仍存在时还能定位。
+                            </p>
+                          </div>
+                        </div>
+                        <button
+                          onClick={() => setInstancesModal({ mode: 'anomalies' })}
+                          className="shrink-0 text-[10px] px-2 py-1 rounded-lg bg-red-500/20 text-red-300 hover:bg-red-500/30 transition-colors"
+                        >
+                          查看并清理
+                        </button>
+                      </div>
+                    </div>
+                  )}
                   {(() => {
                     // 兼容处理：将旧值统一归入 fixed 类型
                     const normalizeCat = (c) => {
@@ -4769,6 +5135,24 @@ export default function MemoryHub({ initialData }) {
                               )}
                               <span className="flex-1 truncate">{m.name_zh || '未命名'}</span>
                               <span className="text-[9px] text-surface-500 shrink-0 bg-white/5 px-1.5 py-0.5 rounded">{MARKER_TYPE_ZH[m.marker_type] || m.marker_type}</span>
+                              {(() => {
+                                const instanceCount = placementInventory.countByTemplate.get(m.id) || 0
+                                return (
+                                  <button
+                                    onClick={() => setInstancesModal({ mode: 'template', markerId: m.id })}
+                                    className={`flex items-center gap-0.5 shrink-0 rounded px-1 py-0.5 text-[9px] transition-colors ${
+                                      instanceCount > 0
+                                        ? 'bg-sky-500/10 text-sky-400 hover:bg-sky-500/20'
+                                        : 'text-surface-600 hover:text-surface-400'
+                                    }`}
+                                    title={`查看该标点在所有地图上的 ${instanceCount} 处实例`}
+                                    aria-label={`查看标点「${m.name_zh || '未命名'}」的全部 ${instanceCount} 处实例`}
+                                  >
+                                    <MapPin className="w-2.5 h-2.5" />
+                                    {instanceCount}
+                                  </button>
+                                )
+                              })()}
                               <button onClick={async () => {
                                 const newFav = !m.is_favorite
                                 await window.electronAPI?.mapUpdateMarker(m.id, { is_favorite: newFav })
@@ -4779,9 +5163,18 @@ export default function MemoryHub({ initialData }) {
                               <button onClick={() => { setMarkerEditData(m); setShowMarkerCreator(true) }}
                                 className="text-[10px] text-amber-400 hover:text-amber-300 shrink-0">✎</button>
                               <button onClick={async () => {
-                                if (!confirm(`确定删除标点「${m.name_zh || '未命名'}」？`)) return
-                                await window.electronAPI?.mapDeleteMarker(m.id)
-                                loadMarkers(currentMapId)
+                                const instanceCount = placementInventory.countByTemplate.get(m.id) || 0
+                                const detail = instanceCount > 0
+                                  ? `\n\n该标点在所有地图上共有 ${instanceCount} 处实例，会一并删除且不可恢复。`
+                                  : ''
+                                if (!confirm(`确定删除标点「${m.name_zh || '未命名'}」？${detail}`)) return
+                                const res = await window.electronAPI?.mapDeleteMarker(m.id)
+                                if (res?.error) { alert(`删除失败：${res.error}`); return }
+                                setInstancesModal(null)
+                                setLocatedInstance(prev => (prev?.placement?.marker_id === m.id ? null : prev))
+                                await loadMarkers(currentMapId)
+                                await loadAllPlacements()
+                                notifyDomainSourcesChanged()
                               }} className="text-[10px] text-red-400 hover:text-red-300 shrink-0">✕</button>
                             </div>
                           ))}

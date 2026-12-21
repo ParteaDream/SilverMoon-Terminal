@@ -1,0 +1,5 @@
+# 构建产物不入库：由 build-macos.sh 从 natives/ 的源码生成
+runtimes/*/
+src/*/bin/
+src/*/obj/
+natives/*/build-*/

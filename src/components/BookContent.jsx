@@ -16,7 +16,7 @@
 import { useState, useMemo } from 'react'
 import { ImageOff, ZoomIn } from 'lucide-react'
 import { useLazyImage } from '../hooks/useLazyImage'
-import { ColoredSpan } from './ColoredText'
+import { ColoredSpanMemo } from './ColoredText'
 
 /** 把正文切成「文本片段 / 插图片段」 */
 export function parseBookContent(text) {
@@ -87,7 +87,7 @@ export default function BookContent({ text, className = '', emptyText = '', onIm
     <div className={`whitespace-pre-wrap ${className}`}>
       {segments.map((seg, i) => seg.type === 'image'
         ? <BookImage key={`img-${i}-${seg.name}`} filename={seg.name} onZoom={onImageClick} />
-        : <span key={`txt-${i}`}>{ColoredSpan({ text: seg.text })}</span>)}
+        : <span key={`txt-${i}`}><ColoredSpanMemo text={seg.text} /></span>)}
     </div>
   )
 }

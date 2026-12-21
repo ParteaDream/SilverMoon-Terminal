@@ -2,6 +2,7 @@
 import {
   toSimItem, deriveStandard4Weapons, wishDetailToPools, buildPoolDefs,
   pityFromGachaArchive, emptyPoolConfig, GACHA_TYPE_TO_POOL, FALLBACK_STANDARD_4WEAPONS,
+  isStarter4StarChar,
 } from '../src/utils/wishSimData.js'
 import { itemKey } from '../src/utils/wishSimulator.js'
 
@@ -159,8 +160,56 @@ console.log('== buildPoolDefs ==')
   ok('角色池装配成功', defs.character1 && defs.character1.up5.length === 1)
   ok('未启用的角色池-2 为 null', defs.character2 === null)
   ok('未配置的池为 null', defs.weapon === null && defs.chronicled === null)
+  // 集录祈愿和角色池-2 一样可以显式关闭：内容留着，但运行时不能出现
+  const chronicledOff = buildPoolDefs({
+    ...cfg,
+    chronicled: { kind: 'chronicled', enabled: false, pool5: [roster.std5[0]], pool4: [] },
+  }, roster)
+  ok('未启用的集录祈愿为 null（关闭开关后不再要求填池）', chronicledOff.chronicled === null)
+  const chronicledOn = buildPoolDefs({
+    ...cfg,
+    chronicled: { kind: 'chronicled', enabled: true, pool5: [roster.std5[0]], pool4: [] },
+  }, roster)
+  ok('开启集录祈愿时正常装配', chronicledOn.chronicled && chronicledOn.chronicled.pool5.length === 1)
   ok('常驻池携带标准池与三星池', defs.standard.standard5.length === 1 && defs.standard.weapons3.length === 1)
   ok('emptyPoolConfig 覆盖五池', Object.keys(emptyPoolConfig()).length === 5)
+}
+
+console.log('== 御三家（安柏/凯亚/丽莎）只在常驻池出 ==')
+{
+  const mk = (id, name) => ({ type: 'character', id, name, rarity: 4, key: `character:${id}` })
+  const amber = mk(1, '安柏'), kaeya = mk(2, '凯亚'), lisa = mk(3, '丽莎'), bennett = mk(4, '班尼特')
+  const sword = { type: 'weapon', id: 9, name: '笛剑', rarity: 4, key: 'weapon:9' }
+  // 常驻四星角色（含御三家）与限定口径（不含）—— 与 loadSimRoster 的产出形状一致
+  const roster = {
+    std5: [],
+    std4: [amber, kaeya, lisa, bennett, sword],
+    std4Limited: [bennett, sword],
+    weapons3: [{ type: 'weapon', id: 5, name: '冷刃', rarity: 3, key: 'weapon:5' }],
+  }
+  const cfg = {
+    character1: { kind: 'character', bannerName: 'A', up5: [], up4: [bennett] },
+    weapon: { kind: 'weapon', bannerName: '神铸赋形', up5: [], up4: [sword] },
+    chronicled: { kind: 'chronicled', bannerName: '溯光祈愿', pool5: [], pool4: [amber, kaeya, lisa, bennett] },
+    standard: { kind: 'standard' },
+  }
+  const defs = buildPoolDefs(cfg, roster)
+  const names = (p) => (p?.standard4 || []).map(i => i.name)
+  for (const pool of ['character1', 'weapon']) {
+    const n = names(defs[pool])
+    ok(`${pool} 的常驻四星不含御三家`, !['安柏', '凯亚', '丽莎'].some(x => n.includes(x)), n.join(','))
+    ok(`${pool} 的常驻四星仍含普通四星角色/武器`, n.includes('班尼特') && n.includes('笛剑'), n.join(','))
+  }
+  const stdNames = names(defs.standard)
+  ok('常驻池的常驻四星含御三家', ['安柏', '凯亚', '丽莎'].every(x => stdNames.includes(x)), stdNames.join(','))
+  ok('集录池池内四星保留数据库写明的条目（含御三家）', names(defs.chronicled).length === 0
+    || (defs.chronicled.pool4 || []).some(i => i.name === '安柏'))
+  // 集录池抽到的是 pool4（数据库写明），与「歪出来的常驻四星」无关
+  ok('集录池 pool4 含御三家', (defs.chronicled.pool4 || []).map(i => i.name).includes('丽莎'))
+  // 直接传老形状 roster（没有 std4Limited）时按名字兜底剔除
+  const legacy = buildPoolDefs({ character1: cfg.character1 }, { std5: [], std4: roster.std4, weapons3: [] })
+  ok('roster 无 std4Limited 时按名字兜底剔除', !['安柏', '凯亚', '丽莎'].some(x => (legacy.character1.standard4 || []).map(i => i.name).includes(x)))
+  ok('isStarter4StarChar 只认御三家角色', isStarter4StarChar(amber) && !isStarter4StarChar(bennett) && !isStarter4StarChar(sword))
 }
 
 console.log('== pityFromGachaArchive（垫池与历史导入）==')

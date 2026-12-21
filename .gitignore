@@ -1,9 +1,15 @@
 node_modules/
+.npm-cache/
 dist/
 release/
 cert/
-doc/
+doc/*
+!doc/版本更新体系.md
 analysis/
+.good-preview/
+.combatlab-preview/
+.ai-preview/
+
 .DS_Store
 *.log
 .env
@@ -21,6 +27,50 @@ reasonix.toml
 .foods-preview/
 .books-preview/
 .race-preview/
+.worldtree-preview/
 .simulanka-preview/
+.shenqu-preview/
+.shop-preview/
+.ui-preview/
+.split-preview/
+.perilous-preview/
+.enemies-preview/
+.challenge-enemies-preview/
+.traincalc-preview/
+.glass-preview/
+.betamemo-preview/
+.share-preview/
+.gacha-preview/
+.youyi-preview/
 scripts/.foodCrawlSave.iife.js
 scripts/.bookCrawlSave.iife.js
+scripts/.betamemo-brush-test/
+
+# 析构万理：解包引擎的发布产物（由 npm run build:xigou 生成）
+native/xigou/dist/
+.xigou-preview/
+
+# 打包验证用的临时输出目录（.eb-* 前缀）
+.eb-*/
+
+# 度量台产物（scripts/bench-*.cjs 的报告与逐帧截图）
+.bench/
+
+# 版本更新向导的本地进度（不进仓库）
+.data-update-state.json
+
+# 移动端构建产物（数据库、图包、IPA 均由脚本生成）
+mobile/public/data/
+mobile/public/images/
+mobile/public/images-hd/
+mobile/public/vendor/
+mobile/dist/
+mobile/build/
+.build/
+mobile/ios/web/
+
+mobile/image-cache/
+
+# Xcode 用户级数据（不提交）
+xcuserdata/
+*.xcuserstate

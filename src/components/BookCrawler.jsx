@@ -9,8 +9,8 @@
  *
  * 与食物爬虫的两点差异：
  *   · 书籍没有稳定的线上数字 ID，跨源与本地都以**书名**为键（matchKey 归一化）
- *   · 封面是从任意 URL 下载（wiki / 观测枢），下载器按内容嗅探真实扩展名，
- *     因此必须把「图标名 → 实际落盘文件名」回传给写库逻辑
+ *   · 封面优先 HoYoLAB wiki 的官方原图（拿不到时回退 wiki / 观测枢），
+ *     下载器按内容嗅探真实扩展名，因此必须把「图标名 → 实际落盘文件名」回传给写库逻辑
  */
 import { useState, useRef, useCallback, useMemo, useEffect } from 'react'
 import {
@@ -18,6 +18,7 @@ import {
 } from 'lucide-react'
 import { useDb } from '../context/DbContext'
 import useOverlay from '../hooks/useOverlay'
+import CrawlSourceBadge from './CrawlSourceBadge'
 import { saveBookData, collectBookImageRequests } from '../utils/bookCrawlSave.mjs'
 
 // 每次 IPC 批量的条目数：观测枢的卷正文必须逐条取，块小一点进度条才不会长时间不动
@@ -97,7 +98,7 @@ export function useBookCrawler({ onSaved } = {}) {
 
         const results = res.results || []
         const okResults = results.filter(r => r && r.success)
-        // 先落封面：下载器按内容嗅探真实扩展名（观测枢有 jpg、wiki 是 png），
+        // 先落封面：下载器按内容嗅探真实扩展名（HoYoLAB / 观测枢 / wiki 都可能不同），
         // 拿到「图标名 → 真实文件名」后才能把正确的文件名写进库。
         let imageNames = {}
         if (okResults.length > 0) {
@@ -218,7 +219,7 @@ export function BookLeakCheckModal({ isOpen, onClose, groups, loading, warning, 
           {loading && (
             <div className="py-12 flex flex-col items-center gap-3 text-surface-400">
               <Loader2 className="w-6 h-6 animate-spin text-primary-400" />
-              <span className="text-xs">正在比对 bilibili wiki 与米游社观测枢…</span>
+              <span className="text-xs">正在比对 bilibili wiki 目录、米游社观测枢正文与 HoYoLAB 封面…</span>
             </div>
           )}
 
@@ -270,10 +271,11 @@ export function BookLeakCheckModal({ isOpen, onClose, groups, loading, warning, 
         </div>
 
         <div className="flex items-center justify-between px-4 py-3 border-t border-surface-800">
-          <div className="flex items-center gap-3 text-[11px] text-surface-500">
+          <div className="flex flex-wrap items-center gap-3 text-[11px] text-surface-500">
             <button onClick={() => setChecked(new Set(allItems.map(i => i.id)))} className="hover:text-surface-200 transition-colors">全选</button>
             <button onClick={() => setChecked(new Set())} className="hover:text-surface-200 transition-colors">全不选</button>
             <span className="flex items-center gap-1 text-surface-600"><BookMarked className="w-3 h-3" />按书名匹配线上条目</span>
+            <CrawlSourceBadge sources={['biligame', 'mihoyoWiki', 'hoyolabWiki']} />
           </div>
           <div className="flex items-center gap-2">
             <button onClick={onClose} className="px-3 py-1.5 rounded-lg text-xs text-surface-400 hover:bg-surface-800 transition-colors">取消</button>

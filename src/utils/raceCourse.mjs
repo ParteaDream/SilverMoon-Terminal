@@ -22,7 +22,7 @@ export const RACE = {
   maxSpeed: 1250,         // 速度上限（弹射回送需要 ~1150，1/240 子步位移 5.2px 仍不穿模）
   substeps: 4,            // 每帧子步数（60fps 下 1/240 s）
   restThreshold: 52,      // 法向速度低于此值不再反弹（消除抖动）
-  friction: 0.10,         // 库仑摩擦系数
+  friction: 0.06,         // 库仑摩擦系数（越小越不容易停在圆头顶部）
   restitution: 0.34,      // 默认弹性
   chamberHeight: 620,     // 单层高度（≈ 一屏，镜头能完整跟住一层）
   chamberCount: 28,       // 层数
@@ -32,8 +32,8 @@ export const RACE = {
   finishOffset: 170,      // 终点线相对最后一层底面的偏移
   basinOffset: 360,       // 终点水池底面偏移
   maxRaceTime: 300,       // 硬性上限（秒），超过后强制结算
-  assistStallTime: 4.2,   // 停滞判定时长（秒）——比常规放松，让「卡关-挤位-突围」有时间发生
-  assistStallRadius: 88,  // 停滞判定半径：在该半径内徘徊超过时长才算卡死
+  assistStallTime: 3.0,   // 停滞判定时长（秒）——超过就该给一脚，避免观感上的「卡死」
+  assistStallRadius: 62,  // 停滞判定半径：在该半径内徘徊超过时长才算卡死
   maxAssistLevel: 3,      // 达到该等级直接「夜魂转移」至本层缺口
   reworkMercy: 5,         // 同一层被流水线回送超过该次数 → 机器放行（收敛兜底）
   catchUpGap: 2,          // 领先者比最后一名多推进 N 层 → 最后一名所在层整体放行
@@ -163,7 +163,13 @@ export function sliderDesc(ax, ay, bx, by, o = {}) {
 /**
  * 摆动闸门：绕枢轴在「合拢 / 敞开」两个状态间翻转（方波化，保证两种状态各自稳定可读）
  * base/amp 使用画布角度（0=+x，顺时针为正）。
- * validateAt 指定「合拢」相位，可达性校验只按该相位采样。
+ * validateAt 指定「通行态」相位，可达性校验只按该相位采样。
+ *
+ * ⚠ 当前原型库没有使用它（物理内核与渲染层仍然完整支持，保留给后续关卡）。
+ * 原因：把闸门架在洞口上，无论门板往哪边倾，球都会从门板低端滚进洞口——想挡住球
+ * 就必须把门板压到离地面不足一个球径，那又会在门板与地面之间形成夹球缝；而抬高到
+ * 夹不住球的高度，门板与地面之间的净距又超过球径，球直接从下面滚过去了。要再用它，
+ * 请把闸门放在开阔空间里当「拍打球」，不要架在地面/洞口上方。
  */
 export function flapperDesc(px, py, len, o = {}) {
   const freq = o.freq ?? 0.4
@@ -319,327 +325,461 @@ function deco(k, x, y, o = {}) {
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
-// 流水线层（Machine Chamber）
+// 关卡原型库
 //
-// 每一层都是一台完整的机器，球必须走完流程才能离开：
-//
-//      ↓ 上一层缺口落下的球
-//   ┌───────────────────────────────┐
-//   │   ╲   料斗（漏斗）          ╱  │  ← 汇入入口井
-//   │    ╲_______________________╱   │
-//   │         ┌─────────┐            │
-//   │         │ 工位 1  │  回送竖井  │  ← 滚轮 / 吹风 / 摆锤
-//   │         │ 工位 2  │   （弹射   │
-//   │         └────┬────┘    回起点）│
-//   │         ┌────┴────┐            │
-//   │  合格 → │ 活动盖板 │ ← 不合格   │
-//   │         └─────────┘   落回回送 │
-//   │   出口漏斗 → 底部缺口 → 下一层 │
-//   └───────────────────────────────┘
-//
-// 判定：盖板合上 → 球从盖板滚向右下方的出口（过关）；盖板打开 → 球穿过
-// 井底落入回送滑道，滚到弹射器上被弹回本层料斗（重走）。
+// 每个原型都必须满足同一套「不卡球」构造约束（生成后还有两道校验兜底）：
+//   C1 入口走廊：入口 x 范围内、层顶往下 100px 净空（球要先落进来）。
+//   C2 无平台：任何能托住球的面坡度 ≥ 0.26（≈14.6°），远大于摩擦角
+//      atan(μ)=3.4°，球在斜面上停不住。
+//   C3 无凸点：不出现「朝上的圆头」（胶囊端头 / 圆盘顶）——球会稳稳停在上面。
+//      必要的高点用两段陡斜板拼尖顶，或把圆头埋进别的面里。
+//   C4 无夹缝：任何两条碰撞面之间的净距要么 > 46px（球自由通过），要么 < 26px
+//      （球根本挤不进去）；不允许出现能把球夹住的中间值。运动件的扫掠面同理。
+//   C5 洞口成漏斗：地面朝出口单向汇聚，落在底面上的球一定滚进洞口。
+//   C6 回送井全覆盖：回送触发区完整包住回送井内部——落进去必被弹回，不存在
+//      「停在井底不动」的可能。
 // ═══════════════════════════════════════════════════════════════════════════
 
-/** 工位：贴壁滚轮（齿轮压辊） */
-function stationRoller(rng, ctx, y, side) {
-  const r = rand(rng, 16, 22)
-  const x = side < 0 ? ctx.L + 12 : ctx.R - 12
-  const teeth = randInt(rng, 8, 10)
-  const toothLen = 7
-  const omega = (side < 0 ? 1 : -1) * rand(rng, 2.2, 4.0)
-  return {
-    kinematics: [gearDesc(x, y, r, { teeth, toothLen, toothRad: 7, omega, phase: rng() * TAU })],
-    statics: [], fields: [],
-    tag: 'roller', name: '压辊',
-    decor: [deco('glyph', x, y, { s: 0.5, phase: rng() * 6.28 })],
-    height: (r + toothLen + 7) * 2 + 26,
-  }
+const FLOOR_RAD = 9
+const MU = RACE.friction
+
+const LOOK = {
+  floor: { rad: FLOOR_RAD, e: 0.24, mu: MU, look: 'floor' },
+  hopper: { rad: 11, e: 0.2, mu: MU, look: 'hopper' },
+  housing: { rad: 7, e: 0.3, mu: MU, look: 'housing' },
+  divider: { rad: 6, e: 0.3, mu: MU, look: 'divider' },
+  chute: { rad: 9, e: 0.24, mu: MU, look: 'chute' },
 }
 
-/** 工位：横吹喷嘴（把球吹向另一侧，拖延通过时间） */
-function stationBlower(rng, ctx, y, side) {
-  const dir = side
-  const bx = dir > 0 ? ctx.L - 12 : ctx.R + 12
-  const h = rand(rng, 62, 84)
-  const bodyR = 20
-  const reach = MACHINE.shaftHalf * 2
-  return {
-    statics: [cir(bx, y + h * 0.4, bodyR, { e: 0.35, mu: 0.2, look: 'fanbody' })],
-    kinematics: [],
-    fields: [{
-      k: 'wind',
-      x: dir > 0 ? ctx.L - 6 : ctx.R - reach + 6,
-      y, w: reach, h,
-      ax: dir * rand(rng, 900, 1250), ay: 0,
-      look: 'wind',
-    }],
-    tag: 'blower', name: '吹风工位',
-    decor: [deco('fan', bx, y + h * 0.4, { s: 0.72, a: dir > 0 ? 0 : Math.PI })],
-    height: h + 34,
-  }
-}
-
-/** 工位：导向钉（把球拨向井心） */
-function stationPins(rng, ctx, y) {
-  const out = []
-  const side = rng() < 0.5 ? -1 : 1
-  out.push(cir(side < 0 ? ctx.L + 8 : ctx.R - 8, y, rand(rng, 11, 14), { e: 0.62, mu: 0.05, look: 'peg' }))
-  out.push(cir(side < 0 ? ctx.R - 8 : ctx.L + 8, y + 34, rand(rng, 11, 14), { e: 0.62, mu: 0.05, look: 'peg' }))
-  return { statics: out, kinematics: [], fields: [], decor: [], tag: 'pins', name: '导向钉', height: 78 }
-}
-
-const STATIONS = [
-  { id: 'roller', weight: 2.0, build: stationRoller },
-  { id: 'blower', weight: 1.7, build: stationBlower },
-  { id: 'pins', weight: 1.5, build: stationPins },
-]
-
-
-/**
- * 生成一整台机器。
- * ctx: { y0, y1, W, gapX, entryX0, entryX1, index }
- */
-// ═══════════════════════════════════════════════════════════════════════════
-// 双通道流水线层（Dual-Lane Machine）
-//
-// 每层是一台**左右两条独立支线**的机器，两条支线共用料斗与入口井、共用回送区，
-// 但各自有独立的加工工位、判定闸门与出口缺口：
-//
-//        ↓ 上一层落下的球
-//   ┌──────────────────────────────────┐
-//   │   ╲          料斗            ╱   │  两侧斜板汇入入口井
-//   │    ╲________________________╱    │
-//   │        ┌──────────────┐          │
-//   │        │  入口井+工位 │          │  压辊 / 风选 / 导向钉
-//   │        └───────┬──────┘          │
-//   │           分料楔（中央）          │  随机把球分进左右支线
-//   │   ┌────────┐        ┌────────┐   │
-//   │   │ 左工位 │        │ 右工位 │   │
-//   │   │ 左闸门 │        │ 右闸门 │   │  各自独立计时
-//   │   └───┬────┘        └────┬───┘   │
-//   │   合格↓                  ↓合格    │
-//   │  ◄左缺口►  回送区  ◄右缺口►      │  不合格落回送区 → 弹射回入口
-//   └──────────────────────────────────┘
-// ═══════════════════════════════════════════════════════════════════════════
-
-export const MACHINE = {
-  hopperTop: 138,      // 料斗两侧斜板上沿
-  hopperBottom: 258,   // 料斗汇聚（= 入口井上沿）
-  shaftHalf: 78,       // 入口井半宽（井宽 156，分料后每条支线 72）
-  splitY: 386,         // 分料楔顶
-  laneBottom: 412,     // 分料楔底 = 支线闸门平面
-  doorY: 420,          // 闸门高度
-  gapL: 108,           // 左支线出口缺口中心
-  gapR: 352,           // 右支线出口缺口中心
-  sepInset: 44,        // 分隔墙相对缺口中心的偏移
-  zoneTop: 432,        // 回送触发区顶
-  launchSpeed: 1150,   // 回送弹射初速
-}
-
-/** 双缺口层底：两个出口缺口各自的漏斗 + 中间隆起 */
-function buildFloor2(gapL, gapR, floorY, W) {
+/** 漏斗底：两侧墙壁向洞口单向倾斜（C5） */
+function funnelFloor(gapX, floorY, W, slope = RACE.funnelSlope) {
   const half = RACE.gapWidth / 2
-  const slope = RACE.funnelSlope
   const out = []
-  // 左外侧漏斗：左壁 → 左缺口左沿
-  out.push(seg(0, floorY - (gapL - half) * slope, gapL - half, floorY, { rad: FLOOR_RAD, e: 0.24, mu: 0.1, look: 'floor' }))
-  // 左缺口右沿 → 中央隆起顶
-  const midRise = 26
-  out.push(seg(gapL + half, floorY, W / 2, floorY - midRise, { rad: FLOOR_RAD, e: 0.24, mu: 0.1, look: 'floor' }))
-  // 中央隆起顶 → 右缺口左沿
-  out.push(seg(W / 2, floorY - midRise, gapR - half, floorY, { rad: FLOOR_RAD, e: 0.24, mu: 0.1, look: 'floor' }))
-  // 右缺口右沿 → 右壁
-  out.push(seg(gapR + half, floorY, W, floorY - (W - gapR - half) * slope, { rad: FLOOR_RAD, e: 0.24, mu: 0.1, look: 'floor' }))
+  const l = gapX - half
+  const r = gapX + half
+  if (l > 8) out.push(seg(0, floorY - l * slope, l, floorY, LOOK.floor))
+  if (r < W - 8) out.push(seg(r, floorY, W, floorY - (W - r) * slope, LOOK.floor))
   return out
 }
 
-/** 支线工位（贴支线外壁的小型机构，不堵死通道） */
-function laneStation(rng, ctx, y, side, laneL, laneR) {
-  const W = ctx.W
-  const roll = rng()
-  if (roll < 0.42) {
-    // 贴壁压辊
-    const r = rand(rng, 13, 17)
-    const x = side < 0 ? laneL + 11 : laneR - 11
-    return {
-      statics: [],
-      kinematics: [gearDesc(x, y, r, {
-        teeth: randInt(rng, 7, 9), toothLen: 6, toothRad: 5,
-        omega: (side < 0 ? 1 : -1) * rand(rng, 2.4, 4.2), phase: rng() * TAU,
-      })],
-      fields: [],
-      decor: [deco('glyph', x, y, { s: 0.42, phase: rng() * 6.28 })],
-      tag: 'roller', name: '支线压辊',
-      height: (r + 11) * 2 + 16,
-    }
-  }
-  if (roll < 0.74) {
-    // 侧吹喷嘴
-    const h = rand(rng, 52, 68)
-    const bx = side < 0 ? laneL - 10 : laneR + 10
-    const reach = laneR - laneL + 20
-    return {
-      statics: [cir(bx, y + h * 0.4, 15, { e: 0.35, mu: 0.2, look: 'fanbody' })],
-      kinematics: [],
-      fields: [{
-        k: 'wind', x: side < 0 ? laneL - 6 : laneL - 14, y, w: reach, h,
-        ax: side * rand(rng, 720, 980), ay: 0, look: 'wind',
-      }],
-      decor: [deco('fan', bx, y + h * 0.4, { s: 0.6, a: side > 0 ? 0 : Math.PI })],
-      tag: 'blower', name: '支线风选',
-      height: h + 22,
-    }
-  }
-  // 导向钉
-  const out = [cir(side < 0 ? laneL + 8 : laneR - 8, y, rand(rng, 9, 11), { e: 0.62, mu: 0.05, look: 'peg' })]
-  out.push(cir(side < 0 ? laneR - 8 : laneL + 8, y + 26, rand(rng, 9, 11), { e: 0.62, mu: 0.05, look: 'peg' }))
-  return { statics: out, kinematics: [], fields: [], decor: [], tag: 'pins', name: '支线导向钉', height: 58 }
+/** 全宽接料斗：把入口落下的球汇到中段（斜坡朝井心，壁角是外凸角，不形成 V 形槽） */
+function catchHopper(yTop, yBot, L, R, W) {
+  return [
+    seg(0, yTop, L, yBot, LOOK.hopper),
+    seg(W, yTop, R, yBot, LOOK.hopper),
+  ]
 }
 
-/** 支线闸门：合拢→球沿门板滚向外侧缺口；敞开→球落进回送区 */
-function buildLaneGate(rng, kinematics, decor, y0, hingeX, spanX, len, mirrorDir) {
-  const period = rand(rng, 2.5, 3.4)
-  const phase = rng() * TAU
-  const validateAt = (((-Math.PI / 2 - phase) / TAU) % 1 + 1) % 1
-  // 合拢态：自由端略高于枢轴 → 球朝枢轴（外侧缺口）滚
-  const base = mirrorDir > 0 ? Math.PI * 1.10 : -Math.PI * 0.10
-  kinematics.push(flapperDesc(hingeX, y0 + MACHINE.doorY, len, {
-    base,
-    amp: mirrorDir > 0 ? -Math.PI * 0.47 : Math.PI * 0.47,
-    freq: 1 / period,
-    phase,
-    rad: 8,
-    validateAt,
-    bias: 0.12,
-    look: 'door',
-  }))
-  decor.push(deco('doorLamp', hingeX + mirrorDir * spanX * 0.5, y0 + MACHINE.doorY - 24, { s: 0.9, phase: rng() * 6.28 }))
-  return period
+/** 井壁：顶端与料斗末端重合（拼成外凸角，不留凹槽） */
+function shaftWalls(L, R, topY, endY) {
+  return [
+    seg(L, topY, L, endY, LOOK.housing),
+    seg(R, topY, R, endY, LOOK.housing),
+  ]
 }
 
-/**
- * 生成一台双通道机器。
- * ctx: { y0, y1, W, entryX0, entryX1, index, gapX(兼容用) }
- */
-function buildMachine(rng, ctx) {
-  const { y0, y1, W } = ctx
-  const M = MACHINE
-  const statics = []
-  const kinematics = []
-  const fields = []
-  const decor = []
-  const tags = []
-  const names = []
+// ── 井内工位（小型机关，永不堵死通道）──────────────────────────────────────
 
-  // 两个出口缺口：左右各一，位置小幅随机
-  const gapL = clamp(M.gapL + rand(rng, -16, 16), RACE.gapWidth / 2 + 34, W * 0.42)
-  const gapR = W - gapL + rand(rng, -20, 20)
-  statics.push(...buildFloor2(gapL, gapR, y1, W))
+/** 贴壁压辊 */
+function stRoller(rng, L, R, y, side) {
+  const r = rand(rng, 15, 20)
+  const x = side < 0 ? L + 11 : R - 11
+  return {
+    statics: [],
+    kinematics: [gearDesc(x, y, r, {
+      teeth: randInt(rng, 7, 9), toothLen: 7, toothRad: 6,
+      omega: (side < 0 ? 1 : -1) * rand(rng, 2.4, 4.2),
+      phase: rng() * TAU,
+    })],
+    fields: [],
+    decor: [deco('glyph', x, y, { s: 0.42, phase: rng() * 6.28 })],
+    tag: 'roller', name: '压辊', height: (r + 16) * 2 + 10,
+  }
+}
 
-  // ── 料斗 ────────────────────────────────────────────────────────────────
-  const inletX = clamp(W * 0.5 + rand(rng, -24, 24), 200, W - 200)
-  const L = inletX - M.shaftHalf
-  const R = inletX + M.shaftHalf
-  statics.push(seg(6, y0 + M.hopperTop, L, y0 + M.hopperBottom, { rad: 11, e: 0.2, mu: 0.13, look: 'hopper' }))
-  statics.push(seg(W - 6, y0 + M.hopperTop, R, y0 + M.hopperBottom, { rad: 11, e: 0.2, mu: 0.13, look: 'hopper' }))
-  // 入口井导壁（只到分料楔上方）
-  // 井壁在闸门上方 86px 收口：否则球无法沿闸门板滚到枢轴（会被壁端死角卡住）
-  statics.push(seg(L, y0 + M.hopperBottom - 6, L, y0 + M.doorY - 86, { rad: 7, e: 0.3, mu: 0.09, look: 'housing' }))
-  statics.push(seg(R, y0 + M.hopperBottom - 6, R, y0 + M.doorY - 86, { rad: 7, e: 0.3, mu: 0.09, look: 'housing' }))
+/** 侧吹喷嘴（风场不阻挡，只改轨迹） */
+function stBlower(rng, L, R, y, side) {
+  const h = rand(rng, 56, 74)
+  const bx = side < 0 ? L - 9 : R + 9
+  const reach = R - L + 26
+  return {
+    statics: [cir(bx, y + h * 0.4, 15, { e: 0.35, mu: 0.2, look: 'fanbody' })],
+    kinematics: [],
+    fields: [{
+      k: 'wind', x: side < 0 ? L - 6 : L - 20, y, w: reach, h,
+      ax: side * rand(rng, 620, 860), ay: 0, look: 'wind',
+    }],
+    decor: [deco('fan', bx, y + h * 0.4, { s: 0.6, a: side > 0 ? 0 : Math.PI })],
+    tag: 'blower', name: '风选', height: h + 14,
+  }
+}
 
-  // ── 入口井工位（共用段，1~2 个）────────────────────────────────────────
-  let y = y0 + M.hopperBottom + 12
-  const stBottom = y0 + M.splitY - 24
-  const stationCount = rng() < 0.55 ? 2 : 1
-  for (let i = 0; i < stationCount && y < stBottom - 60; i++) {
+/** 导向钉（半径 ≤ 10，凸点极小） */
+function stPins(rng, L, R, y) {
+  const side = rng() < 0.5 ? -1 : 1
+  const r = rand(rng, 8, 10)
+  return {
+    statics: [
+      cir(side < 0 ? L + 14 : R - 14, y, r, { e: 0.62, mu: 0.04, look: 'peg' }),
+      cir(side < 0 ? R - 14 : L + 14, y + 30, r, { e: 0.62, mu: 0.04, look: 'peg' }),
+    ],
+    kinematics: [], fields: [], decor: [],
+    tag: 'pins', name: '导向', height: 74,
+  }
+}
+
+const STATIONS = [
+  { id: 'roller', weight: 2.0, build: stRoller },
+  { id: 'blower', weight: 1.6, build: stBlower },
+  { id: 'pins', weight: 1.4, build: stPins },
+]
+
+/** 在井内摆放 1~2 个工位（彼此留足 46px 以上净距） */
+function fillShaft(rng, L, R, yTop, yBot, maxCount = 2) {
+  const statics = [], kinematics = [], fields = [], decor = [], tags = [], names = []
+  let y = yTop
+  const count = rng() < 0.5 ? 1 : 2
+  for (let i = 0; i < Math.min(count, maxCount); i++) {
     const st = weightedPick(rng, STATIONS)
     const side = rng() < 0.5 ? -1 : 1
-    const built = st.build(rng, { W, inletX, L, R, chamberTop: y0 }, y, side)
-    if (!built || y + built.height > stBottom) break
+    const built = st.build(rng, L, R, y, side)
+    if (y + built.height > yBot) break
     statics.push(...built.statics)
     kinematics.push(...built.kinematics)
     fields.push(...built.fields)
     decor.push(...built.decor)
-    tags.push(built.tag)
-    names.push(built.name)
-    y += built.height + rand(rng, 8, 18)
-  }
-  if (!tags.length) {
-    const built = stationPins(rng, { W, inletX, L, R }, y0 + M.hopperBottom + 26)
-    statics.push(...built.statics)
     tags.push(built.tag); names.push(built.name)
+    y += built.height + rand(rng, 28, 46)
   }
+  return { statics, kinematics, fields, decor, tags, names }
+}
 
-  // ── 分料楔：把入口井一分为二 ────────────────────────────────────────────
-  statics.push(seg(inletX, y0 + M.splitY, inletX, y0 + M.laneBottom, { rad: 7, e: 0.3, mu: 0.1, look: 'divider' }))
-  decor.push(deco('rune', inletX, y0 + M.splitY - 6, { s: 0.8, phase: rng() * 6.28 }))
+// ── 各原型 ────────────────────────────────────────────────────────────────
 
-  // ── 左右支线：各自工位 + 闸门 ───────────────────────────────────────────
-  const laneL0 = L, laneL1 = inletX - 8
-  const laneR0 = inletX + 8, laneR1 = R
-  // 支线只保留「闸门」这一道判定机构：支线净宽仅 72px，再放压辊/钉阵会把通道
-  // 挤到球过不去（实测通过率跌到 15%）。加工工位统一放在较宽的共用入口井里。
-  decor.push(deco('rune', (laneL0 + laneL1) / 2, y0 + M.laneBottom - 30, { s: 0.6, phase: rng() * 6.28 }))
-  decor.push(deco('rune', (laneR0 + laneR1) / 2, y0 + M.laneBottom - 30, { s: 0.6, phase: rng() * 6.28 }))
-  // 支线闸门（左枢轴在左壁、右枢轴在右壁，各自计时）
-  // mirrorDir 语义：+1 = 枢轴在右壁（门板向左伸进支线），-1 = 枢轴在左壁（门板向右伸）
-  buildLaneGate(rng, kinematics, decor, y0, L, laneL1 - laneL0, inletX - L + 12, -1)
-  buildLaneGate(rng, kinematics, decor, y0, R, laneR1 - laneR0, R - inletX + 12, 1)
-  tags.push('dualgate'); names.push('双通道闸门')
+/** ① 落石井：接料斗 → 短井 + 工位 → 漏斗底 → 单缺口（难度 1） */
+function buildDrop(rng, ctx) {
+  const { y0, y1, W } = ctx
+  const halfW = 72
+  const cx = clamp((ctx.entryX0 + ctx.entryX1) / 2 + rand(rng, -70, 70), halfW + 26, W - halfW - 26)
+  const L = cx - halfW, R = cx + halfW
+  const shaftEnd = y0 + 438
+  const statics = catchHopper(y0 + 110, y0 + 250, L, R, W)
+  statics.push(...shaftWalls(L, R, y0 + 250, shaftEnd))
+  const works = fillShaft(rng, L, R, y0 + 268, shaftEnd - 74, 2)
+  const gapX = clamp(cx + rand(rng, -76, 76), 112, W - 112)
+  statics.push(...funnelFloor(gapX, y1, W))
+  return {
+    statics: [...statics, ...works.statics],
+    kinematics: works.kinematics, fields: works.fields,
+    decor: [...works.decor, deco('rune', cx, y0 + 486, { s: 0.6, phase: rng() * 6.28 })],
+    tags: works.tags.length ? works.tags : ['plain'], names: works.names,
+    gapX, exit0: gapX - RACE.gapWidth / 2, exit1: gapX + RACE.gapWidth / 2,
+    name: '落石井', diff: 1,
+  }
+}
 
-  // ── 缺口分隔墙（把「合格落点」与「回送区」隔开）──────────────────────────
-  statics.push(seg(gapL + M.sepInset, y0 + M.zoneTop, gapL + M.sepInset, y1 - 34, { rad: 5, e: 0.3, mu: 0.1, look: 'housing' }))
-  statics.push(seg(gapR - M.sepInset, y0 + M.zoneTop, gapR - M.sepInset, y1 - 34, { rad: 5, e: 0.3, mu: 0.1, look: 'housing' }))
+/** ② 回旋坡道：全宽交替斜板，球逐级折返（难度 2） */
+function buildZigzag(rng, ctx) {
+  const { y0, y1, W } = ctx
+  const statics = [], decor = []
+  const slope = rand(rng, 0.30, 0.36)
+  const inset = rand(rng, 88, 124)
+  const runLen = W - inset
+  const drop = runLen * slope
+  let y = y0 + 150
+  let lastDir = 0
+  let n = 0
+  while (y + drop < y1 - 132 && n < 3) {
+    const right = n % 2 === 0
+    const x0 = right ? 0 : W
+    const x1 = right ? W - inset : inset
+    statics.push(seg(x0, y, x1, y + drop, LOOK.chute))
+    decor.push(deco('rune', (x0 + x1) / 2, y + drop * 0.5 - 26, { s: 0.45, phase: rng() * 6.28 }))
+    lastDir = right ? 1 : -1
+    y += drop + rand(rng, 120, 148)
+    n++
+  }
+  const gapX = clamp(lastDir > 0 ? W * rand(rng, 0.6, 0.76) : W * rand(rng, 0.24, 0.4), 112, W - 112)
+  statics.push(...funnelFloor(gapX, y1, W))
+  return {
+    statics, kinematics: [], fields: [], decor,
+    tags: ['zigzag'], names: ['回旋坡道'],
+    gapX, exit0: gapX - RACE.gapWidth / 2, exit1: gapX + RACE.gapWidth / 2,
+    name: '回旋坡道', diff: 2,
+  }
+}
 
-  // ── 回送臂触发区（两条支线中间）──────────────────────────────────────────
+/** ③ 齿轮丛林：成排同向转动的齿轮（球落上去会被甩开，停不住）（难度 2） */
+function buildGearField(rng, ctx) {
+  const { y0, y1, W } = ctx
+  const gapX = clamp(W * 0.5 + rand(rng, -70, 70), 112, W - 112)
+  const statics = funnelFloor(gapX, y1, W)
+  const kinematics = [], decor = []
+  const rows = rng() < 0.55 ? 2 : 3
+  const cols = 3
+  const span = W - 200            // 齿轮排布宽度（两侧各留 100）
+  const gapXStep = span / (cols - 1)
+  let y = y0 + 208
+  const dir = rng() < 0.5 ? 1 : -1
+  for (let r = 0; r < rows; r++) {
+    for (let c = 0; c < cols; c++) {
+      const x = 100 + gapXStep * c + rand(rng, -10, 10)
+      const rad = rand(rng, 13, 17)
+      kinematics.push(gearDesc(x, y, rad, {
+        teeth: randInt(rng, 6, 8), toothLen: 6, toothRad: 5,
+        omega: dir * rand(rng, 2.4, 4.2), phase: rng() * TAU,
+      }))
+      decor.push(deco('glyph', x, y, { s: 0.36, phase: rng() * 6.28 }))
+    }
+    y += rand(rng, 136, 164)
+  }
+  return {
+    statics, kinematics, fields: [], decor,
+    tags: ['gearfield'], names: ['齿轮丛林'],
+    gapX, exit0: gapX - RACE.gapWidth / 2, exit1: gapX + RACE.gapWidth / 2,
+    name: '齿轮丛林', diff: 2,
+  }
+}
+
+/** ④ 摆锤回廊：空井里悬挂的摆锤把球打散（难度 3） */
+function buildGallery(rng, ctx) {
+  const { y0, y1, W } = ctx
+  const gapX = clamp(W * 0.5 + rand(rng, -90, 90), 112, W - 112)
+  const statics = funnelFloor(gapX, y1, W)
+  const kinematics = [], decor = [], fields = []
+  const n = rng() < 0.5 ? 2 : 3
+  const anchorY = y0 + 168
+  const used = []
+  for (let i = 0; i < n; i++) {
+    const ax = clamp(((i + 0.5) / n) * W + rand(rng, -24, 24), 96, W - 96)
+    const len = rand(rng, 116, 152)
+    const bobR = rand(rng, 24, 30)
+    const amp = rand(rng, 0.5, 0.78)
+    const sweep = len * Math.sin(amp) + bobR
+    // C4：摆锤扫掠面与侧壁之间只留 <26px（球挤不进去）
+    if (ax - sweep < 24 || ax + sweep > W - 24) continue
+    if (used.some(u => Math.abs(u - ax) < 104)) continue
+    used.push(ax)
+    kinematics.push(pendulumDesc(ax, anchorY, len, {
+      bobR, amp, freq: rand(rng, 0.85, 1.25), phase: rng() * TAU,
+    }))
+    // 吊点座：正上方就是摆动链条，球停不住
+    statics.push(cir(ax, anchorY, 10, { e: 0.3, mu: MU, look: 'peg' }))
+    decor.push(deco('spark', ax, anchorY - 30, { s: 0.9, phase: rng() * 6.28 }))
+  }
+  if (used.length && rng() < 0.45) {
+    const side = rng() < 0.5 ? -1 : 1
+    fields.push({
+      k: 'wind', x: side < 0 ? 0 : W - 150, y: y0 + 300, w: 150, h: 190,
+      ax: side * 300, ay: 0, look: 'wind',
+    })
+  }
+  return {
+    statics, kinematics, fields, decor,
+    tags: ['pendulum'], names: ['摆锤回廊'],
+    gapX, exit0: gapX - RACE.gapWidth / 2, exit1: gapX + RACE.gapWidth / 2,
+    name: '摆锤回廊', diff: 3,
+  }
+}
+
+/** ⑤ 碾磨机：侧壁大齿轮 + 中央风车（难度 3） */
+function buildMill(rng, ctx) {
+  const { y0, y1, W } = ctx
+  const gapX = clamp(W * 0.5 + rand(rng, -70, 70), 112, W - 112)
+  const statics = funnelFloor(gapX, y1, W)
+  const kinematics = [], decor = []
+  const wheelY = y0 + 306
+  const rad = rand(rng, 36, 44)
+  for (const side of [-1, 1]) {
+    const x = side < 0 ? rad - 16 : W - rad + 16
+    // 转向必须让「靠墙一侧的齿面朝井心走」：否则齿面会把球往墙上带，
+    // 球会被夹在侧壁与齿面之间原地打转（实测卡顿点）。
+    kinematics.push(gearDesc(x, wheelY, rad, {
+      teeth: randInt(rng, 9, 11), toothLen: 13, toothRad: 8,
+      omega: -side * rand(rng, 1.5, 2.1), phase: rng() * TAU,
+    }))
+    decor.push(deco('rune', side < 0 ? 20 : W - 20, wheelY - rad - 40, { s: 0.7, phase: rng() * 6.28 }))
+  }
+  const armLen = rand(rng, 54, 62)
+  kinematics.push(rotorDesc(W / 2, y0 + 470, armLen, {
+    arms: rng() < 0.5 ? 2 : 3, armRad: 10,
+    omega: (rng() < 0.5 ? 1 : -1) * rand(rng, 1.7, 2.4), phase: rng() * TAU,
+  }))
+  return {
+    statics, kinematics, fields: [], decor,
+    tags: ['mill'], names: ['碾磨机'],
+    gapX, exit0: gapX - RACE.gapWidth / 2, exit1: gapX + RACE.gapWidth / 2,
+    name: '碾磨机', diff: 3,
+  }
+}
+
+/** ⑥ 双级漏斗：上层漏斗 → 中层洞口 → 下层漏斗 → 出口（难度 2） */
+function buildTwoStage(rng, ctx) {
+  const { y0, y1, W } = ctx
+  const midY = y0 + 344
+  const midX = clamp((ctx.entryX0 + ctx.entryX1) / 2 + rand(rng, -70, 70), 112, W - 112)
+  const gapX = clamp(W - midX + rand(rng, -46, 46), 112, W - 112)
+  const statics = [
+    ...funnelFloor(midX, midY, W, rand(rng, 0.3, 0.4)),
+    ...funnelFloor(gapX, y1, W),
+  ]
+  const kinematics = []; const decor = []
+  // 中层侧壁挂两台压辊，让上层漏斗的下滑不再单调
+  for (const side of [-1, 1]) {
+    if (rng() < 0.45) continue
+    const x = side < 0 ? 30 : W - 30
+    kinematics.push(gearDesc(x, midY - 62, rand(rng, 14, 18), {
+      teeth: randInt(rng, 6, 8), toothLen: 6, toothRad: 5,
+      omega: side * rand(rng, 2.2, 3.6), phase: rng() * TAU,
+    }))
+    decor.push(deco('glyph', x, midY - 62, { s: 0.4, phase: rng() * 6.28 }))
+  }
+  decor.push(deco('rune', midX, midY + 30, { s: 0.6, phase: rng() * 6.28 }))
+  return {
+    statics, kinematics, fields: [], decor,
+    tags: ['twostage'], names: ['双级漏斗'],
+    gapX, exit0: gapX - RACE.gapWidth / 2, exit1: gapX + RACE.gapWidth / 2,
+    name: '双级漏斗', diff: 2,
+  }
+}
+
+/** ⑦ 分流回送机：分料风车 → 左半出口 / 右半回送井（难度 3，回送来源） */
+function buildSorter(rng, ctx) {
+  const { y0, y1, W } = ctx
+  const halfW = 72
+  const cx = clamp((ctx.entryX0 + ctx.entryX1) / 2 + rand(rng, -44, 44), 168, W - 168)
+  const L = cx - halfW, R = cx + halfW
+  const exitW = rand(rng, 148, 164)
+  const retW = rand(rng, 132, 148)
+  const openL = cx - exitW
+  const openR = cx + retW
+  const statics = []
+  statics.push(seg(0, y1 - openL * RACE.funnelSlope, openL, y1, LOOK.floor))
+  statics.push(seg(openR, y1, W, y1 - (W - openR) * RACE.funnelSlope, LOOK.floor))
+  // 分界柱：柱顶埋到层底标高以下 14px（C3：球不可能停在上面）
+  statics.push(seg(cx, y1 + 14, cx, y1 + 150, LOOK.divider))
+  statics.push(...catchHopper(y0 + 110, y0 + 232, L, R, W))
+  const shaftEnd = y1 - 216
+  statics.push(...shaftWalls(L, R, y0 + 232, shaftEnd))
+  const works = fillShaft(rng, L, R, y0 + 250, shaftEnd - 84, 1)
+  const kinematics = [...works.kinematics]
+  kinematics.push(rotorDesc(cx, y1 - 96, 66, {
+    arms: 2, armRad: 10, omega: (rng() < 0.5 ? 1 : -1) * rand(rng, 1.9, 2.6), phase: rng() * TAU,
+  }))
   const relaunchers = [{
     chamber: ctx.index,
-    x0: gapL + M.sepInset + 8, x1: gapR - M.sepInset - 8,
-    y0: y0 + M.zoneTop, y1: y1 - 30,
-    targetX: inletX, targetY: y0 + M.hopperBottom + 30,
-    speed: M.launchSpeed,
-    passX: gapL, passY: y0 + M.zoneTop + 26,
+    x0: cx - 2, x1: Math.min(W - 4, openR + 6),
+    y0: y1 - 82, y1: y1 + 190,
+    targetX: (ctx.entryX0 + ctx.entryX1) / 2 || cx,
+    targetY: y0 + 46,
+    speed: 1150,
+    passX: cx - exitW * 0.5, passY: y1 - 46,
   }]
-
   return {
-    statics, kinematics, fields, decor, tags, names,
-    inletX, gapX: gapR, gapXL: gapL, gapXR: gapR,
-    machine: true, relaunchers, hopperStyle: 'v', doorKind: 'dualgate',
+    statics: [...statics, ...works.statics],
+    kinematics, fields: works.fields,
+    decor: [...works.decor, deco('rune', openR + 20, y1 - 138, { s: 0.7, phase: rng() * 6.28 })],
+    tags: ['sorter', ...works.tags], names: ['分流回送机', ...works.names],
+    gapX: (openL + cx) / 2, exit0: openL, exit1: cx,
+    relaunchers,
+    name: '分流回送机', diff: 3,
   }
 }
 
-const STATION_NAMES = { roller: '压辊', blower: '风选', pins: '导向', hammer: '锻压' }
-function machineName(tags) {
-  const pick = tags.find(t => STATION_NAMES[t]) || ''
-  const base = STATION_NAMES[pick] || '分拣'
-  return `${base}双通道流水线`
-}
-
-// ═══════════════════════════════════════════════════════════════════════════
-// 单层构建
-// ═══════════════════════════════════════════════════════════════════════════
-
-const FLOOR_RAD = 9
-
-/** 层底漏斗：两侧墙向缺口倾斜，任何落在底面的球都会滚进缺口 */
-function buildChamber(rng, ctx) {
-  const built = buildMachine(rng, ctx)
+/** ⑧ 往复滑台：斜滑台来回送球，落下后由固定斜板导向洞口（难度 2） */
+function buildLift(rng, ctx) {
+  const { y0, y1, W } = ctx
+  const gapX = clamp(W * 0.5 + rand(rng, -60, 60), 112, W - 112)
+  const statics = funnelFloor(gapX, y1, W)
+  const kinematics = [], decor = []
+  const dir = rng() < 0.5 ? 1 : -1        // +1：滑台高的一头在左
+  const slope = rand(rng, 0.32, 0.4)
+  const len = 190
+  const xa = dir > 0 ? 118 : W - 118 - len
+  const xb = xa + len
+  const ya = y0 + 226
+  const yb = ya + len * slope
+  const amp = rand(rng, 34, 52)
+  kinematics.push(sliderDesc(xa, ya, xb, yb, {
+    rad: 11, amp, axis: 'along', freq: rand(rng, 0.42, 0.6), phase: rng() * TAU,
+    look: 'belt',
+  }))
+  // 固定斜板：把球导向层底漏斗
+  const shelfRight = dir < 0
+  const sx0 = shelfRight ? W : 0
+  const sx1 = shelfRight ? 104 : W - 104
+  const sy = y0 + 400
+  statics.push(seg(sx0, sy, sx1, sy + Math.abs(sx1 - sx0) * 0.32, LOOK.chute))
+  decor.push(deco('rune', (sx0 + sx1) / 2, sy - 28, { s: 0.5, phase: rng() * 6.28 }))
   return {
-    statics: built.statics,
-    kinematics: built.kinematics,
-    fields: built.fields,
-    decor: built.decor,
-    tags: built.tags,
-    names: built.names,
-    relaunchers: built.relaunchers || [],
-    gapX: built.gapX,
-    gapXL: built.gapXL,
-    gapXR: built.gapXR,
-    machine: true,
+    statics, kinematics, fields: [], decor,
+    tags: ['lift'], names: ['往复滑台'],
+    gapX, exit0: gapX - RACE.gapWidth / 2, exit1: gapX + RACE.gapWidth / 2,
+    name: '往复滑台', diff: 2,
   }
 }
 
+/** 原型表：weight 决定出现频率，diff 为难度分级（1 轻松 / 2 中等 / 3 困难） */
+const ARCHETYPES = [
+  { id: 'drop', weight: 2.0, diff: 1, build: buildDrop },
+  { id: 'zigzag', weight: 2.2, diff: 2, build: buildZigzag },
+  { id: 'gearfield', weight: 1.7, diff: 2, build: buildGearField },
+  { id: 'gallery', weight: 1.5, diff: 3, build: buildGallery },
+  { id: 'mill', weight: 1.5, diff: 3, build: buildMill },
+  { id: 'twostage', weight: 1.8, diff: 2, build: buildTwoStage },
+  { id: 'sorter', weight: 1.7, diff: 3, build: buildSorter },
+  { id: 'lift', weight: 1.3, diff: 2, build: buildLift },
+]
+
+export const ARCHETYPE_IDS = ARCHETYPES.map(a => a.id)
+
+/**
+ * 排出整条赛道的原型序列（难度曲线 + 结构多样性 + 回送机保底）。
+ *   · 开局 2 层、结尾 3 层只用难度 ≤2 的原型，中段才放开高难度
+ *   · 相邻两层不重复，尽量铺开种类
+ *   · 中段固定安排 2~3 层「分流回送机」，保证「被判不合格弹回起点」的戏份存在
+ */
+export function planArchetypes(rng, chambers) {
+  const sorters = clamp(Math.round(chambers / 9), 2, 3)
+  const forced = new Set()
+  if (sorters === 2) {
+    forced.add(Math.round(chambers * 0.38))
+    forced.add(Math.round(chambers * 0.74))
+  } else {
+    forced.add(Math.round(chambers * 0.22))
+    forced.add(Math.round(chambers * 0.52))
+    forced.add(Math.round(chambers * 0.82))
+  }
+  const plan = []
+  let lastId = ''
+  const seen = new Map()
+  for (let i = 0; i < chambers; i++) {
+    if (forced.has(i)) {
+      plan.push('sorter')
+      seen.set('sorter', (seen.get('sorter') || 0) + 1)
+      lastId = 'sorter'
+      continue
+    }
+    const t = i / Math.max(1, chambers - 1)
+    const ceiling = (i < 2 || i > chambers - 4) ? 2 : 3
+    const items = ARCHETYPES
+      .filter(a => a.diff <= ceiling && a.id !== lastId && a.id !== 'sorter')
+      .map(a => ({
+        ...a,
+        // 高难度原型在中段权重更高；出现次数少的原型加权，保证种类铺开
+        weight: a.weight
+          * (a.diff >= 3 ? (t > 0.15 && t < 0.85 ? 1.3 : 0.25) : 1)
+          * (1 + 1.2 / (1 + (seen.get(a.id) || 0))),
+      }))
+    const picked = weightedPick(rng, items)
+    plan.push(picked.id)
+    seen.set(picked.id, (seen.get(picked.id) || 0) + 1)
+    lastId = picked.id
+  }
+  return plan
+}
+
+const ARCH_BY_ID = Object.fromEntries(ARCHETYPES.map(a => [a.id, a]))
 
 // ═══════════════════════════════════════════════════════════════════════════
 // 可达性校验：只允许「横向 + 下落」的有向洪水填充
@@ -702,7 +842,8 @@ export function validateChamber(chamber, opt) {
   const rows = Math.ceil((y1 - y0) / cell) + 1
   const blocked = new Uint8Array(cols * rows)
 
-  const half = RACE.gapWidth / 2 - 4
+  // 出口洞口半宽：默认标准洞口，回送机这类宽洞口由调用方传入 gapW
+  const half = Math.max(10, (opt.gapW ?? RACE.gapWidth) / 2 - 6)
 
   const paint = (parts, dilate) => {
     for (const p of parts) {
@@ -807,6 +948,132 @@ export function validateChamber(chamber, opt) {
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
+// 静止点扫描：解析地形 + 「只滚不跳」模拟
+//
+// 洪水填充只保证「存在一条重力通路」，不保证「球不会停在半路」。这里直接模拟
+// 一颗球从层顶各个横向位置落下后会滚到哪里：
+//   · 能滚进洞口 / 回送井 → 通过
+//   · 滚到某个位置后两侧都不再下降（平地、浅槽、被竖壁挡住的死角）→ 判为静止点
+// 判定下降的门槛是摩擦角（μ=0.06 → 3.4°），比几何坡度判定严格得多。
+// ═══════════════════════════════════════════════════════════════════════════
+
+const ROLL_STEP = 2            // 横向采样步长
+const ROLL_MU = 0.08           // 判定「会下滑」的最小坡度（略高于真实摩擦系数）
+
+/** 收集某个 x 处所有碰撞体「球心可停留 y」（= 膨胀后的顶面） */
+function surfacesAt(parts, x, R) {
+  const out = []
+  for (let i = 0; i < parts.length; i++) {
+    const s = parts[i]
+    if (s.k === 'seg') {
+      const dx = s.bx - s.ax, dy = s.by - s.ay
+      const l2 = dx * dx + dy * dy
+      let t = 0
+      if (l2 > 1e-9) t = clamp(((x - s.ax) * dx) / l2, 0, 1)
+      const px = s.ax + dx * t
+      const d = Math.abs(px - x)
+      const rr = s.rad + R
+      if (d >= rr) continue
+      out.push(s.ay + dy * t - Math.sqrt(rr * rr - d * d))
+    } else {
+      const rr = s.r + R
+      const d = Math.abs(x - s.x)
+      if (d >= rr) continue
+      out.push(s.y - Math.sqrt(rr * rr - d * d))
+    }
+  }
+  out.sort((a, b) => a - b)
+  return out
+}
+
+/**
+ * 从 (x0, yTop) 放开一颗球，看它最终停在哪里。
+ * @returns {{ok:boolean, x:number, y:number, exit?:boolean, zone?:boolean}}
+ */
+function rollFrom(profile, x0, yTop, W, holes, zones) {
+  let x = clamp(x0, 0, W)
+  let y = support(profile, x, yTop)
+  if (y == null) return { ok: true, x, y: yTop, exit: true }
+  for (let iter = 0; iter < 3000; iter++) {
+    let bestY = y, bestX = x, exitAt = -1
+    for (const dir of [-1, 1]) {
+      const nx = x + dir * ROLL_STEP
+      if (nx < 0 || nx > W) continue
+      // 逐 1px 检查中间位置：竖壁会把球挡回去
+      let blockedPath = false
+      for (let k = 1; k <= ROLL_STEP; k++) {
+        const mx = x + dir * k
+        const ms = support(profile, mx, y - 1)
+        if (ms == null) break                     // 中间就是洞口 → 直接掉进去
+        if (ms > y + 1) { blockedPath = true; break }
+      }
+      if (blockedPath) continue
+      const ny = support(profile, nx, y - 1)
+      if (ny == null) { exitAt = nx; break }       // 邻格没有支撑 → 滚出洞口
+      if (ny - y > ROLL_STEP * ROLL_MU && ny > bestY) { bestY = ny; bestX = nx }
+    }
+    if (exitAt >= 0) {
+      if (inRanges(exitAt, zones)) return { ok: true, x: exitAt, y, zone: true }
+      return { ok: true, x: exitAt, y, exit: true }
+    }
+    if (bestX === x) {
+      // 滚不动了：若所在位置已被回送井触发区覆盖则安全，否则视为静止点
+      if (inZones(zones, x, y)) return { ok: true, x, y, zone: true }
+      if (inRanges(x, holes)) return { ok: true, x, y, exit: true }
+      return { ok: false, x, y }
+    }
+    x = bestX; y = bestY
+  }
+  return { ok: false, x, y }
+}
+
+function support(profile, x, yMin) {
+  const list = profile[Math.round(clamp(x, 0, profile.length - 1))]
+  if (!list || !list.length) return null
+  for (let i = 0; i < list.length; i++) if (list[i] >= yMin - 0.001) return list[i]
+  return null
+}
+
+function inRanges(x, ranges) {
+  if (!ranges) return false
+  for (const r of ranges) if (x >= r[0] && x <= r[1]) return true
+  return false
+}
+
+function inZones(zones, x, y) {
+  if (!zones) return false
+  for (const z of zones) if (x >= z.x0 && x <= z.x1 && y >= z.y0 && y <= z.y1) return true
+  return false
+}
+
+/**
+ * 校验单层的「无静止点」。
+ * @param {object} chamber { statics, relaunchers }
+ * @param {object} opt { W, y0, y1, holes:[[x0,x1]...] }
+ */
+export function validateRestPoints(chamber, opt) {
+  const W = opt.W ?? RACE.shaftWidth
+  const { y0, y1 } = opt
+  const holes = opt.holes || []
+  const zones = chamber.relaunchers || []
+  // 只取本层范围内的静态件（运动件始终在动，不会永久托住球）
+  const parts = chamber.statics.filter(s => {
+    const ys = s.k === 'seg' ? [s.ay, s.by] : [s.y]
+    return ys.some(v => v > y0 - 260 && v < y1 + 2000) && ys.some(v => v < y1 + 30 && v > y0 - 400)
+  })
+  const n = Math.ceil(W / ROLL_STEP) + 1
+  const profile = new Array(n)
+  for (let i = 0; i < n; i++) profile[i] = surfacesAt(parts, i * ROLL_STEP, RACE.ballRadius)
+  // 从层顶一排横向起点分别放球
+  const bad = []
+  for (let i = 1; i < n - 1; i++) {
+    const r = rollFrom(profile, i * ROLL_STEP, y0 + 4, W, holes, zones)
+    if (!r.ok) bad.push({ x: +r.x.toFixed(1), y: +(r.y - y0).toFixed(1) })
+  }
+  return { ok: bad.length === 0, bad }
+}
+
+// ═══════════════════════════════════════════════════════════════════════════
 // 整条赛道生成
 // ═══════════════════════════════════════════════════════════════════════════
 
@@ -837,58 +1104,64 @@ export function generateCourse({ seed = 20240828, chambers = RACE.chamberCount }
 
   const floorYs = []
   const gapXs = []
-  const gapLs = []
+  const chamberExit = []
   const relaunchers = []
+  const plan = planArchetypes(rootRng, chambers)
 
   for (let i = 0; i < chambers; i++) {
     const y0 = prelude + i * CH
     const y1 = y0 + CH
-    const gapHalf = RACE.gapWidth / 2
-    // 机器一律按「回送塔在左、出口在右」构建，再由 mirror 整体翻转；
-    // 因此缺口也先在右侧生成，镜像后自动落到左侧。
-    const mirror = false   // 整机镜像会破坏回送弹道与料斗的相对关系，暂不启用
-    const gapX = clamp(W * (0.58 + rootRng() * 0.24), gapHalf + 64, W - gapHalf - 64)  // 占位：机器会返回自己的实际缺口
-    // 上一层有两个缺口：本层入口走廊取两者并集
-    const entryX0 = i === 0 ? 0 : Math.max(0, gapLs[i - 1] - gapHalf)
-    const entryX1 = i === 0 ? W : Math.min(W, gapXs[i - 1] + gapHalf)
+    // 上一层出口洞口的实际横向范围 = 本层入口走廊
+    const entryX0 = i === 0 ? 60 : Math.max(0, chamberExit[i - 1][0])
+    const entryX1 = i === 0 ? W - 60 : Math.min(W, chamberExit[i - 1][1])
     let chosen = null
     let v = null
-    for (let attempt = 0; attempt < 12 && !chosen; attempt++) {
-      const rng = createRng(hashSeed(seed, i, attempt))
-      const built = buildChamber(rng, { y0, y1, gapX, W, entryX0, entryX1, index: i, mirror })
-      // 双通道机器：两条支线必须各自可达（分别以左右缺口作为出口各校验一次）
-      const exits = built.gapXL != null ? [built.gapXL, built.gapXR] : [built.gapX != null ? built.gapX : gapX]
-      let res = null
-      let allOk = true
-      for (const gx of exits) {
-        const r = validateChamber({ statics: built.statics, kinematics: built.kinematics, fields: built.fields }, {
-          W, ballR: RACE.ballRadius, y0: y0 - 4, y1: y1 + 4, gapX: gx,
+    let vRest = null
+    for (let attempt = 0; attempt < 14 && !chosen; attempt++) {
+      const rng = createRng(hashSeed(seed, i * 131 + attempt, 17))
+      const arch = ARCH_BY_ID[plan[i]] || ARCH_BY_ID.drop
+      const built = arch.build(rng, { y0, y1, W, entryX0, entryX1, index: i })
+      if (built.exit0 == null) continue
+      built.archetypeId = arch.id
+      const gapCenter = (built.exit0 + built.exit1) / 2
+      const r = validateChamber(
+        { statics: built.statics, kinematics: built.kinematics, fields: built.fields },
+        {
+          W, ballR: RACE.ballRadius, y0: y0 - 4, y1: y1 + 4,
+          gapX: gapCenter, gapW: built.exit1 - built.exit0,
           entryX0, entryX1,
-        })
-        report.attempts++
-        const rows = r.rows || Math.ceil(CH / VALIDATE_CELL)
-        const maxPath = rows * 2.6 + 40
-        if (r.ok && r.pathLen <= maxPath) {
-          if (!res || r.pathLen > res.pathLen) res = r
-        } else {
-          allOk = false
-          const key = r.ok ? 'too-winding' : r.reason
-          report.reasons[key] = (report.reasons[key] || 0) + 1
-          break
-        }
+        },
+      )
+      report.attempts++
+      const rows = r.rows || Math.ceil(CH / VALIDATE_CELL)
+      const maxPath = rows * 2.8 + 60
+      if (!r.ok || r.pathLen > maxPath) {
+        const key = r.ok ? 'too-winding' : r.reason
+        report.reasons[key] = (report.reasons[key] || 0) + 1
+        continue
       }
-      if (allOk && res) {
-        chosen = built
-        v = res
+      // 第二道校验：解析静止点扫描（洞口与回送井除外，任何能停住球的位置都判负）
+      const rr = validateRestPoints(built, {
+        W, y0, holes: [[built.exit0, built.exit1]],
+      })
+      if (!rr.ok) {
+        report.reasons['rest-point'] = (report.reasons['rest-point'] || 0) + 1
+        report.restSamples = rr.bad.slice(0, 3)
+        continue
       }
+      chosen = built
+      v = r
+      vRest = rr
     }
     if (!chosen) {
-      // 保底层：最简机器（料斗 + 井 + 盖板 + 回送），构造上必然可通
+      // 保底层：最简单的落石井（构造上必然可通、必然无静止点）
       report.fallbacks++
-      const safe = buildChamber(createRng(hashSeed(seed, i, 991)), { y0, y1, gapX, W, entryX0, entryX1, index: i, mirror })
+      const safe = buildDrop(createRng(hashSeed(seed, i, 991)), { y0, y1, W, entryX0, entryX1, index: i })
+      safe.archetypeId = 'drop'
       const res = validateChamber(safe, {
         W, ballR: RACE.ballRadius, y0: y0 - 4, y1: y1 + 4,
-        gapX: safe.gapX != null ? safe.gapX : gapX, entryX0, entryX1,
+        gapX: (safe.exit0 + safe.exit1) / 2, gapW: safe.exit1 - safe.exit0,
+        entryX0, entryX1,
       })
       chosen = safe
       v = res
@@ -905,21 +1178,19 @@ export function generateCourse({ seed = 20240828, chambers = RACE.chamberCount }
     fields.push(...chosen.fields)
     decor.push(...chosen.decor)
     if (chosen.relaunchers) relaunchers.push(...chosen.relaunchers)
-    // 机器可能整体镜像过，缺口位置以机器实际返回值为准
-    const finalGapX = chosen.gapX != null ? chosen.gapX : gapX
-    const finalGapL = chosen.gapXL != null ? chosen.gapXL : finalGapX
+    const finalGapX = (chosen.exit0 + chosen.exit1) / 2
     floorYs.push(y1)
     gapXs.push(finalGapX)
-    gapLs.push(finalGapL)
+    chamberExit.push([chosen.exit0, chosen.exit1])
     report.pathLens.push(v?.pathLen ?? 0)
-    const dominant = machineName(chosen.tags)
-    report.names.push(dominant)
+    report.names.push(chosen.name)
     chambersInfo.push({
-      index: i, y0, y1, gapX: finalGapX,
-      gapX0: finalGapX - gapHalf, gapX1: finalGapX + gapHalf,
-      gapXL: finalGapL, gapXL0: finalGapL - gapHalf, gapXL1: finalGapL + gapHalf,
+      index: i, y0, y1,
+      gapX: finalGapX,
+      gapX0: chosen.exit0, gapX1: chosen.exit1,
       entryX0, entryX1,
-      name: dominant,
+      archetype: chosen.archetypeId || '',
+      name: chosen.name,
       tags: chosen.tags,
       theme,
     })
@@ -948,12 +1219,7 @@ export function generateCourse({ seed = 20240828, chambers = RACE.chamberCount }
     info.baseName = info.name
     info.name = kind === 'swing' ? `灼风试炼·${info.baseName}` : `燃素试炼·${info.baseName}`
   }
-  // 试炼层在入口处立两根图腾柱做视觉预告（不参与碰撞）
-  for (const h of hazards) {
-    const info = chambersInfo[h.chamber]
-    decor.push(deco('trialMark', info.gapX0 - 6, info.y1 - 150, { s: 1, variant: h.kind === 'swing' ? 1 : 0 }))
-    decor.push(deco('trialMark', info.gapX1 + 6, info.y1 - 150, { s: 1, variant: h.kind === 'swing' ? 1 : 0, phase: Math.PI }))
-  }
+  // 试炼层在入口处立两根图腾柱做视觉预告（不参与碰撞，由 drawTrialGate 绘制）
 
   // 侧壁
   statics.push(seg(0, -240, 0, height + 240, { rad: 0, e: 0.3, mu: 0.05, look: 'wall' }))
@@ -975,7 +1241,7 @@ export function generateCourse({ seed = 20240828, chambers = RACE.chamberCount }
     seed, chambers, W,
     chamberHeight: CH,
     preludeHeight: prelude,
-    floorYs, gapXs, gapLs, chambersInfo,
+    floorYs, gapXs, chamberExit, chambersInfo,
     height, finishY, basinY, lastFloor,
     statics, kinematics, fields, decor, hazards, relaunchers,
     spawn: {
@@ -1018,13 +1284,15 @@ function pickTrialChambers(rng, chambers) {
 function buildHazard(rng, { kind, info }) {
   const y1 = info.y1 - TRIAL.floorGap
   const y0 = y1 - TRIAL.height
+  const cx = (info.gapX0 + info.gapX1) / 2
+  const halfW = (info.gapX1 - info.gapX0) / 2
   if (kind === 'swing') {
     // 灼风柱：横向往复扫过缺口，永不熄灭 —— 找准空档才能过
     return {
       k: 'swingGate',
-      cx: info.gapX, y0, y1,
+      cx, y0, y1,
       w: 76,
-      amp: RACE.gapWidth / 2 + rand(rng, 34, 62),
+      amp: halfW + rand(rng, 34, 62),
       period: rand(rng, 2.0, 3.0),
       phase: rng() * TAU,
     }
@@ -1032,8 +1300,8 @@ function buildHazard(rng, { kind, info }) {
   // 燃素火墙：周期性燃起，熄灭时才能穿过
   return {
     k: 'flameGate',
-    cx: info.gapX, y0, y1,
-    w: RACE.gapWidth + TRIAL.pad * 2,
+    cx, y0, y1,
+    w: halfW * 2 + TRIAL.pad * 2,
     period: rand(rng, 2.3, 3.1),
     duty: rand(rng, 0.27, 0.34),
     phase: rng(),

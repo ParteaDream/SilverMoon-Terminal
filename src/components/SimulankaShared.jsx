@@ -7,6 +7,7 @@
 import { useState, useEffect, useRef, useMemo } from 'react'
 import { useDb } from '../context/DbContext'
 import { Sparkles, Star as StarIcon } from 'lucide-react'
+import { SETTINGS_ELEM_ORDER } from '../utils/colorMarkup'
 
 // ── 稀有度视觉（对齐原版祈愿结果配色：五星金、四星紫、三星蓝）──
 export const RARITY = {
@@ -261,6 +262,56 @@ export function SimItemCard({ item, width = 132, imgMap, sizeHint = 220, compact
 }
 
 // ═════════════════════════════════════════════════════════════════
+// 图片「可见内容」外框（alpha bbox）
+//   武器图（512×1024）四周有一大圈全透明外框，直接 contain 进槽位会显得很小。
+//   这里量一次 visible 像素的外框并缓存，调用方就能按「看得见的部分」定尺寸，
+//   透明的那圈随便溢出（反正外面还有遮罩裁着）。
+// ═════════════════════════════════════════════════════════════════
+const _artBoxCache = new Map()   // dataURL → { iw, ih, box } | null
+
+export function useArtBox(src) {
+  const [info, setInfo] = useState(() => (src ? (_artBoxCache.get(src) ?? null) : null))
+  useEffect(() => {
+    if (!src) { setInfo(null); return }
+    if (_artBoxCache.has(src)) { setInfo(_artBoxCache.get(src)); return }
+    let cancelled = false
+    const img = new Image()
+    img.onload = () => {
+      let out = null
+      try {
+        const w = img.naturalWidth, h = img.naturalHeight
+        const cv = document.createElement('canvas')
+        cv.width = w; cv.height = h
+        const ctx = cv.getContext('2d', { willReadFrequently: true })
+        ctx.drawImage(img, 0, 0)
+        const d = ctx.getImageData(0, 0, w, h).data
+        let x0 = w, y0 = h, x1 = -1, y1 = -1
+        for (let y = 0; y < h; y++) {
+          const row = y * w * 4
+          for (let x = 0; x < w; x++) {
+            if (d[row + x * 4 + 3] > 8) {
+              if (x < x0) x0 = x
+              if (x > x1) x1 = x
+              if (y < y0) y0 = y
+              if (y > y1) y1 = y
+            }
+          }
+        }
+        if (x1 >= x0 && y1 >= y0) {
+          out = { iw: w, ih: h, box: { x: x0 / w, y: y0 / h, w: (x1 - x0 + 1) / w, h: (y1 - y0 + 1) / h } }
+        }
+      } catch (_) { out = null }
+      _artBoxCache.set(src, out)
+      if (!cancelled) setInfo(out)
+    }
+    img.onerror = () => { _artBoxCache.set(src, null); if (!cancelled) setInfo(null) }
+    img.src = src
+    return () => { cancelled = true }
+  }, [src])
+  return info
+}
+
+// ═════════════════════════════════════════════════════════════════
 // 资源栏
 // ═════════════════════════════════════════════════════════════════
 export const CURRENCY_ICON = {
@@ -270,14 +321,226 @@ export const CURRENCY_ICON = {
   acquaint: 'UI_ItemIcon_224.webp',     // 相遇之缘
   starglitter: 'UI_ItemIcon_221.webp',  // 无主的星辉（材料 221）
   stardust: 'UI_ItemIcon_222.webp',     // 无主的星尘（材料 222）
+  crown: 'UI_ItemIcon_8629.png',        // 无主的命星（材料 8629，满命后再出五星角色）
+  // 角色的命星（重复获取角色时转化，五星 / 四星两种，背包板块里的同名材料）
+  constellation5: 'UI_ItemIcon_1103.webp',   // 命星（材料 1103）
+  constellation4: 'UI_ItemIcon_1106.webp',   // 命星（四星）（材料 1106）
 }
 export const CURRENCY_LABEL = {
   genesis: '创世结晶', primogem: '原石', intertwined: '纠缠之缘',
-  acquaint: '相遇之缘', starglitter: '无主的星辉', stardust: '无主的星尘',
+  acquaint: '相遇之缘', starglitter: '无主的星辉', stardust: '无主的星尘', crown: '无主的命星',
+  constellation5: '命星', constellation4: '命星（四星）',
 }
 
-export function SimCurrencyIcon({ kind, size = 20, className = '' }) {
-  const src = useSimImage(CURRENCY_ICON[kind], 64)
+/** 命星类（角色的命星 / 无主的命星）：同稀有度时排在星辉、星尘之上 */
+const isConstellationKind = (kind) => kind === 'constellation' || kind === 'crown'
+
+/**
+ * 一次抽卡结算出的「额外获得」（原版在揭示画面右侧竖排显示）。
+ * 排序：稀有度高的在上；同稀有度时命星在星辉 / 星尘之上。
+ * 角色的命星按角色自身稀有度取「命星（五星）」或「命星（四星）」图标，
+ * 名称按原版显示为「{角色名}的命星」。
+ */
+export function byproductsOf(record) {
+  const r = Number(record?.rarity) || 3
+  const list = []
+  if (record?.constellation > 0 && (record.itemType || record.type) === 'character') {
+    list.push({
+      kind: 'constellation',
+      label: `${record.name}的命星`,
+      count: record.constellation,
+      rarity: r,
+      icon: r >= 5 ? CURRENCY_ICON.constellation5 : CURRENCY_ICON.constellation4,
+      constellation: true,
+    })
+  }
+  if (record?.crown > 0) {
+    list.push({ kind: 'crown', label: CURRENCY_LABEL.crown, count: record.crown, rarity: 5, constellation: true })
+  }
+  if (record?.glitter > 0) {
+    list.push({ kind: 'starglitter', label: CURRENCY_LABEL.starglitter, count: record.glitter, rarity: 5 })
+  }
+  if (record?.stardust > 0) {
+    list.push({ kind: 'stardust', label: CURRENCY_LABEL.stardust, count: record.stardust, rarity: 4 })
+  }
+  return list
+    .map(x => ({ ...x, icon: x.icon || CURRENCY_ICON[x.kind], _c: isConstellationKind(x.kind) ? 0 : 1 }))
+    .sort((a, b) => (b.rarity - a.rarity) || (a._c - b._c))
+}
+
+// ═════════════════════════════════════════════════════════════════
+// 原版祈愿贴图（public/Img）
+//   UI_GachaSettlement_Bg2 抽卡动画到罗列全程的背景
+//   UI_Img_SlotBgSky1      罗列长条的槽位底图
+//   Gacha Slot Mask        罗列长条的槽位外形（用 alpha 当 mask，见 SimulankaWishFx）
+//   Gacha Type BG *        五种武器类型的星芒底图（角色改用元素图标）
+// 路径写成 './Img/xxx'（相对 index.html）：dev 与生产（loadFile dist/index.html）都成立；
+// 文件名里的空格一律 encodeURIComponent，避免打包后 file:// 下解析失败。
+// ═════════════════════════════════════════════════════════════════
+const imgUrl = (file) => `./Img/${encodeURIComponent(file)}`
+
+export const GACHA_SETTLE_BG = imgUrl('UI_GachaSettlement_Bg2.png')
+export const GACHA_SLOT_BG = imgUrl('UI_Img_SlotBgSky1.png')
+export const GACHA_SLOT_MASK = imgUrl('Gacha Slot Mask.png')
+
+/** 槽位底图 / 遮罩的原始尺寸与「帽」高（见 slotMaskBoxStyle） */
+export const GACHA_SLOT_BG_SIZE = { w: 120, h: 520 }
+export const GACHA_SLOT_MASK_SIZE = { w: 161, h: 524 }
+/** 遮罩上下两端的装饰帽各占多少原图像素（中段是等宽矩形，可以随意拉长） */
+export const GACHA_SLOT_MASK_CAP = 62
+
+/**
+ * 长条的槽位高宽比 = **底图的原始比例**。
+ * 底图（120×520）不能被压扁，所以框子按它的比例来；遮罩（161×524）比框子矮，
+ * 用九宫格切片（-webkit-mask-box-image）把上下两顶「帽」按原比例贴住、只拉长中段，
+ * 这样既保住底图，又不会把遮罩的尖角拉变形。
+ */
+export const GACHA_SLOT_ASPECT = GACHA_SLOT_BG_SIZE.h / GACHA_SLOT_BG_SIZE.w
+
+/** 按当前槽位宽度算出九宫格遮罩样式（帽高随宽度等比缩放） */
+export function slotMaskBoxStyle(width) {
+  const cap = Math.max(6, Math.round(GACHA_SLOT_MASK_CAP * (width / GACHA_SLOT_MASK_SIZE.w)))
+  const v = `url(${GACHA_SLOT_MASK}) ${GACHA_SLOT_MASK_CAP} 0 ${GACHA_SLOT_MASK_CAP} 0 / ${cap}px 0 ${cap}px 0 stretch`
+  return { WebkitMaskBoxImage: v, maskBoxImage: v }
+}
+
+/**
+ * 武器类型（weapon_types.name_zh）→ 类型图标（128×128 的官方白色图形）。
+ * 用在揭示画面名称左侧与罗列长条槽位里。
+ */
+export const GACHA_TYPE_ICON = {
+  单手剑: imgUrl('UI_GachaTypeIcon_Sword.png'),
+  双手剑: imgUrl('UI_GachaTypeIcon_Claymore.png'),
+  长柄武器: imgUrl('UI_GachaTypeIcon_Pole.png'),
+  弓: imgUrl('UI_GachaTypeIcon_Bow.png'),
+  法器: imgUrl('UI_GachaTypeIcon_Catalyst.png'),
+}
+
+/**
+ * 武器类型 → 该类型的星芒底图（约 900×900 的大光斑）。
+ * 这是**武器物品展示的背景**：逐件展示里剪影变真图时垫在物品后面。
+ */
+export const GACHA_TYPE_BG = {
+  单手剑: imgUrl('Gacha Type BG Sword.png'),
+  双手剑: imgUrl('Gacha Type BG Claymore.png'),
+  长柄武器: imgUrl('Gacha Type BG Polearm.png'),
+  弓: imgUrl('Gacha Type BG Bow.png'),
+  法器: imgUrl('Gacha Type BG Catalyst.png'),
+}
+
+/** 该物品在揭示画面里要垫的类型底图（只有武器有） */
+export const gachaTypeBgOf = (item) =>
+  isWeaponItem(item) ? (GACHA_TYPE_BG[item?.weaponType] || null) : null
+
+/** 物品是否为武器（记录里字段名是 itemType，卡池内容里是 type） */
+export const isWeaponItem = (item) => (item?.itemType || item?.type) === 'weapon'
+
+/**
+ * 按「可见内容」算缩放位移：把 alpha bbox 放大到目标的框宽/框高比例，并让 bbox 中心
+ * 落在框中心（可再纵向偏移 dyRatio × 框高）。
+ * 目标写 >1 就是允许出血（类型底图那种要铺满屏幕、被裁掉一圈的用法）。
+ * @returns {string|null} CSS transform；info 为空时返回 null（调用方退回普通 contain）
+ */
+export function artFitTransform(info, boxW, boxH, targetW = 0.96, targetH = 0.9, dyRatio = 0, capW = 1, capH = 1) {
+  if (!info || !boxW || !boxH) return null
+  const { iw, ih, box } = info
+  const s0 = Math.min(boxW / iw, boxH / ih)          // object-fit: contain 的基准缩放
+  const rw = iw * s0, rh = ih * s0
+  const bw = Math.max(1, box.w * rw), bh = Math.max(1, box.h * rh)
+  // 上限：整幅画布（含四周透明边）也不超过 capW/capH × 框子
+  const kCap = Math.min((boxW * capW) / rw, (boxH * capH) / rh)
+  const k = Math.min((boxW * targetW) / bw, (boxH * targetH) / bh, kCap)
+  /*
+   * ⚠️ 只按画布中心缩放，**绝不用 bbox 重新居中**。
+   *    官方原画的构图是按「画布中心」摆的：迪奥娜的立绘整体偏画布右侧（bbox 中心 +8.3%），
+   *    讨龙英杰谭的册子偏右上（-15.5% / +12.6%）。早先按 bbox 中心平移，
+   *    等于把这 200 多张构图不居中的图整体挪了位（113 张角色立绘里 33 张、
+   *    333 张武器图里 163 张偏移超过 3%），看起来就是「图片位置不对」。
+   *    bbox 只用来决定「放多大」，位置一律交给画布。
+   */
+  const dy = boxH * dyRatio
+  return dy
+    ? `translate(0px, ${dy.toFixed(1)}px) scale(${k.toFixed(3)})`
+    : `scale(${k.toFixed(3)})`
+}
+
+/**
+ * 元素图标：数据库 elements 表没有图标列，图标来自「设置 → 元素配色」里
+ * 配置的文件名（settings.element_colors = [{color, icon}]，顺序见 colorMarkup.SETTINGS_ELEM_ORDER）。
+ * 未配置 / 文件缺失时返回 null，由调用方回退到色块。
+ * @returns {Record<string, string|null>} 元素中文名 → dataURL
+ */
+export function useElementIcons() {
+  const { query } = useDb()
+  const [files, setFiles] = useState({})
+  useEffect(() => {
+    let cancelled = false
+    ;(async () => {
+      try {
+        const res = await query(`SELECT value FROM settings WHERE key = 'element_colors'`)
+        const arr = JSON.parse(res?.data?.[0]?.value || '[]')
+        const next = {}
+        SETTINGS_ELEM_ORDER.forEach((name, i) => {
+          const f = arr?.[i]?.icon
+          if (f) next[name] = f
+        })
+        if (!cancelled) setFiles(next)
+      } catch (_) { if (!cancelled) setFiles({}) }
+    })()
+    return () => { cancelled = true }
+  }, [query])
+
+  const list = useMemo(() => Object.values(files).filter(Boolean), [files])
+  const map = useSimImages(list, 64)
+  return useMemo(() => {
+    const out = {}
+    for (const [name, file] of Object.entries(files)) out[name] = map[file] || null
+    return out
+  }, [files, map])
+}
+
+/**
+ * 物品的「类型标记」：
+ *   武器 → 该武器类型的星芒底图（Gacha Type BG *）
+ *   角色 → 元素图标（未配置时回退到元素色圆牌）
+ * 揭示画面（名称左侧）与罗列长条（槽位内）共用。
+ */
+export function SimKindBadge({ item, elemIcons, size = 40, className = '' }) {
+  const weapon = isWeaponItem(item)
+  const typeIcon = weapon ? GACHA_TYPE_ICON[item?.weaponType] : null
+  const elem = item?.element
+  const elemSrc = !weapon && elem ? elemIcons?.[elem] : null
+  if (typeIcon) {
+    return (
+      <img src={typeIcon} alt={item?.weaponType || ''} title={item?.weaponType || ''}
+        draggable={false} className={`object-contain ${className}`} style={{ width: size, height: size }} />
+    )
+  }
+  if (elemSrc) {
+    return (
+      <img src={elemSrc} alt={elem || ''} title={elem || ''}
+        draggable={false} className={`object-contain ${className}`} style={{ width: size, height: size }} />
+    )
+  }
+  if (!elem) return null
+  // 回退：元素色圆牌（设置里没配图标时，至少还能一眼看出元素）
+  const c = elementColor(elem)
+  return (
+    <span className={`inline-flex items-center justify-center rounded-full ${className}`}
+      title={elem} aria-label={elem}
+      style={{
+        width: size, height: size, fontSize: Math.round(size * 0.52), color: '#fff', lineHeight: 1,
+        background: `radial-gradient(circle at 50% 32%, ${hexToRgba(c, 0.95)}, ${hexToRgba(c, 0.45)} 70%, ${hexToRgba(c, 0.15)})`,
+        boxShadow: `0 0 10px ${hexToRgba(c, 0.55)}, inset 0 0 0 1px ${hexToRgba('#ffffff', 0.35)}`,
+        textShadow: '0 1px 3px rgba(0,0,0,0.65)',
+      }}>
+      {elem}
+    </span>
+  )
+}
+
+export function SimCurrencyIcon({ kind, file, size = 20, className = '' }) {
+  const src = useSimImage(file || CURRENCY_ICON[kind], 128)
   return src
     ? <img src={src} alt={CURRENCY_LABEL[kind]} width={size} height={size} className={`object-contain ${className}`} draggable={false} />
     : <StarIcon width={size} height={size} className={className} />

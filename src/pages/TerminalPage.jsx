@@ -1,26 +1,36 @@
-import { useState, useEffect, useLayoutEffect, useRef, useCallback } from 'react'
-import { useLocation } from 'react-router-dom'
-import { resolveDesktopDrop } from '../utils/desktopPlacement'
+import { useState, useEffect, useLayoutEffect, useRef, useCallback, Suspense, lazy } from 'react'
+import { useLocation, useNavigate } from 'react-router-dom'
+import { resolveDesktopDrop, resolveWidgetDrop } from '../utils/desktopPlacement'
 import { useDb } from '../context/DbContext'
 import { useTerminal } from '../context/TerminalContext'
-import { APPS } from '../components/appRegistry'
-import TrainCalc from '../components/TrainCalc'
-import BetaMemo from '../components/BetaMemo'
-import DragonSnake from '../components/DragonSnake'
-import NightsoulRace from '../components/NightsoulRace'
-import WorldTree from '../components/WorldTree'
-import Album from '../components/Album'
-import RateFetcher from '../components/RateFetcher'
-import NorthlandBank from '../components/NorthlandBank'
-import GachaStation from '../components/GachaStation'
-import MemoryHub from '../components/MemoryHub'
-import Hourglass from '../components/Hourglass'
-import Simulanka from '../components/Simulanka'
-import AITool from '../components/AITool'
+import { APPS, SYS_TOOLS } from '../components/appRegistry'
+// 小程序按需加载：打开哪个窗口才加载哪个实现，首屏不解析 19 个应用。
+const TrainCalc = lazy(() => import('../components/traincalc/TrainCalc'))
+const BetaMemo = lazy(() => import('../components/BetaMemo'))
+const DragonSnake = lazy(() => import('../components/DragonSnake'))
+const NightsoulRace = lazy(() => import('../components/NightsoulRace'))
+const WorldTree = lazy(() => import('../components/WorldTree'))
+const CombatLabApp = lazy(() => import('../components/combatlab/CombatLabApp'))
+const Album = lazy(() => import('../components/Album'))
+const RateFetcher = lazy(() => import('../components/RateFetcher'))
+const NorthlandBank = lazy(() => import('../components/NorthlandBank'))
+const GachaStation = lazy(() => import('../components/GachaStation'))
+const YouyiQiyuan = lazy(() => import('../components/youyi/YouyiQiyuan'))
+const MemoryHub = lazy(() => import('../components/MemoryHub'))
+const Hourglass = lazy(() => import('../components/Hourglass'))
+const Simulanka = lazy(() => import('../components/Simulanka'))
+const XigouWanli = lazy(() => import('../components/XigouWanli'))
+const WiseHall = lazy(() => import('../components/wisehall/WiseHall'))
+const ShenquHuajian = lazy(() => import('../components/shenqu/ShenquHuajian'))
+const BirthdayCalendarApp = lazy(() => import('../components/birthday/BirthdayCalendarApp'))
+const ReaderApp = lazy(() => import('../components/reader/ReaderApp'))
+const AITool = lazy(() => import('../components/AITool'))
+import OsGlassPanel from '../components/OsGlassPanel'
+import DesktopWidgetLayer, { WIDGET_TYPES } from '../components/terminal/DesktopWidgets'
 import {
   X, Minus, Square, Copy, Monitor, ChevronLeft,
   FolderOpen, LayoutList, LayoutGrid,
-  Upload, PaintBucket, Settings,
+  Upload, PaintBucket, Settings, Droplets,
   File, FileText, Image, Database, Code, Search, Images
 } from 'lucide-react'
 import { beginHeavyAnimation } from '../utils/animPerf'
@@ -30,7 +40,8 @@ const GRID_CELL = 110
 // ═══════════════════════════════════════════════
 // 桌面图标组件（自由拖拽 + 松手对齐网格）
 // ═══════════════════════════════════════════════
-function DesktopIcon({ app, onClick, position, onDragEnd, gridRef, settled, gridCols, isSelected, onDragStart, onDragMove, groupDragOffset, onRemove, onArrowMove }) {
+function DesktopIcon({ app, onClick, position, onDragEnd, gridRef, settled, gridCols, isSelected, onDragStart, onDragMove, groupDragOffset, onRemove, onArrowMove, editMode }) {
+  const jiggleHash = Array.from(app.id).reduce((h, ch) => (h * 31 + ch.charCodeAt(0)) >>> 0, 7)
   const [dragging, setDragging] = useState(false)
   const [dragPos, setDragPos] = useState(null)
   const [contextMenu, setContextMenu] = useState(null)
@@ -71,11 +82,13 @@ function DesktopIcon({ app, onClick, position, onDragEnd, gridRef, settled, grid
 
   const handleClick = useCallback((e) => {
     e.stopPropagation()
+    // iOS 编辑模式下点图标不启动程序，只允许拖动 / 点左上角叉收回。
+    if (editMode) return
     const dx = Math.abs(e.clientX - dragStartPos.current.x)
     const dy = Math.abs(e.clientY - dragStartPos.current.y)
     if (dx > 3 || dy > 3) return
     onClick(app)
-  }, [app, onClick])
+  }, [app, onClick, editMode])
 
   // 键盘：Enter/Space 启动；WASD/方向键交给父级按网格移动焦点
   const handleIconKeyDown = useCallback((e) => {
@@ -148,13 +161,14 @@ function DesktopIcon({ app, onClick, position, onDragEnd, gridRef, settled, grid
         width: 80,
         transition: hasGroupOffset ? 'none' : (!settled ? 'none' : 'left 0.15s ease, top 0.15s ease'),
         zIndex: 1,
+        ...(editMode ? { animationDelay: `-${jiggleHash % 11 * 0.07}s`, animationDuration: `${0.4 + jiggleHash % 4 * 0.025}s` } : {}),
       }
 
   return (
     <>
       <div
       ref={iconRef}
-      className="absolute flex flex-col items-center gap-1.5 cursor-pointer group select-none"
+      className={`absolute flex flex-col items-center gap-1.5 group select-none ${editMode ? 'desktop-icon-jiggle cursor-grab' : 'cursor-pointer'}`}
       style={style}
       tabIndex={-1}
       role="button"
@@ -166,14 +180,28 @@ function DesktopIcon({ app, onClick, position, onDragEnd, gridRef, settled, grid
       onKeyDown={handleIconKeyDown}
       onContextMenu={(e) => { e.preventDefault(); e.stopPropagation(); setContextMenu({ x: e.clientX, y: e.clientY }) }}
     >
-      <div className={`w-16 h-16 rounded-2xl border flex items-center justify-center bg-gradient-to-br ${app.color || 'from-white/10 to-white/5'} backdrop-blur-sm
+      {editMode && (
+        <button
+          type="button"
+          data-desktop-remove=""
+          aria-label={`收起 ${app.name}`}
+          title="收起"
+          onMouseDown={(e) => { e.preventDefault(); e.stopPropagation() }}
+          onClick={(e) => { e.preventDefault(); e.stopPropagation(); onRemove?.(app) }}
+          className="absolute -left-1.5 -top-1.5 z-30 flex h-5 w-5 items-center justify-center rounded-full border border-white/60 bg-neutral-500/95 text-white shadow-md transition-colors hover:bg-neutral-400"
+        >
+          <X className="h-3 w-3" strokeWidth={3} />
+        </button>
+      )}
+      <div data-app-icon-tile="" {...(app.color ? { 'data-app-icon-gradient': '1' } : {})}
+        className={`w-16 h-16 rounded-[18px] border flex items-center justify-center bg-gradient-to-br ${app.color || 'from-white/10 to-white/5'}
         group-hover:scale-105 group-hover:shadow-lg transition-all duration-150
         ${dragging ? 'scale-110 shadow-xl' : ''}
         ${isSelected ? 'border-blue-400/80 ring-2 ring-blue-400/40 shadow-blue-500/20 shadow-lg' : 'border-white/20 group-hover:border-white/30'}`}
       >
         <AppIcon className={`w-8 h-8 ${app.iconClass || 'text-white drop-shadow-md'}`} />
       </div>
-      <span className="text-[11px] text-white/80 text-center leading-tight drop-shadow-md px-1 py-0.5 rounded
+      <span className="os-glass-desktop-label text-[11px] text-white/80 text-center leading-tight px-1 py-0.5 rounded-md
         group-hover:bg-white/10 transition-colors">
         {app.name}
       </span>
@@ -182,7 +210,7 @@ function DesktopIcon({ app, onClick, position, onDragEnd, gridRef, settled, grid
       {/* 右键菜单 */}
       {contextMenu && (
         <div
-          className="fixed z-[300] w-32 py-1 rounded-xl bg-surface-900/95 backdrop-blur-xl border border-white/10 shadow-2xl animate-scale-in"
+          className="os-glass-panel fixed z-[300] w-32 py-1 rounded-2xl bg-surface-900/95 backdrop-blur-xl border border-white/10 shadow-2xl animate-scale-in"
           style={{ left: Math.min(contextMenu.x, window.innerWidth - 150), top: Math.min(contextMenu.y, window.innerHeight - 80) }}
           onMouseDown={e => e.stopPropagation()}
           onClick={e => e.stopPropagation()}
@@ -239,6 +267,16 @@ export function TerminalWindow({ app, onClose, onHide, state, onUpdateState, onF
   const { left = 100, top = 80, width = 600, height = 420, hidden = false, fullscreen = false } = state
   const { devMode } = useDb()
 
+  // 缩放期间给 <html> 挂标记：CSS 会临时摘掉窗口内的玻璃模糊/sheen/阴影。
+  // 窗口几何在 mousemove 里直接改 DOM，但 backdrop-filter 每帧都要按新尺寸
+  // 重新采样；这是液态玻璃下缩放卡顿的主要来源。
+  useEffect(() => {
+    const root = document.documentElement
+    if (resizing) root.setAttribute('data-terminal-resizing', '1')
+    else root.removeAttribute('data-terminal-resizing')
+    return () => root.removeAttribute('data-terminal-resizing')
+  }, [resizing])
+
   // 侧栏宽度（响应折叠/展开）
   const [sidebarWidth, setSidebarWidth] = useState(() => {
     return localStorage.getItem('sidebar_collapsed') === '1' ? 56 : 224
@@ -260,15 +298,30 @@ export function TerminalWindow({ app, onClose, onHide, state, onUpdateState, onF
     return () => window.removeEventListener('resize', onResize)
   }, [])
 
-  // 最大化/恢复投射动画：fullscreen 变化时短暂开启全属性 transition
+  // 最大化/恢复投射动画：fullscreen 变化时短暂开启全属性 transition。
+  // ⚠️ 不能只在 fullscreen 变化后的 useLayoutEffect 里加 class：角色 / 武器等
+  //    重页面会在同一帧里先 flush 新几何，浏览器没机会记录旧几何，transition
+  //    直接不启动（表现就是窗口瞬间跳大）。toggleFullscreen 先让 class 落一帧，
+  //    再改 fullscreen，所有页面都能拿到起点。
   const [maximizing, setMaximizing] = useState(false)
+  const maximizeTimerRef = useRef(0)
+  const toggleRafRef = useRef(0)
+  const fullscreenInitRef = useRef(false)
   useLayoutEffect(() => {
+    // 首次挂载不是最大化动画。以前这里也会 setMaximizing(true) + beginHeavyAnimation(600)，
+    // 在液态玻璃下会导致新开的窗口先被摘掉 backdrop-filter/玻璃 sheen，约半秒后再恢复，
+    // 表现就是「窗口刚出现时比较透明，片刻后才正常」。
+    if (!fullscreenInitRef.current) {
+      fullscreenInitRef.current = true
+      return undefined
+    }
     setMaximizing(true)
     // 最大化/还原会让整个小程序窗口连续改宽高，期间暂停图片滤镜
     // （祈愿捕捉站逐条记录展开后是 4000+ 行带图列表，见 utils/animPerf.js）
     const endHeavy = beginHeavyAnimation(600)
-    const timer = setTimeout(() => setMaximizing(false), 550)
-    return () => { endHeavy(); clearTimeout(timer) }
+    clearTimeout(maximizeTimerRef.current)
+    maximizeTimerRef.current = setTimeout(() => setMaximizing(false), 550)
+    return () => { endHeavy(); clearTimeout(maximizeTimerRef.current) }
   }, [fullscreen])
 
   const fullscreenStyle = fullscreen ? {
@@ -291,11 +344,32 @@ export function TerminalWindow({ app, onClose, onHide, state, onUpdateState, onF
   const onUpdateStateRef = useRef(onUpdateState)
   useEffect(() => { onUpdateStateRef.current = onUpdateState }, [onUpdateState])
 
+  // 两帧：第一帧让 .terminal-window-maximizing 的 transition 属性与旧几何一起提交，
+  // 第二帧再切 fullscreen。若直接在 click 里改 fullscreen，角色 / 武器页面会跳变。
+  const toggleFullscreen = useCallback(() => {
+    if (toggleRafRef.current) cancelAnimationFrame(toggleRafRef.current)
+    // 防上一轮 550ms 收起计时器在「class 已落、fullscreen 未改」的两帧间隙里
+    // 把 class 摘掉，导致这次又退化成瞬间跳变。
+    clearTimeout(maximizeTimerRef.current)
+    setMaximizing(true)
+    toggleRafRef.current = requestAnimationFrame(() => {
+      toggleRafRef.current = requestAnimationFrame(() => {
+        toggleRafRef.current = 0
+        onUpdateStateRef.current({ fullscreen: !fullscreen })
+      })
+    })
+  }, [fullscreen])
+
+  useEffect(() => () => {
+    if (toggleRafRef.current) cancelAnimationFrame(toggleRafRef.current)
+    clearTimeout(maximizeTimerRef.current)
+  }, [])
+
   const handleTitleDoubleClick = useCallback((e) => {
     e.preventDefault()
     e.stopPropagation()
-    onUpdateStateRef.current({ fullscreen: !fullscreen })
-  }, [fullscreen])
+    toggleFullscreen()
+  }, [toggleFullscreen])
 
   // 全屏时拖拽标题栏 → 移动整个 Electron 窗口（IPC 手动拖拽，避免 drag-region 拦截双击）
   const fullscreenDragRef = useRef(null)
@@ -569,18 +643,20 @@ export function TerminalWindow({ app, onClose, onHide, state, onUpdateState, onF
       style={{ ...((fullscreen ? fullscreenStyle : { position: 'fixed', left, top, width, height, zIndex })), display: displayNone ? 'none' : undefined, opacity: displayNone ? 0 : 1, transformOrigin: 'center bottom' }}
       onMouseDown={handleWindowClick}
     >
-      <div className={`h-full flex flex-col overflow-hidden border border-white/10 shadow-2xl bg-surface-900/90 backdrop-blur-xl transition-all duration-150 ${fullscreen ? 'rounded-none border-0' : 'rounded-xl'}`}>
-        <div data-window-titlebar="true" className="relative z-50 flex items-center bg-surface-800/60 backdrop-blur-sm border-b border-white/5 select-none no-drag" style={{ minHeight: 38 }} onMouseDown={fullscreen ? handleFullscreenTitleMouseDown : handleTitleMouseDown} onDoubleClick={handleTitleDoubleClick}>
+      <div data-os-glass-frame="" className={`h-full flex flex-col overflow-hidden border border-white/10 shadow-2xl bg-surface-900/90 backdrop-blur-xl transition-all duration-150 ${fullscreen ? 'rounded-none border-0' : 'rounded-2xl'}`}>
+        <div data-window-titlebar="true" data-os-glass-titlebar="" className="relative z-50 flex items-center bg-surface-800/60 border-b border-white/5 select-none no-drag" style={{ minHeight: 38 }} onMouseDown={fullscreen ? handleFullscreenTitleMouseDown : handleTitleMouseDown} onDoubleClick={handleTitleDoubleClick}>
           {fullscreen && isMac && <div style={{ width: Math.max(0, 72 - sidebarWidth), flexShrink: 0 }} />}
-          <TrafficLights onClose={handleClose} onHide={onHide} onFullscreen={() => onUpdateState({ fullscreen: !fullscreen })} isFullscreen={fullscreen} />
+          <TrafficLights onClose={handleClose} onHide={onHide} onFullscreen={toggleFullscreen} isFullscreen={fullscreen} />
           <div className="flex-1 flex items-center gap-2 justify-center">
             <AppIcon className="w-3.5 h-3.5 text-surface-400" />
             <span className="text-[11px] font-medium text-surface-400">{app.name}</span>
           </div>
           <div className="w-16" />
         </div>
-        <div className="flex-1 overflow-auto">
-          {app.id === 'traincalc' ? <TrainCalc initialData={app.data} /> : app.id === 'betamemo' ? <BetaMemo /> : app.id === 'dragonsnake' ? <DragonSnake /> : app.id === 'nightsoulrace' ? <NightsoulRace /> : app.id === 'worldtree' ? <WorldTree /> : app.id === 'album' ? <Album /> : app.id === 'ratefetcher' ? <RateFetcher /> : app.id === 'northlandbank' ? <NorthlandBank /> : app.id === 'gachastation' ? <GachaStation /> : app.id === 'memoryhub' ? <MemoryHub initialData={app.data} /> : app.id === 'hourglass' ? <Hourglass /> : app.id === 'simulanka' ? <Simulanka /> : app.placeholder ? <PlaceholderApp app={app} /> : app.system ? <SystemToolContent tool={app} /> : null}
+        <div data-os-glass-content="" className="flex-1 overflow-auto">
+          <Suspense fallback={<div className="h-full flex items-center justify-center text-xs text-slate-400">正在加载应用…</div>}>
+          {app.id === 'traincalc' ? <TrainCalc initialData={app.data} /> : app.id === 'betamemo' ? <BetaMemo /> : app.id === 'dragonsnake' ? <DragonSnake /> : app.id === 'nightsoulrace' ? <NightsoulRace /> : app.id === 'worldtree' ? <WorldTree initialData={app.data} /> : app.id === 'combatlab' ? <CombatLabApp initialData={app.data} /> : app.id === 'album' ? <Album /> : app.id === 'ratefetcher' ? <RateFetcher /> : app.id === 'northlandbank' ? <NorthlandBank /> : app.id === 'gachastation' ? <GachaStation /> : app.id === 'youyiqiyuan' ? <YouyiQiyuan initialData={app.data} /> : app.id === 'memoryhub' ? <MemoryHub initialData={app.data} /> : app.id === 'hourglass' ? <Hourglass /> : app.id === 'simulanka' ? <Simulanka /> : app.id === 'xigouwanli' ? <XigouWanli /> : app.id === 'wisehall' ? <WiseHall initialData={app.data} /> : app.id === 'northlandlibrary' ? <WiseHall initialData={{ ...(app.data || {}), module: 'northland' }} /> : app.id === 'shenquhuajian' ? <ShenquHuajian /> : app.id === 'birthday' ? <BirthdayCalendarApp initialData={app.data} /> : app.id === 'reader' ? <ReaderApp initialData={app.data} /> : app.placeholder ? <PlaceholderApp app={app} /> : app.system ? <SystemToolContent tool={app} /> : null}
+          </Suspense>
         </div>
         {!fullscreen && (
           <>
@@ -608,7 +684,7 @@ function PlaceholderApp({ app }) {
   const AppIcon = app.icon
   return (
     <div className="h-full flex flex-col items-center justify-center gap-4 p-8">
-      <div className="w-20 h-20 rounded-2xl bg-white/5 border border-white/10 flex items-center justify-center">
+      <div className="w-20 h-20 rounded-[20px] bg-white/5 border border-white/10 flex items-center justify-center">
         <AppIcon className="w-10 h-10 text-surface-500" />
       </div>
       <div>
@@ -632,9 +708,14 @@ function SystemToolContent({ tool }) {
   const [search, setSearch] = useState('')
   const [previews, setPreviews] = useState({})
 
-  useEffect(() => { loadDir() }, [])
+  // 系统工具共用这个容器：只有「资源」需要读目录，搜索/自定义/AI 不必在后台扫盘
+  useEffect(() => {
+    if (tool.id === 'resources') loadDir()
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [tool.id])
 
   useEffect(() => {
+    if (tool.id !== 'resources') return undefined
     const imgExts = ['jpg','jpeg','png','webp','gif','svg','bmp']
     const newPreviews = {}
     let pending = 0
@@ -652,7 +733,8 @@ function SystemToolContent({ tool }) {
         })
       }
     })
-  }, [files, currentDir])
+    return undefined
+  }, [files, currentDir, tool.id])
 
   async function loadDir(dirPath) {
     setLoading(true)
@@ -809,7 +891,7 @@ function SystemToolContent({ tool }) {
   }
 
   if (tool.id === 'customize') return <CustomizationTool />
-  if (tool.id === 'ai') return <AITool />
+  if (tool.id === 'ai') return <AITool initialData={tool.data} />
   return null
 }
 
@@ -899,6 +981,7 @@ function CustomizationTool() {
 
   const tabs = [
     { id: 'wallpaper', label: '壁纸', icon: Monitor },
+    { id: 'glass', label: '液态玻璃', icon: Droplets },
     { id: 'general', label: '通用', icon: Settings },
   ]
 
@@ -953,6 +1036,9 @@ function CustomizationTool() {
               {wallpaper && <button onClick={handleRemove} className="px-4 py-2 rounded-xl text-sm text-surface-500 hover:text-red-400 hover:bg-red-500/10 transition-all">恢复默认</button>}
             </div>
           </div>
+        )}
+        {tab === 'glass' && (
+          <OsGlassPanel />
         )}
         {tab === 'general' && (
           <ShortcutSettings />
@@ -1081,12 +1167,26 @@ function ShortcutSettings() {
 // ═══════════════════════════════════════════════
 export default function TerminalPage() {
   const { launchApp, selectedAppIds, setSelectedAppIds } = useTerminal()
+  // 小组件只存 app id；launchApp 需要完整元数据，否则 icon/name 为 undefined 会让窗口渲染崩掉。
+  const openWidgetApp = useCallback((appOrId) => {
+    const app = typeof appOrId === 'string'
+      ? [...APPS, ...SYS_TOOLS].find(item => item.id === appOrId)
+      : appOrId
+    if (app) launchApp(app)
+  }, [launchApp])
   const location = useLocation()
+  const navigate = useNavigate()
   const [wallpaper, setWallpaper] = useState(null)
   const [desktopIcons, setDesktopIcons] = useState({})
+  // 小组件与桌面图标分开存：图标是入口，小组件是信息块，混存会互相污染。
+  const [desktopWidgets, setDesktopWidgets] = useState({})
   const [settled, setSettled] = useState(false)
   const [gridCols, setGridCols] = useState(6)
+  // iOS 式桌面编辑模式：长按空白处进入，点「完成」或点空白处退出。
+  const [editMode, setEditMode] = useState(false)
   const desktopRef = useRef(null)
+  const longPressTimer = useRef(null)
+  const longPressStart = useRef({ x: 0, y: 0 })
 
   // ── 框选状态 ──
   const [selecting, setSelecting] = useState(false)
@@ -1180,6 +1280,15 @@ export default function TerminalPage() {
     return () => clearTimeout(timer)
   }, [])
 
+  const clearLongPress = useCallback(() => {
+    if (longPressTimer.current) {
+      clearTimeout(longPressTimer.current)
+      longPressTimer.current = null
+    }
+  }, [])
+
+  useEffect(() => () => clearLongPress(), [clearLongPress])
+
   async function loadConfig() {
     try {
       const res = await window.electronAPI?.getUserConfig()
@@ -1195,12 +1304,20 @@ export default function TerminalPage() {
       else {
         setDesktopIcons({})
       }
+      if (config.terminalWidgets && typeof config.terminalWidgets === 'object') {
+        setDesktopWidgets(config.terminalWidgets)
+      }
     } catch (_) {}
   }
 
   async function saveDesktopIcons(icons) {
     setDesktopIcons(icons)
     await window.electronAPI?.setUserConfig('terminalDesktopIcons', icons)
+  }
+
+  async function saveDesktopWidgets(widgets) {
+    setDesktopWidgets(widgets)
+    await window.electronAPI?.setUserConfig('terminalWidgets', widgets)
   }
 
   function handleIconDragEnd(appId, col, row) {
@@ -1300,20 +1417,42 @@ export default function TerminalPage() {
     return desktopIcons[app.id] || { col: index % gridCols, row: Math.floor(index / gridCols) }
   }
 
-  // ── 框选处理 ──
+  // ── 框选 / 长按进入编辑模式 ──
   const handleDesktopMouseDown = useCallback((e) => {
-    // DesktopIcon 已 stopPropagation，到这里的一定是桌面空白处
+    // DesktopIcon / WidgetTile 已 stopPropagation，到这里的一定是桌面空白处
     if (e.button !== 0) return
+    // 编辑模式下点空白处 = iOS 的「退出编辑」。
+    if (editMode) {
+      clearLongPress()
+      setEditMode(false)
+      setSelectedAppIds([])
+      return
+    }
     selStart.current = { x: e.clientX, y: e.clientY }
     const box = { startX: e.clientX, startY: e.clientY, endX: e.clientX, endY: e.clientY }
     selBoxRef.current = box
     setSelBox(box)
     setSelecting(true)
-  }, [])
+    // 800ms 内没有明显移动才进入编辑模式；拖动框选会取消长按。
+    longPressStart.current = { x: e.clientX, y: e.clientY }
+    clearLongPress()
+    longPressTimer.current = setTimeout(() => {
+      longPressTimer.current = null
+      setSelecting(false)
+      setSelBox(null)
+      selBoxRef.current = null
+      setSelectedAppIds([])
+      setEditMode(true)
+      if (navigator.vibrate) { try { navigator.vibrate(8) } catch (_) {} }
+    }, 800)
+  }, [editMode, setSelectedAppIds, clearLongPress])
 
   useEffect(() => {
     if (!selecting) return
     const handleMove = (e) => {
+      const dx = e.clientX - longPressStart.current.x
+      const dy = e.clientY - longPressStart.current.y
+      if (dx * dx + dy * dy > 36) clearLongPress()
       const box = {
         startX: selStart.current.x,
         startY: selStart.current.y,
@@ -1324,6 +1463,7 @@ export default function TerminalPage() {
       setSelBox(box)
     }
     const handleUp = () => {
+      clearLongPress()
       setSelecting(false)
       setSelBox(null)
       const prev = selBoxRef.current
@@ -1363,16 +1503,54 @@ export default function TerminalPage() {
       window.removeEventListener('mousemove', handleMove)
       window.removeEventListener('mouseup', handleUp)
     }
-  }, [selecting, setSelectedAppIds])
+  }, [selecting, setSelectedAppIds, clearLongPress])
 
-  // 当前已占用的格子（仅桌面上的程序）
-  function getOccupiedCells() {
+  // 当前已占用的格子：桌面图标 + 小组件矩形。
+  // excludeWidgetId 用于拖动/改尺寸时忽略自己，否则会判定为「被自己占用」。
+  function getOccupiedCells(excludeWidgetId = null) {
     const occ = {}
+    const knownApps = new Set(APPS.map(app => app.id))
     for (const [id, pos] of Object.entries(desktopIcons)) {
+      // 只统计真正渲染在桌面上的图标；历史配置里可能残留已下架 / 不存在的 id，
+      // 它们看不见却会占格，导致小组件无法进入视觉上的空位。
+      if (!knownApps.has(id)) continue
+      if (!Number.isInteger(pos?.col) || !Number.isInteger(pos?.row)) continue
       occ[`${pos.col},${pos.row}`] = id
+    }
+    for (const [id, widget] of Object.entries(desktopWidgets)) {
+      if (id === excludeWidgetId) continue
+      if (!widget || typeof widget !== 'object') continue
+      if (!WIDGET_TYPES[widget.type]) continue
+      const w = Math.max(1, Number(widget.w) || 1)
+      const h = Math.max(1, Number(widget.h) || 1)
+      for (let row = widget.row; row < widget.row + h; row++) {
+        for (let col = widget.col; col < widget.col + w; col++) {
+          occ[`${col},${row}`] = `widget:${id}`
+        }
+      }
     }
     return occ
   }
+
+  // 桌面变窄时，把越界的小组件整体挪回可用范围；放不下就保持原位，让用户手动处理。
+  useEffect(() => {
+    setDesktopWidgets(prev => {
+      let changed = false
+      const next = { ...prev }
+      for (const [id, widget] of Object.entries(next)) {
+        if (widget.col + widget.w <= gridCols) continue
+        const size = resolveWidgetDrop({
+          rawCol: widget.col, rawRow: widget.row, width: widget.w, height: widget.h,
+          occupied: getOccupiedCells(id), gridCols, maxRows: 40,
+        })
+        if (size) {
+          next[id] = { ...widget, col: size.col, row: size.row, w: size.width, h: size.height }
+          changed = true
+        }
+      }
+      return changed ? next : prev
+    })
+  }, [gridCols])
 
   // 键盘网格焦点移动：按当前图标 col/row 找相邻格占用者并聚焦；返回是否移动成功
   function moveDesktopFocus(dir, id) {
@@ -1398,14 +1576,15 @@ export default function TerminalPage() {
     return true
   }
   return (
-    <div className="h-full flex flex-col overflow-hidden select-none relative">
+    <div className="os-glass-desktop h-full flex flex-col overflow-hidden select-none relative" data-desktop-edit-mode={editMode ? '1' : undefined}>
       {wallpaper && (
         <>
           <img src={wallpaper} alt="" className="absolute inset-0 w-full h-full object-cover pointer-events-none" />
-          <div className="absolute inset-0 bg-black/40 pointer-events-none" />
+          <div className="os-glass-wallpaper-scrim absolute inset-0 bg-black/40 pointer-events-none" />
         </>
       )}
-      <div ref={desktopRef} className="flex-1 relative overflow-hidden" onMouseDown={handleDesktopMouseDown}
+      <div className="os-glass-ambient" data-os-ambient={wallpaper ? 'subtle' : 'full'} aria-hidden="true" />
+      <div ref={desktopRef} data-help-target="terminal-desktop" className="flex-1 relative overflow-hidden" onMouseDown={handleDesktopMouseDown}
         onDragOver={e => { e.preventDefault(); e.dataTransfer.dropEffect = 'copy' }}
         onDrop={handleDesktopDrop}>
         <div data-page-zone className="absolute inset-0 p-1 desktop-bg-area">
@@ -1414,9 +1593,20 @@ export default function TerminalPage() {
               onClick={launchApp} onDragEnd={handleIconDragEnd} onDragStart={handleIconDragStart} onDragMove={handleIconDragMove}
               gridRef={desktopRef} settled={settled} gridCols={gridCols}
               isSelected={selectedAppIds.includes(app.id)} groupDragOffset={groupDragOffset}
-              onRemove={handleIconRemove} onArrowMove={moveDesktopFocus} />
+              onRemove={handleIconRemove} onArrowMove={moveDesktopFocus} editMode={editMode} />
           ))}
         </div>
+        <DesktopWidgetLayer
+          widgets={desktopWidgets}
+          gridCols={gridCols}
+          desktopRef={desktopRef}
+          getOccupiedCells={getOccupiedCells}
+          onWidgetsChange={saveDesktopWidgets}
+          onOpenApp={openWidgetApp}
+          onOpenPage={navigate}
+          editMode={editMode}
+          onExitEditMode={() => { setEditMode(false); setSelectedAppIds([]) }}
+        />
         {/* 选择框 */}
         {selBox && (
           <div

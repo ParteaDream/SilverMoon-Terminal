@@ -1,0 +1,373 @@
+{
+  "schemaVersion": 1,
+  "gameVersion": "7.2",
+  "updatedAt": "2026-11-06",
+  "domains": [
+    {
+      "id": "baseline",
+      "label": "基准库",
+      "mode": "semi",
+      "owner": "数据",
+      "source": "米游社 / nanoka / bilibili wiki，经开发者工具栏爬取后导出",
+      "artifact": "electron/seed.sql",
+      "commands": [
+        "node scripts/export-seed.cjs --db <path> --version <7.x>"
+      ],
+      "checks": [
+        {
+          "type": "seedHeader",
+          "minBytes": 5000000
+        }
+      ],
+      "note": "只认导出脚本，不手改 SQL。导出前先备份当前基准库。"
+    },
+    {
+      "id": "voices",
+      "label": "角色语音文字",
+      "mode": "auto",
+      "owner": "爬虫",
+      "source": "bilibili wiki 角色语音页",
+      "artifact": "electron/character-voices-seed.json",
+      "commands": [
+        "npm run build:voice-seed"
+      ],
+      "checks": [
+        {
+          "type": "jsonNumberMin",
+          "path": "character_count",
+          "min": 120,
+          "label": "角色数"
+        },
+        {
+          "type": "jsonNumberMin",
+          "path": "voice_count",
+          "min": 8728,
+          "label": "语音条数"
+        }
+      ],
+      "note": "新增角色会进入爬取列表；老角色新增语音靠重爬整页发现。"
+    },
+    {
+      "id": "voice-audio",
+      "label": "角色语音音频",
+      "mode": "auto",
+      "owner": "爬虫",
+      "source": "米游社观测枢频道 25",
+      "artifact": "electron/character-voice-audio-seed.json",
+      "commands": [
+        "npm run build:voice-audio-seed"
+      ],
+      "checks": [
+        {
+          "type": "jsonNumberMin",
+          "path": "character_count",
+          "min": 120,
+          "label": "角色数"
+        },
+        {
+          "type": "jsonNumberMin",
+          "path": "voice_count",
+          "min": 8600,
+          "label": "有音频语音数"
+        },
+        {
+          "type": "jsonNumberMin",
+          "path": "audio_count",
+          "min": 34000,
+          "label": "四语音频条目"
+        }
+      ],
+      "note": "按中文标题归一化匹配；新增语音标题若对不上，先在审计里看未匹配量，再决定是否补别名。"
+    },
+    {
+      "id": "quests",
+      "label": "旅记目录",
+      "mode": "semi",
+      "owner": "数据",
+      "source": "gi.yatta.moe 任务目录 + 旅记正文库 quest.db",
+      "artifact": "electron/quest-catalog.json",
+      "commands": [
+        "npm run build:quest-catalog"
+      ],
+      "checks": [
+        {
+          "type": "jsonNumberMin",
+          "path": "total",
+          "min": 1737,
+          "label": "任务总数"
+        },
+        {
+          "type": "jsonNumberMin",
+          "path": "chapters.length",
+          "min": 1737,
+          "label": "章节数"
+        },
+        {
+          "type": "jsonNumberMin",
+          "path": "counts.aq",
+          "min": 51,
+          "label": "魔神任务章数"
+        }
+      ],
+      "note": "先在旅记开发者模式同步缺失章节，再重建目录；quest.db 不进基准库。"
+    },
+    {
+      "id": "wisehall",
+      "label": "智慧宫",
+      "mode": "semi",
+      "owner": "数据",
+      "source": "bilibili wiki 日月全事",
+      "artifact": "electron/wisehall-seed.json",
+      "commands": [
+        "npm run build:wisehall-seed",
+        "npm run test:wisehall"
+      ],
+      "checks": [
+        {
+          "type": "wisehall",
+          "minPages": 16,
+          "minSections": 1166,
+          "minCells": 296
+        }
+      ],
+      "note": "篇目结构变化时先跑 test:wisehall:content，再重建 seed。"
+    },
+    {
+      "id": "northland",
+      "label": "北陆图书馆",
+      "mode": "semi",
+      "owner": "数据",
+      "source": "bilibili wiki 北陆图书馆",
+      "artifact": "electron/northland-seed.json",
+      "commands": [
+        "npm run build:northland-seed",
+        "npm run test:northland:e2e"
+      ],
+      "checks": [
+        {
+          "type": "jsonNumberMin",
+          "path": "entries.length",
+          "min": 273,
+          "label": "词条数"
+        }
+      ],
+      "note": "同步是整库刷新；新增/改名词条要抽查路径是否断。"
+    },
+    {
+      "id": "achievements",
+      "label": "世界树成就",
+      "mode": "semi",
+      "owner": "数据",
+      "source": "YuehaiTeam/amos-data achievements / TextMap-CHS（CoCoGoat 数据源）",
+      "artifact": "src/data/achievements-zh.json",
+      "commands": [
+        "npm run gen:achievements:amos",
+        "npm run test:achievements",
+        "npm run test:achievements:sync",
+        "npm run test:achievements:ipc"
+      ],
+      "checks": [
+        {
+          "type": "jsonNumberMin",
+          "path": "achievements.length",
+          "min": 1621,
+          "label": "成就数"
+        },
+        {
+          "type": "jsonNumberMin",
+          "path": "groups.length",
+          "min": 75,
+          "label": "成就组数"
+        }
+      ],
+      "note": "数据来自 CoCoGoat 的 amos-data 子模块；世界树成就面板与数据更新页会在运行时从同一上游检查并更新，内置快照只是离线兜底。生成后新增成就 ID 要能匹配 GOOD 快照，换源后重点核对至冬/浮涌阴影等新组。"
+    },
+    {
+      "id": "lore",
+      "label": "认知层",
+      "mode": "semi",
+      "owner": "人工复核",
+      "source": "旅记 quest.db + 日月全事 wisehall_*",
+      "artifact": "src/data/lore/dossiers.json",
+      "commands": [
+        "npm run lore:generate:quest",
+        "npm run lore:validate",
+        "npm run test:lore"
+      ],
+      "checks": [
+        {
+          "type": "lore",
+          "minDossiers": 79,
+          "minClaims": 541
+        }
+      ],
+      "note": "生成一律 draft；引文逐字校验通过后仍需人工复核。新版本先补 missing，再全量 validate。"
+    },
+    {
+      "id": "relations",
+      "label": "游逸奇缘",
+      "mode": "derived",
+      "owner": "无",
+      "source": "运行时读 character_voices，不落静态关系表",
+      "artifact": "electron/character-voices-seed.json",
+      "commands": [
+        "npm run test:character-relations",
+        "npm run shot:youyi"
+      ],
+      "checks": [
+        {
+          "type": "relations",
+          "minEdges": 600,
+          "minMutual": 300,
+          "minVoices": 1000
+        }
+      ],
+      "note": "新角色/新语音自动进图；只有别名表和关系关键词需要人工维护。审计里的未匹配候选就是别名队列。"
+    },
+    {
+      "id": "good",
+      "label": "GOOD 系统",
+      "mode": "manual",
+      "owner": "开发",
+      "source": "GOODScanner 导出快照 / 米游社",
+      "artifact": null,
+      "commands": [
+        "npm run test:good",
+        "npm run test:good:ipc"
+      ],
+      "checks": [],
+      "note": "GOOD 字段或版本升级时改 src/utils/goodImport.mjs，并用真实快照跑导入测试。"
+    },
+    {
+      "id": "books",
+      "label": "书籍 / 食物长尾",
+      "mode": "manual",
+      "owner": "人工",
+      "source": "开发者工具栏书籍/食物爬虫 + 查漏补缺",
+      "artifact": null,
+      "commands": [
+        "npm run test:book",
+        "npm run test:food"
+      ],
+      "checks": [],
+      "note": "老书补卷、老菜补形态靠查漏面板；补完导出 seed，并在变更日志写清补了什么。"
+    },
+    {
+      "id": "images",
+      "label": "图包",
+      "mode": "manual",
+      "owner": "人工",
+      "source": "图包 CDN + 设置 → 图包下载",
+      "artifact": null,
+      "commands": [],
+      "checks": [],
+      "note": "发布前检查缺失图；新角色/新武器/新书籍封面优先补，不阻塞主流程。"
+    }
+  ],
+  "workflow": [
+    {
+      "id": "prepare",
+      "title": "阶段 0 · 冻结与基线",
+      "detail": "开分支、备份 seed、记录当前审计快照；把清单目标版本设为本次版本。",
+      "domains": []
+    },
+    {
+      "id": "baseline",
+      "title": "阶段 1 · 基准库",
+      "detail": "先完成角色、武器、圣遗物、材料、食物、书籍、挑战、祈愿的爬取与抽查，再导出带版本头的 seed。",
+      "domains": [
+        "baseline"
+      ]
+    },
+    {
+      "id": "voices",
+      "title": "阶段 2 · 语音与音频",
+      "detail": "先文字后音频；新「关于」语音会自动进入游逸奇缘。",
+      "domains": [
+        "voices",
+        "voice-audio"
+      ]
+    },
+    {
+      "id": "texts",
+      "title": "阶段 3 · 旅记 / 智慧宫 / 北陆",
+      "detail": "认知层的引文来源，必须先落盘再生成认知层。",
+      "domains": [
+        "quests",
+        "wisehall",
+        "northland"
+      ]
+    },
+    {
+      "id": "achievements",
+      "title": "阶段 4 · 成就与 GOOD",
+      "detail": "先更新 genshin-db 快照；GOOD 用真实快照导入并检查四个页签。",
+      "domains": [
+        "achievements",
+        "good"
+      ]
+    },
+    {
+      "id": "lore",
+      "title": "阶段 5 · 认知层",
+      "detail": "先补 missing，再生成 draft；逐条核对引文与归因，不批量放行。",
+      "domains": [
+        "lore"
+      ]
+    },
+    {
+      "id": "relations",
+      "title": "阶段 6 · 游逸奇缘",
+      "detail": "零构建；只处理别名表、关系关键词和视觉抽查。",
+      "domains": [
+        "relations"
+      ]
+    },
+    {
+      "id": "longtail",
+      "title": "阶段 7 · 长尾补录",
+      "detail": "书籍补卷、食物形态、图包查缺；不阻塞主流程但要登记。",
+      "domains": [
+        "books",
+        "images"
+      ]
+    },
+    {
+      "id": "release",
+      "title": "阶段 8 · 总审计与发布",
+      "detail": "审计、范围测试、Changelog、构建；strict 必须清零。",
+      "domains": []
+    }
+  ],
+  "gates": [
+    {
+      "label": "数据审计",
+      "commands": [
+        "npm run audit:data",
+        "npm run audit:data -- --strict"
+      ]
+    },
+    {
+      "label": "范围测试",
+      "commands": [
+        "npm run test:gacha-timeline",
+        "npm run test:character-relations",
+        "npm run test:good",
+        "npm run changelog:check"
+      ]
+    },
+    {
+      "label": "视觉抽查",
+      "commands": [
+        "npm run shot:gacha",
+        "npm run shot:youyi"
+      ]
+    },
+    {
+      "label": "构建",
+      "commands": [
+        "npm run build"
+      ]
+    }
+  ]
+}

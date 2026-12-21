@@ -11,7 +11,7 @@ export function getMainScroller() {
   return document.querySelector('main')
 }
 
-// ── 侧栏控制集：Tab/方向键的唯一循环域（板块 + 收起/展开 + 版本信息）──
+// ── 侧栏控制集：Tab/方向键的唯一循环域（搜索入口 + 板块 + 收起/展开 + 版本信息）──
 export function getSidebarControls() {
   const aside = document.querySelector('aside')
   if (!aside) return []

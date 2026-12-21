@@ -10,6 +10,8 @@
  * 填充格式参考数据库现有数据（见 electron/seed.sql）。
  */
 
+import { stripFormatting } from './stripMarkup.mjs'
+
 // ── nanoka 富文本 → 数据库 wiki 标记（<color=#RRGGBBAA> → [color=#RRGGBB]，\n 转真实换行）──
 export function nanokaMarkupToDb(text) {
   if (!text || typeof text !== 'string') return text || ''
@@ -128,18 +130,23 @@ export function parseTowerCatalog(detail, id) {
  * DB 的三间×上下半对应 nanoka 第 12 层的三间（已与种子数据逐期核对）。
  * nanoka 不含第 12 层 Buff（上半/下半），故 upper_buff/lower_buff 不填充。
  * 版本号/起止日期由用户维护，不填充覆盖。
+ *
+ * 血量只信玉璃（alioth）：nanoka 对尚未上线的期数只有测试服默认血量，
+ * 写进库会被当成真实血量。调用方通过 options.source / detail._auxSource 标明
+ * 来源，非玉璃来源只写等级、不写 HP。
  */
-export function parseTowerDetail(detail) {
+export function parseTowerDetail(detail, options = {}) {
   const leyline = detail.leyline || {}
   const floors = detail.floor || {}
   const floor12 = floors['12'] || {}
   const rooms = floor12.room || {}
+  const trustedHp = options.source === 'alioth' || detail._auxSource === 'alioth'
   const chambers = []
   for (let ci = 1; ci <= 3; ci++) {
     const room = rooms[String(ci)] || {}
     const level = room.level != null ? room.level : ''
     const fmt = (monsters = []) => monsters
-      .map(m => `${m.name}${level !== '' ? ` Lv. ${level}` : ''} / HP: ${fmtHpDot(m.hp)}`)
+      .map(m => `${m.name}${level !== '' ? ` Lv. ${level}` : ''}${trustedHp ? ` / HP: ${fmtHpDot(m.hp)}` : ''}`)
     chambers.push({
       chamber: ci,
       upper: fmt(room.first),
@@ -150,7 +157,7 @@ export function parseTowerDetail(detail) {
   return {
     form: {
       name_zh: leyline.name || '',
-      moon_blessing: nanokaMarkupToDb(leyline.desc || ''),
+      moon_blessing: stripFormatting(nanokaMarkupToDb(leyline.desc || '')),
     },
     children: { chambers },
     hasMonsters,
